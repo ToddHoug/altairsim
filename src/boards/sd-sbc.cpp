@@ -464,7 +464,7 @@ std::vector<UnitDef> SbcBoard::units() const {
     return {{"tty", UnitKind::Serial, u_.endpoint()}};
 }
 
-std::vector<Property> SbcBoard::unitProperties(const std::string& unit) {
+std::vector<Property> SbcBoard::boardUnitProperties(const std::string& unit) {
     if (unit != "tty") return {};
     // The 8251's own `connect` property setter opens the endpoint, so it -- like the
     // card's connect() -- must rebase a relative in:/out: PATH from a machine file.
@@ -516,16 +516,14 @@ bool SbcBoard::connect(const std::string& unit, const std::string& ep, std::stri
         err = "no endpoint resolver installed";
         return false;
     }
-    // A machine-file in:/out: PATH is relative to the machine file; rebase the copy the
-    // resolver opens (rebaseEndpointPaths knows the grammar). The 8251 echoes describe()
-    // for its `connect` property, so SHOW/CONFIG SAVE report the resolved path, which
-    // reloads idempotently. Nothing else in the grammar carries a path.
+    // A machine-file in:/out: PATH is relative to the machine file. openEndpoint() rebases
+    // the copy it opens. The 8251 echoes describe() for its `connect` property, and the
+    // line describes itself as typed, so SHOW and CONFIG SAVE give the path back as typed
+    // (issue #953).
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(ep, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, ep, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;

@@ -197,6 +197,7 @@ uint8_t Io4Board::read(const BusCycle& c) {
         ch->uart.poll(clock_ ? *clock_ : deadCard());
         // The DATA port's read strobe is wired to /RDAR: reading it clears Data Available. The
         // other port is /SWE -- the synthesized status byte.
+        if (!isData) ch->uart.statusRead();
         v = isData ? ch->uart.readData() : statusByte(*ch);
         break;
     }
@@ -262,6 +263,7 @@ uint8_t Io4Board::parallelRead(ParallelChannel& pc) {
     // it drives the bit either way -- set or clear -- rather than OR-ing over the data).
     if (pc.davBit >= 0) {
         bool waiting = pc.davFromSibling ? sibling(pc).srq : pc.srq;
+        if (!waiting) ++parEmptyPolls_;  // the guest asked the strapped flag: no byte (#948)
         bool bit     = pc.davActiveLow ? !waiting : waiting;
         uint8_t mask = (uint8_t)(1u << pc.davBit);
         if (bit) v |= mask;
@@ -382,15 +384,12 @@ void Io4Board::reset(Reset) {
 
 void Io4Board::power() { reset(Reset::PowerOn); }
 
-// THE ONE DOOR THE OUTSIDE WORLD COMES THROUGH (DESIGN.md 7.1): drain the host into each line,
-// then advance each receiver so a byte that just arrived is ready for the next status poll.
+// THE ONE DOOR THE OUTSIDE WORLD COMES THROUGH (DESIGN.md 7.1): drain the host into each line.
+// refresh() at the end advances each receiver, so a byte that just arrived is ready for the
+// next status poll.
 void Io4Board::pump() {
     a_.uart.pump();
     b_.uart.pump();
-    if (clock_) {
-        a_.uart.poll(*clock_);
-        b_.uart.poll(*clock_);
-    }
     // A byte the far end sends IS the external strobe: latch it and set the service-request FF
     // (which the CPU clears by reading the port). The latch is one byte deep, so a byte waits
     // until read -- exactly the 8212's held state on the strobe's falling edge.
@@ -454,13 +453,11 @@ void Io4Board::deserialize(StateReader& r) {
 std::vector<std::string> Io4Board::drainLog() {
     auto out = std::move(log_);
     log_.clear();
+    // The far end of every line, serial or parallel, is the machine's to drain
+    // (Machine::drainBoardLog).
     for (SerialChannel* ch : {&a_, &b_})
         for (auto& s : ch->uart.drainLog())
             out.push_back(id + ":" + ch->uart.name() + " " + std::move(s));
-    // ...and whatever the far end of a parallel line has to say (a printer that could not spool).
-    for (ParallelChannel* pc : {&pa_, &pb_})
-        for (auto& s : pc->stream->drainLog())
-            out.push_back(id + ":" + pc->name + " " + std::move(s));
     return out;
 }
 
@@ -723,7 +720,7 @@ std::vector<Property> Io4Board::channelProperties(SerialChannel& ch) {
     return p;
 }
 
-std::vector<Property> Io4Board::unitProperties(const std::string& unit) {
+std::vector<Property> Io4Board::boardUnitProperties(const std::string& unit) {
     if (SerialChannel* ch = channel(unit)) return channelProperties(*ch);
     if (ParallelChannel* pc = parallelChannel(unit)) return parallelProperties(*pc);
     return {};
@@ -855,14 +852,12 @@ bool Io4Board::connect(const std::string& unit, const std::string& ep, std::stri
         err = "no endpoint resolver installed";
         return false;
     }
-    // A machine-file in:/out: PATH is relative to the machine file; rebase the copy the
-    // resolver opens. describe() still echoes the operator's original spec.
+    // A machine-file in:/out: PATH is relative to the machine file. openEndpoint() rebases
+    // the copy it opens, and the line still describes itself as typed (issue #953).
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(ep, [&](const std::string& pth) {
-        paths.push_back(pth);
-        return resolvePath(pth);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, ep, [this](const std::string& pth) { return resolvePath(pth); }, err,
+        &paths);
     if (!s) {
         for (const std::string& pth : paths) err += pathNote(pth);
         return false;

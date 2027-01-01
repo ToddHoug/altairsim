@@ -25,7 +25,7 @@ the command line.
 `--mcp` and stops. The assistant sends monitor commands with the `monitor` tool.
 
 **Claude Code** (the command line) takes it as one command. Everything after `--` is what it
-runs. Run it from the folder that you want the machine's files to resolve against:
+runs. Run it from the folder that has the machine file and your source files:
 
 ```
 claude mcp add altairsim -- altairsim <machine> --mcp
@@ -34,12 +34,16 @@ claude mcp list                       # confirm it registered and is reachable
 
 **Claude Desktop, or any client that reads a JSON configuration**, needs an `mcpServers` entry
 with the command and its arguments. A `cwd` sets the working folder, because a desktop
-application has no shell to get one from:
+application has no shell to get one from. Give the full path of a machine file:
 
 ```json
 {
   "mcpServers": {
-    "altairsim": { "command": "altairsim", "args": ["<machine>", "--mcp"] }
+    "altairsim": {
+      "command": "altairsim",
+      "args": ["/full/path/to/my-project/cpm-ai.toml", "--mcp"],
+      "cwd": "/full/path/to/my-project"
+    }
   }
 }
 ```
@@ -74,8 +78,8 @@ program, `HELLO.ASM`, with one bug in it. Its README has the steps. In short:
 2. Start your assistant in the same folder, and give it the job in one sentence:
 
    > *Using the altairsim MCP tools, boot the CP/M machine and assemble and run HELLO.ASM off
-   its > disk. It should print HELLO, WORLD. If it does not, debug it in the simulator and fix
-   the > source.*
+   > its disk. It should print HELLO, WORLD. If it does not, debug it in the simulator and fix
+   > the source.*
 
 The assistant boots the machine, assembles and runs the program, sees the wrong output, steps
 through the loop to find the fault, corrects the source and assembles it again. It does all of
@@ -103,6 +107,21 @@ wildcard:
 $ altairsim examples/cpm/cpm22-buffered.toml --mcp --mirror 'socket:2323?ro'
 ```
 
+Without the quotes, the shell tries to find a file called `socket:2323?ro`, and fails before
+`altairsim` sees it. (zsh reports `no matches found`.)
+
+One watcher can connect at a time. If the program cannot open the mirror, for example because
+another program uses the port, it prints a message to stderr, and the session starts without the
+mirror.
+
+### Take over the console
+
+After a `run`, the guest stops until the assistant runs it again. A character that you type
+while the guest is stopped waits on the line. To take over the console, ask the assistant to
+**`start`** the guest. After `start`, the guest runs all the time, as it does after `RUN` at the
+monitor, and it answers what you type at once. The assistant can still use its other tools. The
+guest runs until the assistant uses `stop`.
+
 ### A watcher that connects again
 
 `nc` and `telnet` stop each time the assistant starts the simulator again, and Windows installs
@@ -116,9 +135,8 @@ again after the simulator starts again. With no argument it watches `localhost:2
 port, or a host and a port, to watch a different mirror. `tools/README.pdf` gives the commands,
 and tells you how to let Windows run the script.
 
-The scripts only watch. They do not send the keys that you type. One watcher can connect at a
-time. The guest prints only while it runs. Until then, the script shows `Connected` and nothing
-more.
+The scripts only watch. They do not send the keys that you type. The guest prints only while it
+runs. Until then, the script shows `Connected` and nothing more.
 
 ### A mirror for a terminal program: `--mirror pty`
 
@@ -151,15 +169,6 @@ watch-only, with quotes as for a socket: `--mirror 'pty?ro'`.
 When no program has the name open, the mirror discards what the guest prints. You see the
 output from the time that you open it. Windows has no pseudo-terminal, and `--mirror pty` is
 refused there. Use `--mirror socket:PORT`.
-
-Without the quotes, the shell tries to find a file called `socket:2323?ro`, and fails before
-`altairsim` sees it. (zsh reports `no matches found`.) One watcher can connect at a time.
-
-After a `run`, the guest stops until the assistant runs it again. A character that you type
-while the guest is stopped waits on the line. To take over the console, ask the assistant to
-**`start`** the guest. After `start`, the guest runs all the time, as it does after `RUN` at the
-monitor, and it answers what you type at once. The assistant can still use its other tools. The
-guest runs until the assistant uses `stop`.
 
 ### A mirror for a hardware terminal: `--mirror serial:DEVICE`
 
@@ -211,10 +220,54 @@ The first command is for macOS and Linux, and the second is for PowerShell on Wi
   `--log` together.
 - The program empties the file each time that `altairsim` starts.
 - A file name with no folder is in the folder where you start `altairsim`.
+- To start a log during the session, the assistant can send `SET CONSOLE log=session.log` with the
+  `monitor` tool. This file is in the folder of the machine file, and the log adds to its end.
 - If the program cannot open the file, it stops with an error before the session starts.
 
 This is the `fmt=text` tap that the monitor has (`<endpoint>|FILE?fmt=text`, see the chapter
 *Serial ports, sockets and telnet*).
+
+## See the tool calls: `--tool-log`
+
+`--tool-log` shows each tool call that the assistant makes, and the result of the call. It
+shows the calls that do not go to the console, such as a `monitor` command, a `reset` or a
+breakpoint. Give it with `--mcp`. The output is a file, or a terminal program that you open:
+
+```
+$ altairsim examples/cpm/cpm22-buffered.toml --mcp --tool-log calls.log
+$ tail -f calls.log
+07:51:51.231 > monitor {"command":"REGS"}
+07:51:51.231 < monitor
+    C0Z0M0E0I0 A=00 BC=0000 DE=0000 HL=0000 SP=0000 IE=0 PC=0000  CPE 9A78
+```
+
+Each call has two parts:
+
+- A line with the time, `>`, the name of the tool and its arguments. The program cuts the
+  arguments after 200 characters.
+- A line with the time, `<` and the name of the tool, then the text of the result, indented.
+  The line has `(error)` when the call failed. The program shows 24 lines of the result, then
+  a line that gives the number of lines that it did not show.
+
+The program does not show a `status` call. The assistant can send `status` many times in a
+second, and the call does not change the machine.
+
+The output can be one of these:
+
+| `--tool-log` | Output |
+|---|---|
+| `FILE` | An ordinary text file. The program empties it each time that `altairsim` starts. Use a file that is different from the `--log` file. |
+| `pty` or `pty:LINK` | A pseudo-terminal, on macOS and Linux. Open it as for `--mirror pty`. |
+| `socket:PORT` | A TCP port. Connect to it with `nc localhost PORT` or `telnet localhost PORT`. Use this on Windows. |
+| `serial:DEVICE` | A terminal on a serial port, as for `--mirror serial:DEVICE`. |
+
+- The output is watch-only. A key that you type on the pseudo-terminal, socket or serial port
+  goes nowhere.
+- A pseudo-terminal, socket or serial port shows the calls from the time that you open it.
+  A file holds all of the calls.
+- You can give `--tool-log` with `--mirror` and `--log`. The mirror shows the console, and
+  `--tool-log` shows what the assistant does.
+- If the program cannot open the output, it stops with an error before the session starts.
 
 ## Start a project of your own
 
@@ -261,7 +314,8 @@ assistant first tries the way that it has seen most often, even when the files i
 say something else. For example, when you ask it to get a program onto a disk, it tries a host
 tool such as `cpmtools`. That tool does not understand the hard-sectored disks of the Altair.
 The way that works is to build inside the machine over the host bridge, as
-`skills/altairsim-cpm-build/SKILL.md` says. The longer a session runs, the more the assistant goes back to the common way.
+`skills/altairsim-cpm-build/SKILL.md` says. The longer a session runs, the more the assistant goes
+back to the common way.
 
 For this reason:
 
@@ -298,7 +352,11 @@ The tools let an assistant operate the whole machine:
   and its legal range.
 - List the boards in the machine, get and set any property, and add a board.
 - Mount a disk or a tape, and connect a serial line to an endpoint.
-- Examine, deposit, fill, search, save and disassemble memory.
+- Make a sector of a disk bad, to test the retry code of a guest. The tools `disk_fault_add`,
+  `disk_fault_list` and `disk_fault_clear` do what `FAULT` does at the monitor.
+- Examine, deposit, fill, search and disassemble memory. Load memory from a file, and save it to a
+  file.
+- Reset the machine, or turn its power off and on.
 - Run the machine, type at its console and read what it prints.
 - Start the machine and let it run between tool calls, for example to run a server on the guest,
   or two machines that talk to each other. Then stop it.
@@ -306,7 +364,12 @@ The tools let an assistant operate the whole machine:
 - Save the state of the whole machine in a snapshot, and restore it.
 
 When no tool does what it needs, such as a conditional breakpoint or an octal listing, the
-`monitor` tool runs any monitor command and returns its text.
+`monitor` tool runs any monitor command and returns its text. Two commands are different there:
+
+- **`RUN` sets the PC and returns.** The guest runs when the assistant uses the `run` or the `start`
+  tool.
+- **A `!` command is refused**, because the output of a host shell command would go between the
+  server's messages.
 
 This manual has no tool reference, because the server describes its own tools. `tools/list`
 returns every tool, and `board_types` returns every board type. Their answers always match your
@@ -332,8 +395,11 @@ are the most important:
   in the monitor. To take the console back after you connect its unit to another endpoint,
   such as `pty`, connect the unit to `console` again. The server writes only JSON-RPC to
   stdout.
-- A `run` **never blocks**. It stops when `until` matches, when the guest waits at a prompt, or
-  at `timeout_ms`. `timeout_ms` is a limit, not a wait.
+- A relative path in a tool starts from the folder of the machine file, as it does in the monitor.
+  For example, `mem_load` finds the file that `SAVE code.bin 100-1FF` wrote.
+- A `run` **never blocks**. It stops when `until` matches, when the guest waits at a prompt, at a
+  `HLT`, at a breakpoint, or at `timeout_ms`. The `stopped` field gives the reason. `timeout_ms` is
+  a limit, not a wait.
 - `stop_at` stops a `run` when the PC gets to an address. The instruction at that address does
   not run. The reply gives `stopped` as `stop-at`. The stop is for that one `run` only. It is
   not a breakpoint, and `BREAK` does not list it. If the PC is already at the address, the
@@ -345,6 +411,8 @@ are the most important:
   send a string such as `"0xFF00"`, the server refuses the call and tells you the number to
   send.
 - A control byte is a JSON `\uXXXX` escape: `\u0003` is `Ctrl-C`. `\x03` is not JSON.
+- Each character from `\u0000` to `\u00ff` is one byte to the guest: `\u00f0` is the byte
+  `F0`. The server refuses a character above `\u00ff`.
 - Some clients send the text as you write it, and do not make a JSON escape from it. With such
   a client, use the `TYPE` command through the `monitor` tool. `TYPE` has its own escapes:
   `\r`, `\"`, `\^C` for `Ctrl-C` and `\xHH` for a byte. `HELP TYPE` gives the full list.

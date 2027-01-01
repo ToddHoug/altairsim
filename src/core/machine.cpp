@@ -62,6 +62,19 @@ Board* Machine::adopt(std::unique_ptr<Board> b) {
 
 void Machine::pump() {
     bus.busClock().pump(clock);  // before the boards, so each reads this slice's count
+
+    // A TERMINAL OPENED OR A `title` WAS SET: name every line after its unit (Board::unitTitle,
+    // issue #940) before the boards pump, so a new terminal window opens with its name and not
+    // its connect string. Only the backplane knows which unit a stream is on, as with the
+    // greeting below. Nothing changed -- nearly every slice -- is one compare.
+    if (ByteStream::titleEpoch() != titleEpochSeen_) {
+        titleEpochSeen_ = ByteStream::titleEpoch();
+        for (auto& b : boards_)
+            for (const auto& u : b->units())
+                if (u.kind == UnitKind::Serial)
+                    if (ByteStream* s = b->unitStream(u.name)) s->setTitle(b->unitTitle(u.name));
+    }
+
     for (auto& b : boards_) b->pump();
 
     // A CALLER ANSWERED A LISTENER THAT GREETS, and only the backplane can say which
@@ -94,6 +107,17 @@ uint64_t Machine::rxBytes() const {
     uint64_t n = 0;
     for (const auto& b : boards_) n += b->rxBytes();
     return n;
+}
+
+Machine::LineActivity Machine::lineActivity() {
+    LineActivity a;
+    for (auto& b : boards_) {
+        a.emptyPolls += b->emptyPolls();
+        for (const auto& u : b->units())
+            if (u.kind == UnitKind::Serial)
+                if (const ByteStream* s = b->unitStream(u.name)) a.txBytes += s->txBytes();
+    }
+    return a;
 }
 
 bool Machine::burn(uint16_t addr, uint8_t v, std::string& why) {
@@ -227,8 +251,16 @@ constexpr char     kMagic[8]     = {'A', 'L', 'T', 'R', 'S', 'N', 'P', '1'};
 // 3: the `sbc` board gained its auto-start latch and the onboard 1K RAM in its state.
 // 4: the `ss1` 8253 keeps each counter's phase in pin-49 ticks, not its load T-state.
 // 5: the `cadzilla` board gained its overlay SRAM in its state.
-// 6: the `cadzilla` ACRTC keeps the Pr06/Pr0C/Pr0D bits that RPR reads back.
-constexpr uint32_t kFormatVersion = 6;
+// 6: the Z80 core keeps the last NMI* level it saw (the edge detector).
+// 7: every UART keeps two transmit deadlines, the holding and the shift register (#899).
+// 8: the `ss1` 2651 keeps the TxEN state of its transmitter: a byte held, a byte sent (#908).
+// 9: the `hostbridge` board keeps a guest's SET_CLOCK request until it is applied (#918).
+// 10: the 8251 keeps a byte that waits for its transmit clock, and has synchronous mode.
+// 11: the 8255 keeps the input latches and the flags of mode 1.
+// 12: the `cadzilla` ACRTC keeps the silence after an AREA stop (until ABT).
+// 13: the `polydd` board keeps the track count that it read at power-on.
+// 14: the `cadzilla` ACRTC keeps the start address on the screen apart from SAR1 (#1089).
+constexpr uint32_t kFormatVersion = 14;
 
 // The format in which each board's state last changed in a way that a length check cannot
 // see. RESTORE does not trust such a board's section in an older file; the board starts at
@@ -239,7 +271,8 @@ uint32_t stateSince(const std::string& type) {
     static const struct {
         const char* type;
         uint32_t    since;
-    } kRows[] = {{"acr", 2}, {"sol", 2}, {"sbc", 3}, {"ss1", 4}, {"cadzilla", 6}};
+    } kRows[] = {{"acr", 2}, {"sol", 2}, {"sbc", 10}, {"ss1", 8}, {"cadzilla", 14}, {"z80", 6}, {"hostbridge", 9},
+                 {"vgzcb", 11}, {"vgbs", 10}, {"vgbsii", 10}, {"polydd", 13}};
     for (const auto& row : kRows)
         if (type == row.type) return row.since;
     return 1;
@@ -417,6 +450,7 @@ bool Machine::restore(const std::string& path, std::string& err,
     bus.invalidateDecode();
     for (auto& b : boards_) {
         b->intChanged();
+        b->nmiChanged();
         b->holdChanged();
     }
     return true;
@@ -472,11 +506,12 @@ std::vector<std::string> Machine::drainBoardLog() {
     std::vector<std::string> out;
     for (auto& b : boards_) {
         for (auto& s : b->drainLog()) out.push_back(s);
-        // ...AND THE FAR END OF EVERY LINE, for a board that speaks for itself. A board
-        // that overrides drainLog() (the 2SIO: "this cable cannot do that baud rate")
-        // returns its chips' messages and never asked the stream, so what the STREAM had
-        // to say was lost: where a `pty` line is (issue #685), a log file that could not
-        // be written. Board's default has already taken these, and then this finds none.
+        // ...AND THE FAR END OF EVERY LINE. This is the ONLY place a stream's log is
+        // drained: a board's drainLog() returns its own and its chips' messages and
+        // never asks the stream. Before #685 nothing asked it for a board that overrides
+        // drainLog(), so where a `pty` line is, or a log file that could not be written,
+        // was lost; before #893 three boards and the Board default drained it too, each
+        // with its own prefix.
         for (const auto& u : b->units()) {
             ByteStream* line = b->unitStream(u.name);
             if (!line) continue;

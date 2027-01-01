@@ -1,8 +1,9 @@
 # Dual IDE (CF) — S100Computers 8255 IDE/CompactFlash controller
 
 **Status:** done (2026-08). Boots **CP/M 3** (non-banked) to `A>` off a CompactFlash card image,
-through the V2 Z80 CPU board's MASTER monitor. `altairsim dualide`. Pair
-with `dualsd` for the full A:/B:(CF) + C:/D:(SD) system (`altairsim dualidesd`).
+through the V2 Z80 CPU board's MASTER monitor. Paired with `dualsd` it is the full
+A:/B:(CF) + C:/D:(SD) system (`tests/acceptance/machines/dualidesd.toml`). The *User Manual*
+shows the machine file for the CF board alone.
 
 ## The real hardware
 
@@ -65,7 +66,8 @@ See `reference/dual-ide-card.md` for the complete tables and BIOS fragments.
 - Two `[[board.drive]]` sub-units = the two CF sockets. Each holds a `MediaFile` opened via
   `openMedia(resolvePath(mount), ro, err)` — the **same** `cardimg` medium `dualsd` uses (a raw
   `.img` plus a sibling `.geo`). The board addresses it **directly by byte offset**
-  (`readAt/writeAt(lba·512,…)`), never wrapping it in `DiskImage`.
+  (`readAt/writeAt(lba·512,…)`), never wrapping it in `DiskImage`. `mount()`
+  refuses a medium with no declared size (`requireCardGeometry`), as `dualsd` does.
 - **Status:** BSY always 0, RDY set with a card present, DRQ during a transfer, ERR in bit 0 —
   exactly what `IDEwaitnotbusy` `(st&0xC0)==0x40` and `IDEwaitdrq` `(st&0x88)==0x08` poll.
 - **Does not master the bus; no interrupts** — programmed I/O only.

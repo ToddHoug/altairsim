@@ -109,6 +109,15 @@ sio1:a: connected to console
 This is not an error. If two boards read one keyboard, each one would get about half the
 characters. `SHOW CONSOLE` shows which unit has the console, and the console settings.
 
+`SET sio1:a connect=console` takes the console in the same way. `BOARDS ADD` does too, when you give
+`connect=console` to a board that has that setting, such as `lpc`.
+
+The rule is the same for `console` with a log file or a mirror, such as `console|session.log`. That
+unit takes the console too. If the file or the mirror cannot open, the first unit keeps the console.
+
+**A machine file that connects two units to the console does not load.** The error names the two
+units.
+
 ## Use telnet to connect to the guest
 
 Connect a unit to a `telnet:` port, and the guest has a serial port with a terminal on it:
@@ -145,21 +154,63 @@ the guest a second terminal, connect unit `b`: write `sio0:b` at the monitor, or
 ### `socket:` or `telnet:`
 
 Both raise carrier when a caller connects, and drop it when the caller leaves. The guest cannot
-tell them apart. They differ in what they send to the far end:
+tell them apart. While no caller is connected, the line discards what the guest sends, and the
+guest does not wait. A caller who connects before `RUN` gets everything from the first byte.
+They differ in what they send to the far end:
 
 | | `socket:` | `telnet:` |
 |---|---|---|
-| Use it for | another program or another machine | a **person** with `telnet` or `nc` |
+| Use it for | a program: another `altairsim`, a script, or a terminal program in raw mode | a **person** with a telnet client |
 | What goes on the line | the bytes of the guest, and nothing else | the bytes of the guest, and the Telnet settings for echo and single keys |
-| What the person sees | each key two times, and a whole line sent at Enter | each key one time, sent when it is pressed |
+| What a telnet client shows | each key two times, and a whole line sent at Enter | each key one time, sent when it is pressed |
 | Greeting | none, unless you add `?banner` | one line with the machine, the unit and the port |
 
-Use `telnet:` when a person types to the guest. Use `socket:` when a program is at the far end:
-one `altairsim` connected to another, a file transfer, or a tool that uses raw bytes.
+Use `telnet:` when a person connects with a telnet client. The person can also send files with
+XMODEM on the same line. Use `socket:` when a program is at the far end, or a terminal program
+in raw mode.
+
+`nc` does not use the Telnet protocol. On a `telnet:` line, `nc` shows the Telnet settings as
+stray characters.
 
 A `telnet` client on a raw `socket:` shows each key two times, because the client and the guest
 both echo it. Enter sends a whole line, with a line feed in place of the carriage return. You
 cannot fix this from the keyboard. The Telnet protocol sets up the two ends to agree.
+
+### See the bytes that wait on a line
+
+`SHOW <id>:<unit>` shows one unit. For a serial unit, it also shows two counts:
+
+- `rx waiting`: the bytes that came from the host and that the guest has not read.
+- `tx waiting`: the bytes that the guest sent and that the host has not taken.
+
+```
+altairsim> CONNECT sio0:b socket:2399
+sio0:b: connected to socket:2399
+altairsim> SHOW sio0:b
+sio0:b  (serial)
+  holds       socket:2399
+  rx waiting  0
+  tx waiting  0
+
+  property         value            legal
+  ---------------- ---------------- --------------------------------
+  baud             9600             50..76800
+  interrupt        none             none|int|vi0|vi1|vi2|vi3|vi4|vi5|vi6|vi7
+  dcd              ground           ground|wired
+  cts              ground           ground|wired
+  lines            DCD CTS RTS brk  (show-only)
+  connect          socket:2399      
+```
+
+A program on a `socket:` line can write many bytes at one time. The write of the program ends
+before the guest reads the bytes. The guest reads them at the baud rate of the unit. To know
+when the guest has read all the bytes, send `SHOW sio0:b` until `rx waiting` is 0.
+
+A `tx waiting` count that does not go down shows that the host does not read the line. When
+the line holds as many bytes as it can, the guest waits to send.
+
+The counts are the bytes that altairsim holds. Your computer can also hold bytes for a socket
+or a serial port, and altairsim cannot see those bytes.
 
 ### The connect banner
 
@@ -178,10 +229,8 @@ banner is only for a port that listens. On a line that calls out, the program re
 
 ## A terminal in its own window
 
-A telnet client must be installed and pointed at the correct port. It changes any byte that
-looks like a telnet command, which can break cursor sequences and file transfers. A modern
-terminal also emulates a modern terminal, not the ADM-3A or VT52 that the software of the period
-expects.
+A telnet client must be installed and pointed at the correct port. A modern terminal also may
+not emulate the ADM-3A or VT52 that the software of the period expects.
 
 `terminal` is a terminal that the program draws itself, in its own window:
 
@@ -229,6 +278,75 @@ the configuring chapter describes. With `crt = true`, a `width` opens the window
 
 The window has its own settings for changing bytes, under `[terminal]`. See "The built-in
 terminal has these too", below.
+
+### The name of a terminal window
+
+**A terminal window shows the name of its unit, such as `sio0:a`.** The name is in the title bar
+of the window, after the name of the machine. The name is also on a grey bar at the top of the
+window, in the font of the terminal. The guest does not see the bar. The screen keeps its rows
+and columns.
+
+To give a window a different name, set `title` on its unit:
+
+```
+altairsim> SET sio0:a TITLE=tty1
+```
+
+In a machine file:
+
+```toml
+  [board.unit.a]
+  connect = "terminal"
+  title   = "tty1"
+```
+
+- **Every serial unit has `title`.** With an empty `title`, the window shows the name of the
+  unit.
+- **A window that is open changes its name at once.** The name stays with the unit when you
+  connect the unit again.
+- **To remove the grey bar, set `titlebar` off.** Type `SET TERMINAL titlebar=off`, or write
+  `titlebar = false` under `[terminal]`. The title bar of the window still shows the name.
+
+### Type in a terminal window
+
+**A key that you type in a terminal window goes down the line of that window.** A machine with
+two terminal windows has two keyboards. The window that has the focus gets the keys. A key that
+you type in the window of a video board, such as a VDM-1, goes to the console of the guest, as
+before.
+
+### Copy from a terminal window
+
+**Drag with the left mouse button to select text, then press `Cmd-C` on a Mac, or
+`Ctrl-Shift-C` on Windows and Linux.** The selected cells show in reverse video. The selection
+goes in reading order, from the cell where you started to the cell where you stopped. `Ctrl-C`
+alone does not copy. The guest gets `Ctrl-C`.
+
+- **With no selection, `Cmd-C` copies the full screen.** Use this to give the screen to another
+  program or to an AI assistant.
+- **Each screen row is one line.** The blanks at the end of a row are not copied. When you copy
+  the full screen, the blank rows at the bottom are not copied.
+- **A key that you type removes the selection.** A click without a drag also removes it.
+- **The selection stays on the same cells.** If the guest scrolls the screen, the selected cells
+  can show different text. Copy before the screen moves.
+- **The window has no scrollback.** You can copy only the text that is on the screen. To keep
+  all the output of the guest, write a log with `?fmt=text` (see "A log of plain text",
+  below).
+
+### Paste into a terminal window
+
+**Press `Cmd-V` on a Mac, or `Ctrl-Shift-V` on Windows and Linux, to paste the clipboard into
+the window.** The text goes down the line of that window as keys, the same as if you typed it.
+You can paste a command, a BASIC program, or text into an editor. `Ctrl-V` alone does not
+paste. The guest gets `Ctrl-V`, as from a real terminal.
+
+- **Each line end becomes a CR**, the byte that the Return key sends. A line end at the end of
+  the text stays, so a pasted command line runs.
+- **TAB and printable ASCII stay.** Other control characters are removed. A character that is
+  not ASCII, such as a curly quote, arrives as `?`, so that you can see it and correct it.
+- **The simulator keeps each key.** The keys wait on the line until the guest reads them. A
+  guest program can still ignore keys that come while it is busy, as with a fast typist. For a
+  long BASIC program, paste a small number of lines at a time, or move the file with the host
+  bridge (`R`).
 
 ## Call another computer
 
@@ -715,8 +833,9 @@ the fault in the wrong place.
 
 ## The console settings change bytes, and a line does not
 
-**The console settings are the only part of the program that changes a byte. Every serial line
-is 8-bit clean.** No board has a setting that clears a bit.
+**The console settings, and the same settings of the terminal window, are the only part of the
+program that changes a byte. Every serial line is 8-bit clean.** No board has a setting that clears
+a bit.
 
 | Setting | What it does |
 |---|---|
@@ -810,6 +929,7 @@ The built-in `terminal` window draws the text itself, so it has the same kind of
 | `echo` | shows your keys locally, for half-duplex software |
 | `bell` | passes `Ctrl-G` to the terminal. On by default |
 | `bsdel` | makes Backspace and Delete send the same code: `off` (the default), `bs`, or `del` |
+| `titlebar` | shows the name of the unit on a grey bar at the top of the window. On by default |
 
 Set them with `SET TERMINAL k=v`, read them with `SHOW TERMINAL`, or put a `[terminal]` table in
 a machine file. The settings apply to the `terminal` line that is open.

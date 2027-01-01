@@ -59,6 +59,9 @@ public:
     bool    decodes(const BusCycle& c) const override;
     uint8_t read(const BusCycle& c) override;
     void    write(const BusCycle& c) override;
+    // A PROM read has no side effect, so DISASM, HISTORY and NEXT can have the byte a read
+    // would get. Only snoop() releases the shadow, and a peek is not a cycle it can see.
+    bool    peek(uint16_t addr, uint8_t& out) const override;
 
     // ---- the boot PROM shadows low RAM over PHANTOM* until A5 releases it ----
     bool assertsPhantom(const BusCycle& c) const override;
@@ -81,6 +84,12 @@ public:
     std::vector<UnitDef> units() const override;
     bool mount(const std::string& unit, const std::string& path, bool ro, std::string& err) override;
     bool unmount(const std::string& unit, std::string& err) override;
+
+    // Bad sectors on a mounted disk (#966): FAULT, the machine file's `faults`, and a `fault`
+    // debug flag that writes one line each time one is used.
+    bool        takesFaults(const std::string& unit) const override;
+    DiskFaults* faults(const std::string& unit) override;
+    std::vector<std::string> debugFlags() const override { return {"fault"}; }
 
     std::vector<std::string> subUnitTables() const override { return {"drive"}; }
     std::vector<Property>    subUnitProperties(const std::string& table) const override;

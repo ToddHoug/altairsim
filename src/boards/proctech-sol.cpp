@@ -62,6 +62,7 @@ uint8_t SolBoard::read(const BusCycle& c) {
     switch ((uint8_t)(c.port() - base_)) {
         case 0:  // F8 -- serial status
             if (clock_) serial_.poll(*clock_);  // the receiver runs on its own clock
+            serial_.statusRead();
             return serialStatus();
         case 1:  // F9 -- serial data (the read strobe clears Data Available)
             if (clock_) serial_.poll(*clock_);
@@ -83,6 +84,8 @@ uint8_t SolBoard::read(const BusCycle& c) {
             // not the machine. Still one strobe at a time: nothing is latched while the
             // last key is unread.
             latchKeyboard();
+            tapeUart_.statusRead();
+            if (!kbHave_) ++kbEmptyPolls_;  // SOLOS asked for a key and there was none (#948)
             return generalStatus();
         case 3:  // FB -- tape (CUTS) data. The read strobe clears Tape Data Ready.
             if (clock_) tapeUart_.poll(*clock_);
@@ -542,7 +545,7 @@ std::vector<Property> SolBoard::properties() {
     return p;
 }
 
-std::vector<Property> SolBoard::unitProperties(const std::string& unit) {
+std::vector<Property> SolBoard::boardUnitProperties(const std::string& unit) {
     // A DECK GETS NO `connect`, AND THAT IS THE POINT OF THE UNIT KIND. What is on the
     // end of a cassette line is a cassette; offering an endpoint would advertise a
     // socket where the hardware has a transport.
@@ -713,7 +716,7 @@ std::vector<Property> SolBoard::unitProperties(const std::string& unit) {
         // time for a WAV; an estimate from the current baud for a byte tape.
         Property pos;
         pos.name = "position";
-        pos.help = "Where this deck's head is now: mm:ss / total (percent) -- read-only";
+        pos.help = "Where this deck's head is now: mm:ss / total (percent) -- show-only";
         pos.kind = Kind::Str;
         pos.get  = [this, d] {
             return Value::ofStr(d->tape ? tapeCounterText(deckSeconds(d, d->tape->pos()),
@@ -909,15 +912,12 @@ bool SolBoard::connect(const std::string& unit, const std::string& endpoint,
         err = "no endpoint resolver installed";
         return false;
     }
-    // A machine-file in:/out: PATH is relative to the machine file; rebase the copy the
-    // resolver opens (rebaseEndpointPaths knows the grammar). describe() then echoes the
-    // resolved path, which reloads idempotently. Nothing else in the grammar is a path.
+    // A machine-file in:/out: PATH is relative to the machine file. openEndpoint() rebases
+    // the copy it opens, and the line still describes itself as typed (issue #953).
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(endpoint, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, endpoint, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;

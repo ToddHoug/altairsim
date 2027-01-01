@@ -69,7 +69,9 @@ derived from. It is here for the notes; the list itself is `HELP`'s, which print
 | `SY` | SYMBOLS | |
 | `STA` | STARTUP | `ST` is still STEP, which is higher in the table |
 | `U` | UNMOUNT | not DISMOUNT — see above |
+| `FA` | FAULT | `F` stays FILL, which is higher in the table |
 | `DISC` | DISCONNECT | |
+| `DISP` | DISPLAY | `DISPLAY CLOSE` closes every window until the next run. `SET DISPLAY` sets the windows |
 | `CONS` | CONSOLE | **configures** the console. It does not start the machine — RUN does |
 | `CONN` | CONNECT | any endpoint — `HELP CONNECT` lists them |
 | `RES` | RESET | it sits with POWER, and it pays three letters — see above |
@@ -99,16 +101,16 @@ altairsim> HELP
 
   BO[ARDS]          B[REAK]           COM[PARE]         C[ONFIG]
   CONN[ECT]         CONS[OLE]         DE[POSIT]         DI[SASM]
-  DISC[ONNECT]      DO                D[UMP]            E[DIT]
-  EX[AMINE]         F[ILL]            HE[LP]            H[ISTORY]
-  I[N]              L[OAD]            MA[CHINE]         M[OUNT]
-  MOV[E]            N[EXT]            NO[BREAK]         NOP[ASTE]
-  O[UT]             PA[STE]           P[OWER]           Q[UIT]
-  REGI[ON]          RE[GS]            RES[ET]           REST[ORE]
-  R[UN]             SA[VE]            SEA[RCH]          SE[T]
-  SH[OW]            SN[APSHOT]        STA[RTUP]         S[TEP]
-  SY[MBOLS]         T[RACE]           TY[PE]            U[NMOUNT]
-  W[HO]
+  DISC[ONNECT]      DISP[LAY]         DO                D[UMP]
+  E[DIT]            EX[AMINE]         FA[ULT]           F[ILL]
+  HE[LP]            H[ISTORY]         I[N]              L[OAD]
+  MA[CHINE]         M[OUNT]           MOV[E]            N[EXT]
+  NO[BREAK]         NOP[ASTE]         O[UT]             PA[STE]
+  P[OWER]           Q[UIT]            REGI[ON]          RE[GS]
+  RES[ET]           REST[ORE]         R[UN]             SA[VE]
+  SEA[RCH]          SE[T]             SH[OW]            SN[APSHOT]
+  STA[RTUP]         S[TEP]            SY[MBOLS]         T[RACE]
+  TY[PE]            U[NMOUNT]         W[HO]
 
   Type the part before the [brackets].
   HELP <command> for the usage and examples -- e.g. HELP DUMP.
@@ -169,7 +171,7 @@ altairsim> EX
 
 The bits are there because the panel showed them on eight LEDs, and because when you are down to one byte you are usually looking at a flag.
 
-EXAMINE keeps **its own cursor**, separate from DUMP's. They step by different amounts — a byte versus a page — and sharing one latch would mean a `D` silently threw your examine position 256 bytes down the road.
+EXAMINE and DUMP do not share a cursor. EXAMINE's is the program counter (below), and DUMP has a resume mark of its own. They step by different amounts — a byte versus a page — and sharing one latch would mean a `D` silently threw your examine position 256 bytes down the road.
 
 ### EXAMINE *is* the CPU
 
@@ -196,7 +198,7 @@ no CPU in this machine.  BOARDS ADD 8080 cpu0
 
 There is no exception any more. `EX 0 RAW mem0` was one — the PROM burner reaching behind the bus, needing no CPU because it ran no cycle — and it went when `RAW` did (§10.2). Reading behind the bus bought nothing: a ROM answers reads like any other chip, and a bank or a board the CPU cannot see is one you *select* (`SET mem0 bank=3`). Writing behind it is real and survives, as `LOAD … ROM`.
 
-**EXAMINE is the only memory command that needs a CPU.** DUMP, DEPOSIT, FILL, SEARCH, COMPARE and MOVE all work on an empty backplane, because you have to be able to debug the simulator without a processor in it (Patrick, 2026-07-11).
+**EXAMINE and DEPOSIT are the only memory commands that need a CPU.** DUMP, EDIT, FILL, SEARCH, COMPARE and MOVE all work on an empty backplane, because you have to be able to debug the simulator without a processor in it (Patrick, 2026-07-11).
 
 ## BOARDS is the backplane
 
@@ -204,15 +206,17 @@ There is no exception any more. `EX 0 RAW mem0` was one — the PROM burner reac
 
 ```
 altairsim> BOARDS
-  ID    TYPE        I/O       UNITS                                                               MEMORY
-  ----  ----------  --------  ------------------------------------------------------------------  --------------------------------
-  fp0   fp          FF        -                                                                   -
-  cpu0  8080        -         1 cpu: 8080                                                         -
-  sio0  2sio        10,12     2 serial: a*, b                                                     -
-  dsk0  dcdd        08,09,0A  4 disk: drive0(empty), drive1(empty), drive2(empty), drive3(empty)  -
-  hb0   hostbridge  B0,B1     -                                                                   -
-  mem0  memory      -         1 rom: rom0                                                         0000-DFFF  ram  56K
-                                                                                                  FF00-FFFF  rom  dbl  phantom:all
+  ID     TYPE        I/O       UNITS                            MEMORY
+  -----  ----------  --------  -------------------------------  --------------------------------
+  fp0    fp          FF        -                                -
+  cpu0   8080        -         1 cpu: 8080                      -
+  sio0   2sio        10,12     2 serial: a*, b                  -
+  dsk0   dcdd        08,09,0A  4 disk: drive0(empty),           -
+                                 drive1(empty), drive2(empty),
+                                 drive3(empty)
+  hb0    hostbridge  B0,B1     -                                -
+  mem0   memory      -         -                                0000-FFFF  ram  64K
+  prom0  memory      -         1 rom: rom0                      FF00-FFFF  rom  dbl  phantom:all
 
   * holds the console
 ```
@@ -243,7 +247,7 @@ altairsim> MOUNT ACR:TAPE tape.bin          (with two cassettes in the machine)
 ACR: ambiguous -- acr0 acr1. Name the one you mean.
 ```
 
-**All of this is the *prompt's* grammar, and it stops at the prompt.** A machine file is matched exactly: an `[[board]] id = "acr"` that silently reached into the base and modified `acr0` would be a config that does something other than what it says. Same line this project already draws for relative paths (`docs/config.md`) — what you *type* and what a *file* says are resolved by different rules, on purpose. The machine files shipped in `machines/` all spell their units out in full.
+**All of this is the *prompt's* grammar, and it stops at the prompt.** A machine file is matched exactly: an `[[board]] id = "acr"` that silently reached into the base and modified `acr0` would be a config that does something other than what it says. What you *type* can be short, because you see the answer at once. What a *file* says must be exact, because nobody is there to see it. The machine files shipped in `machines/` all spell their units out in full.
 
 ## SHOW BUS IRQ is the only window onto the interrupt wiring
 
@@ -257,6 +261,7 @@ INTERRUPTS
   88-VI   vi0              enabled, current level 7 (live)
 
   LINE  VECTOR             STRAPPED             NOW
+  ----  -----------------  -------------------- -------
   VI0   RST 0  C7 -> 0000  --                   --
   ...
   VI7   RST 7  FF -> 0038  sio0:a               WINS  <-- vi0 will jam FF
@@ -266,14 +271,17 @@ INTERRUPTS
 
 `MASKED` is the row worth knowing about: the line is **still being pulled**, and the 88-VI's current-level register is refusing it. That is exactly what a service routine does to itself on entry (so that its own level cannot interrupt it), and in every other view it is indistinguishable from a lost interrupt.
 
+A board other than an 88-VI can watch the lines. The second row of the report is then `VI`, with the id of that board. On the PolyMorphic `polycpu`, the order is reversed: `VI7` is the highest and gives `RST 0`. The `VECTOR` column shows the vectors of the board that is in the machine.
+
 ### It tells you when your machine is wrong
 
-Like `SHOW BUS CONTENTION`, this view has opinions, because the two ways of mis-wiring interrupts both produce a machine that runs, looks right, and never interrupts:
+Like `SHOW BUS CONTENTION`, this view has opinions, because each of these ways of mis-wiring interrupts produces a machine that runs, looks right, and never interrupts:
 
 - **A `vi*` strap with no 88-VI in the machine.** Nothing watches the VI lines, so the card pulls its wire and the wire goes nowhere. *This simulator shipped that bug for months:* a `vi3` strap parsed, validated, saved, and drove nothing.
 - **An `int` strap *with* an 88-VI present.** The manual forbids it outright — *"A system designed to use the 88-VI may not have any I/O board strapped for single level interrupt"* — and it fails as a wrong vector rather than an error.
+- **An `int` strap with a processor board that does not connect pin 73**, which is the `polycpu`. The interrupt goes nowhere.
 
-Both are reported by name under `WARNINGS`, along with a pin 73 that is asserted while the CPU has interrupts disabled.
+Each one is reported by name under `WARNINGS`, along with a pin 73 that is asserted while the CPU has interrupts disabled.
 
 **Straps are found generically.** Every interrupt jumper in the machine — the 2SIO's (one per channel), the 88-SIO's two, the disk controller's, the 88-VI's own RTC — comes from one constructor, so a board added next year appears in this view for free, with no list to maintain anywhere. A bare `SHOW BUS` prints a short `INTERRUPTS` summary of the same thing.
 
@@ -286,9 +294,11 @@ Both are reported by name under `WARNINGS`, along with a pin 73 that is asserted
 | the backplane | what RUN does |
 |---|---|
 | a unit holds the console | the guest gets the keyboard — every key, including ^C — and the machine runs at the CPU board's `clock_hz` (flat out unless you set one) |
-| nothing holds the console | there is nothing to hand over, so it just runs, flat out |
+| nothing holds the console | there is nothing to hand over, so it just runs, at the same `clock_hz` |
 
 Both stop on a breakpoint, on a HLT nothing can wake, and on STOP, and both say which. That is why GO had nothing left to be.
+
+**`RUN [addr] [UNTIL "text"] [TIMEOUT=<seconds>]` (#1041)** adds two stops, so a `startup` list can wait for a guest prompt. `UNTIL` stops once the guest has printed the text **and then reads an empty console** — the judgement the idle nap uses (`guestIsWaiting`), held for two slices as the MCP `run` holds it. The text alone is not enough: the CCP prints `A>` before each SUBMIT line but reads the line from `$$$.SUB`. The watch is on `Console::writeRaw`, so UNTIL needs a unit on the host console. `TIMEOUT` is wall-clock seconds and sets `failed_`. With UNTIL, the piped `input ended` stop is off: the operator asked for the text, and TIMEOUT is the limit.
 
 ### STOP (^E) is the stop key. ^C is not.
 
@@ -315,6 +325,7 @@ altairsim> CONSOLE
 console  (the host keyboard and screen -- not a tty)
 
   property         value            legal
+  ---------------- ---------------- ----------
   stop             0x5              0x1..0x1F
   base             hex              hex|octal
   history          50               0..10000
@@ -387,6 +398,10 @@ sio1:b: connected to console
 **Exactly one unit may hold it, because there is exactly one keyboard.** Two boards reading it would each get half your keystrokes — invisible until you are debugging why every other character vanished. Interactively, connecting a second one **steals** it and says who from: you are moving the cable, and the last port you plug in is the one you meant.
 
 **A config file that names two consoles is refused.** There is no "last" about a file — it is a typo, not a decision — so it fails the load and names both offenders.
+
+**A tap does not change any of this.** A unit on `console|FILE` or `console|socket:PORT` holds the console as a unit on `console` does. `CONNECT` opens the tap first and takes the console second. If the tap cannot open, the unit that held the console keeps it.
+
+**`SET` and `BOARDS ADD` take the console as `CONNECT` does.** `SET sio1:b connect=console` prints the same `console taken from sio0:a`. On a board whose `connect` is a setting of the board, such as `lpc` or `fdcplus`, use `SET lpt0 connect=console` or `BOARDS ADD lpc lpt0 connect=console`. A `BOARDS ADD` that is refused takes nothing.
 
 ### The keyboard is buffered by the host
 

@@ -2,11 +2,9 @@
 //
 // WHERE A RELATIVE PATH IS RELATIVE TO (docs/config.md).
 //
-// There are exactly two answers, and the whole of this file exists to keep them
-// from being confused with each other:
-//
-//   A path WRITTEN INSIDE a machine file is relative to THAT FILE.
-//   A path TYPED at the prompt is relative to THE SHELL.
+//   A path WRITTEN INSIDE a file (a machine file, a script) is relative to THAT FILE.
+//   A path TYPED at the prompt, or given to an --mcp tool, is relative to THE MACHINE's
+//   directory -- the folder its file was loaded from.
 //
 // The first is what makes a machine file portable. `tapes/MitsPS2/ps2int.toml`
 // says `MOUNT acr0:tape "PS2-MON.TAP"` and means the tape lying next to it -- so
@@ -15,11 +13,9 @@
 // repository, and a machine file that only works from the repository root is a
 // machine file that only works for us.
 //
-// The second is not a compromise, it is the other half of the rule. When the
-// operator types `MOUNT dsk0:drive1 "scratch.dsk"` they mean the scratch.dsk they
-// can see in the shell they are standing in. Resolving THAT against some config
-// file's directory would be the trap: a command whose meaning depends on which
-// machine happens to be loaded.
+// The second gives one disk one name. `MOUNT dsk0:drive1 "scratch.dsk"` at the prompt and
+// `mount = "scratch.dsk"` in the machine file are the same file, whatever shell the program
+// was started from. A built-in machine has no directory, so its base is the shell's.
 //
 // So: the loader tells a board which window it is in (Board::setConfigDir), and
 // the board asks this. Nobody guesses, and there is no search path -- a file is
@@ -43,10 +39,16 @@ namespace altair {
 //   - if the home directory cannot be found, the `~` is left in place, so the
 //     error the operator sees still shows exactly what they typed.
 //
-// A `~` written INSIDE a machine file is NOT expanded -- that path is meant to be
-// portable and handed to someone else, and `~` is host-specific. resolveFrom()
-// applies this only on the typed (empty-dir) side for that reason.
+// A `~` written INSIDE a machine file or a script is NOT expanded -- that path is meant
+// to be portable and handed to someone else, and `~` is host-specific. Nothing below the
+// prompt can tell the two apart, so whoever TAKES a typed path calls this at once: the
+// monitor's commands when no file is running, and the --mcp tools. What a board stores is
+// then the full path, and CONFIG SAVE writes no `~` (issue #1101).
 std::string expandUser(const std::string& path);
+
+// For the end of an error about `path`: why a `~` in it named nothing. "" when `path` has
+// no leading `~`. A typed `~` is expanded before it can fail, so one that did came from a file.
+std::string tildeNote(const std::string& path);
 
 // The directory `file` lives in, or "" if it names no directory at all.
 //
@@ -58,7 +60,8 @@ std::string dirOf(const std::string& file);
 
 // `path`, as seen from `dir`. Returns `path` untouched when there is nothing to do:
 //
-//   - `dir` is empty          -- no config directory; the shell's cwd stands.
+//   - `dir` is empty          -- no config directory; the shell's cwd stands. This is NOT
+//                                "somebody typed it": dirOf("x.toml") is empty too.
 //   - `path` is absolute      -- it already says where it is.
 //   - `path` has a SCHEME     -- `builtin:dbl` is not a file and must never become
 //                                one. Two or more letters before the ':', so a

@@ -1,5 +1,7 @@
 #include "boards/tarbell.h"
 
+#include "core/debuglog.h"
+
 #include "core/bus.h"
 #include "core/clock.h"
 #include "core/roms.h"
@@ -95,6 +97,14 @@ bool TarbellBoardBase::decodes(const BusCycle& c) const {
     // bootstrap's sector lands in the RAM under the shadow.
     if (c.type == Cycle::MemRead) return assertsPhantom(c);
     return false;
+}
+
+// Asks decodes(), as the bus does for a read, so the two cannot disagree: the enable, the DIP,
+// the flip-flop and A5 all decide here too.
+bool TarbellBoardBase::peek(uint16_t addr, uint8_t& out) const {
+    if (!decodes(BusCycle{Cycle::MemRead, addr, 0, false})) return false;
+    out = prom_[addr & 0x1F];
+    return true;
 }
 
 uint8_t TarbellBoardBase::read(const BusCycle& c) {
@@ -433,19 +443,9 @@ std::vector<UnitDef> TarbellBoardBase::units() const {
     return u;
 }
 
-static int driveIndex(const std::string& unit, int count) {
-    if (unit.rfind("drive", 0) != 0) return -1;
-    const std::string n = unit.substr(5);
-    if (n.empty()) return -1;
-    for (char ch : n)
-        if (ch < '0' || ch > '9') return -1;
-    int i = std::stoi(n);
-    return (i >= 0 && i < count) ? i : -1;
-}
-
 bool TarbellBoardBase::mount(const std::string& unit, const std::string& path, bool ro,
                          std::string& err) {
-    int i = driveIndex(unit, drives_);
+    int i = driveUnitIndex(unit, drives_);
     if (i < 0) {
         err = "no unit `" + unit + "` on " + id + " (it has drive0.." +
               std::to_string(drives_ - 1) + ")";
@@ -481,6 +481,8 @@ bool TarbellBoardBase::mount(const std::string& unit, const std::string& path, b
     d.img  = std::move(img);
     d.path = path;
     d.drv.mount(d.img.get(), ro);
+    d.drv.setDebug([this] { return (const dbg::Channel*)debugChannel(); }, kFaultDebugBit,
+                   "drive" + std::to_string(i));
     d.drv.setHeadTrack(0);
     // Both Tarbell generations format. The per-track byte budget and recorded density come from
     // the chip's data rate at Write Track time (floppy-drive.h), not from the card here -- so a
@@ -499,7 +501,7 @@ bool TarbellBoardBase::mount(const std::string& unit, const std::string& path, b
 }
 
 bool TarbellBoardBase::unmount(const std::string& unit, std::string& err) {
-    int i = driveIndex(unit, drives_);
+    int i = driveUnitIndex(unit, drives_);
     if (i < 0) { err = "no unit `" + unit + "` on " + id; return false; }
 
     Drive& d = drive_[(size_t)i];
@@ -541,6 +543,7 @@ std::vector<Property> TarbellBoardBase::subUnitProperties(const std::string& tab
         x.aliases = {"writeprotect"};
         p.push_back(std::move(x));
     }
+    p.push_back(driveFaultsKey());
     return p;
 }
 
@@ -550,17 +553,17 @@ bool TarbellBoardBase::addSubUnit(const std::string& table, const KeyValues& kv,
         return false;
     }
 
-    int         unit = -1;
+    long long   unit = -1;
     std::string path;
+    std::string faults;
     bool        ro = false;
 
-    // loadSubUnit() has already refused an undeclared key and a `unit` outside range, and
-    // has VALIDATED every value against the schema. It hands us the reader's original text,
-    // so `readonly` must be parsed the SAME way the validator accepted it (parseValue,
-    // case-insensitively: True/On/YES all mean true).
+    // loadSubUnit() has already refused an undeclared key, and it hands us the values it
+    // checked: True, On and YES are all `true` here.
     for (const auto& [k, v] : kv) {
-        if (k == "unit") unit = std::stoi(v);
+        if (k == "unit") unit = std::stoll(v);
         else if (k == "mount") path = v;
+        else if (k == "faults") faults = v;
         else if (k == "readonly") {
             Value bv;
             std::string e;
@@ -574,8 +577,13 @@ bool TarbellBoardBase::addSubUnit(const std::string& table, const KeyValues& kv,
         return false;
     }
 
-    if (path.empty()) return true;
-    return mount("drive" + std::to_string(unit), path, ro, err);
+    if (path.empty()) {
+        if (faults.empty()) return true;
+        err = "`faults` needs a disk: give `mount` in the same table";
+        return false;
+    }
+    if (!mount("drive" + std::to_string(unit), path, ro, err)) return false;
+    return applyDriveFaults(drive_[(size_t)unit].drv, faults, err);
 }
 
 std::vector<Board::SubUnit> TarbellBoardBase::subUnits() const {
@@ -589,6 +597,7 @@ std::vector<Board::SubUnit> TarbellBoardBase::subUnits() const {
         su.fields.push_back({"unit", std::to_string(i), false});  // DECIMAL: a count
         su.fields.push_back({"mount", d.path, true});
         if (d.img->readOnly()) su.fields.push_back({"readonly", "true", false});
+        if (!d.drv.faults().empty()) su.fields.push_back({"faults", d.drv.faults().toText(), true});
         out.push_back(std::move(su));
     }
     return out;
@@ -618,7 +627,10 @@ void TarbellBoardBase::serialize(StateWriter& w) const {
     w.u32((uint32_t)dataRate_);
     w.boolean(armed_);
     w.u32((uint32_t)drive_.size());
-    for (const Drive& d : drive_) w.u32((uint32_t)d.drv.headTrackRaw());
+    for (const Drive& d : drive_) {
+        w.u32((uint32_t)d.drv.headTrackRaw());
+        d.drv.faults().serialize(w);  // the bad sectors and their counts (#966)
+    }
     chip_->serialize(w);
 }
 
@@ -630,8 +642,14 @@ void TarbellBoardBase::deserialize(StateReader& r) {
     armed_    = r.boolean();
     uint32_t n = r.u32();
     for (uint32_t i = 0; i < n; ++i) {
-        int head = (int)r.u32();
-        if (i < drive_.size()) drive_[i].drv.setHeadTrack(head);
+        int        head = (int)r.u32();
+        DiskFaults spare;
+        if (i < drive_.size()) {
+            drive_[i].drv.setHeadTrack(head);
+            drive_[i].drv.faults().deserialize(r);
+        } else {
+            spare.deserialize(r);
+        }
     }
     chip_->deserialize(r);
     applySelection();  // re-attach the selected drive and re-apply side/rate
@@ -841,5 +859,13 @@ void TarbellDdBoard::deserialize(StateReader& r) {
     dma_.deserialize(r);
     holdChanged();  // a snapshot taken mid-burst restores an armed channel; re-drive pHOLD
 }
+
+bool TarbellBoardBase::takesFaults(const std::string& unit) const { return driveUnitIndex(unit, drives_) >= 0; }
+
+DiskFaults* TarbellBoardBase::faults(const std::string& unit) {
+    const int i = driveUnitIndex(unit, drives_);
+    return (i >= 0 && drive_[(size_t)i].img) ? &drive_[(size_t)i].drv.faults() : nullptr;
+}
+
 
 } // namespace altair

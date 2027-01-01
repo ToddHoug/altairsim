@@ -366,14 +366,51 @@ void test_ss1() {
         g.program();
         CHECK((g.status() & kTxRDY) != 0, "idle: ready");
 
+        // DOUBLE-buffered (#899): a byte to an idle transmitter goes straight to the shift
+        // register, so TxRDY stays set and only TxEMT drops. A second byte fills the holding
+        // register and drops TxRDY until the first has left.
         g.u.writeData('X', g.clk);
-        CHECK((g.status() & kTxRDY) == 0, "the instant a character goes out, TxRDY clears -- BUSY");
-        CHECK((g.status() & kTxEMT) == 0, "and TxEMT (D2) too: the shift register is busy");
-        CHECK(g.tty->out() == "X", "and the character really is on the line");
+        CHECK((g.status() & kTxRDY) != 0, "one byte: straight to the shift register -- still ready");
+        CHECK((g.status() & kTxEMT) == 0, "but TxEMT (D2) drops: the shift register is busy");
+        g.u.writeData('Y', g.clk);
+        CHECK((g.status() & kTxRDY) == 0, "a second byte while the first shifts: TxRDY clears -- BUSY");
+        CHECK(g.tty->out() == "XY", "and both characters really are on the line");
 
+        g.advance(kChar - kBit);
+        CHECK((g.status() & kTxRDY) == 0, "a bit time before X has left: still busy");
+        g.advance(2 * kBit);
+        CHECK((g.status() & kTxRDY) != 0, "X has left: Y moves to the shift register, TxRDY set");
+        CHECK((g.status() & kTxEMT) == 0, "and TxEMT still clear while Y shifts");
+
+        g.advance(kChar);
+        CHECK((g.status() & kTxEMT) != 0, "Y has left too: TxEMT set, nothing left to send");
+    }
+
+    SECTION("SS-1 2651 -- TxEN (command D0) gates TxRDY and TxEMT, as a real SS-1 reads them");
+    {
+        // The status values a real SS-1 read in each state (#908).
+        UartRig g;
+        CHECK(g.status() == 0xC0, "power-on, not programmed: no TxRDY, no TxEMT");
+        g.program(0x4E, 0x7E, 0x26);  // TxEN off, RxEN|DTR|RTS on
+        CHECK(g.status() == 0xC0, "command 26 (TxEN off): no TxRDY, no TxEMT");
+        g.u.writeCommand(0x27, g.clk);
+        CHECK(g.status() == 0xC1, "command 27: TxRDY, but no TxEMT before a byte has left");
+        g.u.writeData('A', g.clk);
         g.advance(kChar + kBit);
-        CHECK((g.status() & kTxRDY) != 0, "one character time later it is ready again");
-        CHECK((g.status() & kTxEMT) != 0, "and TxEMT set: nothing left to send");
+        CHECK(g.status() == 0xC5, "a byte has left: TxRDY and TxEMT");
+        g.u.writeCommand(0x26, g.clk);
+        CHECK(g.status() == 0xC0, "command 26 again: both clear");
+
+        // A byte written while TxEN is off waits in the chip, and leaves when TxEN is set.
+        g.u.writeData('B', g.clk);
+        g.advance(kChar + kBit);
+        CHECK(g.status() == 0xC0, "a byte written with TxEN off: still no TxRDY or TxEMT");
+        CHECK(g.tty->out() == "A", "and the byte has not left");
+        g.u.writeCommand(0x27, g.clk);
+        CHECK(g.tty->out() == "AB", "command 27 sends the waiting byte");
+        CHECK(g.status() == 0xC1, "it is in the shift register: TxRDY, no TxEMT");
+        g.advance(kChar + kBit);
+        CHECK(g.status() == 0xC5, "it has left: TxRDY and TxEMT");
     }
 
     SECTION("SS-1 2651 -- a character is clocked in over a frame time");
@@ -620,6 +657,50 @@ void test_ss1() {
         CHECK(!h.t.out(2, h.now), "odd N: low from tick 3");
     }
 
+    SECTION("SS-1 8253 -- mode 3 read-back: steps by 2, reloads N each half period");
+    {
+        // 16 latched reads of counter 2 on a real SS-1 (#908), the first 32 ticks after the
+        // load and each one 76 ticks after the last. The same reads of a mode 2 load of 1001
+        // fit the same 32 and 76.
+        struct Real { uint16_t n; uint16_t reads[16]; };
+        static const Real kReal[] = {
+            {1000, {936, 784, 632, 480, 328, 176, 24, 872, 720, 568, 416, 264, 112, 960, 808, 656}},
+            {1001, {938, 786, 634, 482, 330, 178, 26, 874, 722, 570, 418, 266, 114, 964, 812, 660}},
+            {1003, {940, 788, 636, 484, 332, 180, 28, 878, 726, 574, 422, 270, 118, 970, 818, 666}},
+        };
+        for (const Real& r : kReal) {
+            TimerRig g;
+            g.t.writeControl(ctrl(2, kBoth, 3), g.now);
+            g.t.writeCounter(2, (uint8_t)(r.n & 0xFF), g.now);
+            g.t.writeCounter(2, (uint8_t)(r.n >> 8), g.now);
+            g.advance(32);
+            for (int i = 0; i < 16; ++i) {
+                g.t.writeControl(ctrl(2, 0 /*latch*/, 0), g.now);
+                uint8_t lo = g.t.readCounter(2, g.now);
+                uint8_t hi = g.t.readCounter(2, g.now);
+                std::string what = "mode 3 N=" + std::to_string(r.n) + " read " +
+                                   std::to_string(i) + ": got " +
+                                   std::to_string((hi << 8) | lo) + ", the real board read " +
+                                   std::to_string(r.reads[i]);
+                CHECK(((hi << 8) | lo) == r.reads[i], what.c_str());
+                g.advance(76);
+            }
+        }
+
+        // A whole period of a small odd count: N, then N-1 .. 2 high; N, then N-3 .. 2 low.
+        // It never reads 0 or more than N.
+        TimerRig h;
+        h.t.writeControl(ctrl(2, kLsb, 3), h.now);
+        h.t.writeCounter(2, 7, h.now);
+        const uint16_t want7[] = {7, 6, 4, 2, 7, 4, 2, 7};
+        for (int i = 0; i < 8; ++i) {
+            std::string what = "mode 3 N=7 tick " + std::to_string(i) + ": got " +
+                               std::to_string(h.t.count(2, h.now));
+            CHECK(h.t.count(2, h.now) == want7[i], what.c_str());
+            h.advance(1);
+        }
+    }
+
     SECTION("SS-1 8253 -- nextEdge reports the next OUT transition");
     {
         TimerRig g;
@@ -636,6 +717,42 @@ void test_ss1() {
         g.t.writeCounter(1, 10, g.now);
         uint64_t b1 = g.now;
         CHECK(g.t.nextEdge(1, g.now) == b1 + 9, "mode 2 next edge is the low pulse (count 1)");
+    }
+
+    SECTION("SS-1 8253 -- roseBetween finds a rising OUT edge between two samples");
+    {
+        // The board samples OUT at moments of its own choosing; a mode 2 low pulse is one
+        // tick wide, so a rising edge can lie between two samples that both read high.
+        TimerRig g;
+        CHECK(!g.t.roseBetween(0, g.now, g.now + 1000), "a disarmed counter never rises");
+
+        g.t.writeControl(ctrl(0, kLsb, 2), g.now);  // mode 2, N = 10: low at 9, high at 10
+        g.t.writeCounter(0, 10, g.now);
+        uint64_t b = g.now;
+        CHECK(!g.t.roseBetween(0, b, b + 9), "mode 2: the low tick is a fall, not a rise");
+        CHECK(g.t.roseBetween(0, b + 9, b + 10), "mode 2: OUT rises at the reload");
+        CHECK(g.t.out(0, b + 5) && g.t.out(0, b + 15) && g.t.roseBetween(0, b + 5, b + 15),
+              "mode 2: high at both samples, and still a rise between them");
+        CHECK(!g.t.roseBetween(0, b + 10, b + 19), "mode 2: no rise inside one period");
+        CHECK(!g.t.roseBetween(0, b + 15, b + 15), "an empty interval has no edge");
+
+        g.t.writeControl(ctrl(1, kLsb, 3), g.now);  // mode 3, N = 10: rises at 10, 20, ...
+        g.t.writeCounter(1, 10, g.now);
+        b = g.now;
+        CHECK(g.t.roseBetween(1, b + 3, b + 12), "mode 3: the rise at the period boundary");
+        CHECK(!g.t.roseBetween(1, b + 11, b + 19), "mode 3: the fall at mid-period is not a rise");
+
+        g.t.writeControl(ctrl(2, kLsb, 0), g.now);  // mode 0, N = 100: one rise, at TC
+        g.t.writeCounter(2, 100, g.now);
+        b = g.now;
+        CHECK(g.t.roseBetween(2, b + 50, b + 150), "mode 0: the rise at terminal count");
+        CHECK(!g.t.roseBetween(2, b + 100, b + 200), "mode 0: and none after it");
+
+        g.t.writeControl(ctrl(2, kLsb, 4), g.now);  // mode 4, N = 5: low at 5, high at 6
+        g.t.writeCounter(2, 5, g.now);
+        b = g.now;
+        CHECK(!g.t.roseBetween(2, b, b + 5), "mode 4: the strobe's fall is not a rise");
+        CHECK(g.t.roseBetween(2, b + 5, b + 6), "mode 4: OUT rises one tick after the strobe");
     }
 
     SECTION("SS-1 8253 -- BCD counting");
@@ -1020,6 +1137,74 @@ void test_ss1() {
         CHECK(ss1->slave().isr() == 0x00, "the default IR7 sets no slave in-service bit");
     }
 
+    SECTION("SS-1 board -- a request gone before the acknowledge is the default IR7, not FFh");
+    {
+        // Flat out, the 8253 counts host time, and the card's alarm is a T-state estimate.
+        // So OUT can fall with nothing re-driving pin 73: the CPU still sees the interrupt
+        // and acknowledges it. A real 8259A answers that INTA with its default IR7. Before,
+        // the SS-1 claimed the cycle only while the request was live, so nothing drove the
+        // bus, an 8086 read vector FFh, and pin 73 stayed up for the next instruction too.
+        Machine  m;
+        uint64_t ns = 1000000000;
+        m.bus.busClock().setHostNs([&ns] { return ns; });
+        auto* ss1 = buildIntMachine(m);
+        std::string err;
+        setProperty(*(dynamic_cast<Board*>(m.find("cpu0"))), "clock_hz", "0", err);  // flat out
+
+        // Timer 0, mode 3, N = 100: OUT high 50 ticks (25 us), then low 50 ticks.
+        m.bus.ioWrite(0x57, ctrl(0, kLsb, 3));
+        m.bus.ioWrite(0x54, 100);
+        initSs1Pics(m, 0x50, (uint8_t)(~(1u << 7) & 0xFFu), (uint8_t)(~(1u << 1) & 0xFFu), 0x15);
+        ns += 30000;  // tick 60: the low half
+        m.pump();
+        CHECK(!m.bus.intPending(), "OUT low: nothing asking");
+        ns += 25000;  // tick 110: OUT rose at 100
+        m.pump();
+        CHECK(m.bus.intPending(), "the rising edge raises slave IR1 -> master IR7 -> pin 73");
+
+        ns += 30000;  // tick 170: OUT fell at 150, and nothing ran to see it
+        CHECK(m.bus.intPending(), "pin 73 still shows the request the CPU last saw");
+        CHECK(m.bus.intAck() == 0xCD, "INTA 1: the SS-1 answers, the bus does not float");
+        CHECK(m.bus.intAck() == 0x1C, "INTA 2: the slave's IR7 address low (0x221C)");
+        CHECK(m.bus.intAck() == 0x22, "INTA 3: address high");
+        CHECK(ss1->master().isr() == 0x00 && ss1->slave().isr() == 0x00,
+              "the default IR7 sets no in-service bit, so no EOI is owed");
+        CHECK(!m.bus.intPending(), "and pin 73 drops: the CPU does not take it again");
+    }
+
+    SECTION("SS-1 board -- edge mode: a mode 2 rate generator interrupts each period");
+    {
+        // Mode 2's OUT is low for one tick a period. The card samples OUT when it runs,
+        // which almost never lands on that tick, so both samples read high. The rising
+        // edge comes from the counter's schedule instead.
+        Machine  m;
+        uint64_t ns = 1000000000;
+        m.bus.busClock().setHostNs([&ns] { return ns; });
+        buildIntMachine(m);
+        std::string err;
+        setProperty(*(dynamic_cast<Board*>(m.find("cpu0"))), "clock_hz", "0", err);  // flat out
+
+        // Timer 0, mode 2, N = 100: low for tick 99, high again at 100 (50 us a period).
+        m.bus.ioWrite(0x57, ctrl(0, kLsb, 2));
+        m.bus.ioWrite(0x54, 100);
+        initSs1Pics(m, 0x50, (uint8_t)(~(1u << 7) & 0xFFu), (uint8_t)(~(1u << 1) & 0xFFu), 0x15);
+        ns += 40000;  // tick 80
+        m.pump();
+        CHECK(!m.bus.intPending(), "OUT high since ICW1, no edge yet");
+        ns += 20000;  // tick 120: the low tick and the rise both went by
+        m.pump();
+        CHECK(m.bus.intPending(), "the rise between two high samples raises pin 73");
+        CHECK(m.bus.intAck() == 0xCD, "INTA 1: CALL");
+        CHECK(m.bus.intAck() == 0x04, "INTA 2: the slave's IR1 address low (0x2204)");
+        CHECK(m.bus.intAck() == 0x22, "INTA 3: address high");
+        m.bus.ioWrite(0x52, 0x20);  // EOI the slave
+        m.bus.ioWrite(0x50, 0x20);  // and the master
+        CHECK(!m.bus.intPending(), "served: nothing asking");
+        ns += 50000;  // tick 220: the next period's rise at 200
+        m.pump();
+        CHECK(m.bus.intPending(), "the next period asks again");
+    }
+
     SECTION("SS-1 board -- the UART's RxRDY interrupts through the cascade");
     {
         Machine m;
@@ -1100,6 +1285,48 @@ void test_ss1() {
         CHECK(m.bus.intAck() == 0xCD, "INTA 1: CALL");
         CHECK(m.bus.intAck() == 0x08, "INTA 2: the MASTER's vector low (0x0200 + 2*4 = 0x0208)");
         CHECK(m.bus.intAck() == 0x02, "INTA 3: address high");
+    }
+
+    SECTION("SS-1 board -- VI7* is slave IR0 (J8 pins 8-9), through the cascade");
+    {
+        // Another board pulls VI7: an IO-4 strapped to put its idle transmitter on VI7.
+        Machine m;
+        m.bus.setVerify(true);
+        auto*       ss1 = buildIntMachine(m);
+        std::string err;
+        auto*       io  = m.add("io4", "io0", err);
+        CHECK(io != nullptr, "add an IO-4");
+        if (io) CHECK(setUnitProperty(*io, "a", "tx_int", "vi7", err), "strap its transmitter to VI7");
+        m.power();
+        // Master: only IR7 (the cascade). Slave: only IR0.
+        initSs1Pics(m, 0x50, (uint8_t)(~(1u << 7) & 0xFFu), (uint8_t)(~(1u << 0) & 0xFFu));
+
+        CHECK(m.bus.viLines() == (1u << 7), "the IO-4 is pulling VI7");
+        CHECK((ss1->slaveLive() & 0x01) != 0, "VI7 is on slave IR0");
+        CHECK(m.bus.intPending(), "slave IR0 -> master IR7 -> pin 73");
+        CHECK(ss1->intWinner() == 7, "SHOW BUS IRQ reports VI7 as the winner");
+        CHECK(m.bus.intAck() == 0xCD, "INTA 1: CALL");
+        CHECK(m.bus.intAck() == 0x00, "INTA 2: the slave's IR0 vector low (0x2200 + 0*4)");
+        CHECK(m.bus.intAck() == 0x22, "INTA 3: address high");
+
+        if (io) setUnitProperty(*io, "a", "tx_int", "none", err);
+        CHECK(m.bus.viLines() == 0, "the IO-4 lets go of VI7");
+        CHECK((ss1->slaveLive() & 0x01) == 0, "and slave IR0 drops");
+        CHECK(ss1->intWinner() == -1, "nothing wins");
+    }
+
+    SECTION("SS-1 board -- TxRDY on slave IR6 waits for TxEN, as on a real SS-1");
+    {
+        Machine m;
+        auto* ss1 = buildIntMachine(m);
+        m.bus.ioWrite(0x5E, 0x4E);  // UART MR1: 8N1
+        m.bus.ioWrite(0x5E, 0x7E);  // MR2: 9600
+        CHECK((ss1->slaveLive() & (1u << 6)) == 0, "not programmed: slave IR6 is low");
+        m.bus.ioWrite(0x5F, 0x26);  // command: RxEN|DTR|RTS, TxEN off
+        CHECK((ss1->slaveLive() & (1u << 6)) == 0, "command 26 (TxEN off): slave IR6 is low");
+        m.bus.ioWrite(0x5F, 0x27);  // TxEN on
+        CHECK((ss1->slaveLive() & (1u << 6)) != 0, "command 27: TxRDY raises slave IR6");
+        CHECK(m.bus.ioRead(0x5D) == 0xC1, "and the status port reads 41 with DSR and DCD");
     }
 
     SECTION("SS-1 board -- an interrupt actually vectors the CPU through the CALL");

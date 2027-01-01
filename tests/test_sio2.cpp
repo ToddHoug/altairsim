@@ -3,6 +3,8 @@
 #include "boards/mits-88cpu.h"
 #include "boards/s100-memory.h"
 #include "boards/mits-2sio.h"
+#include "config/toml.h"
+#include "core/debuglog.h"
 #include "core/machine.h"
 #include "core/roms.h"
 #include "host/console.h"
@@ -11,11 +13,48 @@
 #include "host/stream.h"
 
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <functional>
 #include <sstream>
 
 using namespace altair;
 
 namespace {
+
+// THE GUEST'S INIT, which every 6850 needs before it does anything. A real chip comes up
+// held in its internal power-on reset, and only a master reset releases it (issue #938):
+// until then TDRE reads 0, nothing is sent and the receiver is off. Period software does
+// the two OUTs; so does every test here that wants a working channel. The second byte is
+// 0x00 -- the control register the chip powered up with -- so a test written against
+// that word format (7E2, RTS on, no interrupts) still measures what it always measured.
+void initAcia(Bus& bus, uint8_t port) {
+    bus.ioWrite(port, 0x03);  // master reset: ends the power-on hold
+    bus.ioWrite(port, 0x00);  // a real divide ratio: ends the reset
+}
+
+// Route the debug sink to a scratch file while `f` runs, and return what landed there.
+std::string debugCapture(const std::function<void()>& f) {
+    namespace fs = std::filesystem;
+    std::string     err;
+    const fs::path  p = fs::temp_directory_path() / "altair_sio2_debug.log";
+    std::error_code ec;
+    fs::remove(p, ec);
+    dbg::setSink(dbg::Sink::File, p.string(), err);
+    f();
+    dbg::setSink(dbg::Sink::Stderr, "", err);  // closes + flushes the file
+    std::ifstream     in(p, std::ios::binary);
+    const std::string s((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    in.close();
+    fs::remove(p, ec);
+    return s;
+}
+
+int countOf(const std::string& s, const std::string& what) {
+    int n = 0;
+    for (size_t at = s.find(what); at != std::string::npos; at = s.find(what, at + 1)) ++n;
+    return n;
+}
 
 // A machine with a 2SIO in it, and a scripted terminal on channel A. Built by
 // hand rather than from a .toml, so that a config bug cannot make these go red.
@@ -63,6 +102,8 @@ struct Rig {
 
         m.add("8080", "cpu0", err);
         m.power();
+        initAcia(m.bus, base);
+        initAcia(m.bus, (uint8_t)(base + 2));
     }
 
     void run(int steps) {
@@ -163,8 +204,20 @@ void test_sio2() {
 
         CHECK((g.m.bus.ioRead(0x10) & 0x02) != 0, "TDRE set before we send");
 
+        // The 6850 is DOUBLE-buffered (reference/6850.md): a byte to an idle transmitter
+        // moves to the shift register "within 1 bit-time of the write", and only that
+        // transfer sets TDRE. A real MC68B50 measured on #899 had TDRE back 0.6 to 1.5
+        // bit times after the write. A second byte waits in the transmit data register
+        // until the first has left.
+        const uint64_t bitT = (uint64_t)(2000000 / 9600);  // 208 T-states
         g.m.bus.ioWrite(0x11, 'X');
-        CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "TDRE CLEAR the instant we send");
+        CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "one byte: TDRE clear until the transfer");
+        g.m.clock.advance(bitT - 1);
+        CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "still clear one T-state before one bit time");
+        g.m.clock.advance(1);
+        CHECK((g.m.bus.ioRead(0x10) & 0x02) != 0, "one bit time later: X is in the shift register");
+        g.m.bus.ioWrite(0x11, 'Y');
+        CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "TDRE CLEAR the instant a second byte waits");
 
         // 9600 baud, 11 bits, 2 MHz -> 2,291 T-states. Just short of it: still busy.
         uint64_t charT = (uint64_t)(2000000 * 11 / 9600);
@@ -172,9 +225,65 @@ void test_sio2() {
         CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "still clear one T-state early");
 
         g.m.clock.advance(2);
-        CHECK((g.m.bus.ioRead(0x10) & 0x02) != 0, "set once the character has left");
+        CHECK((g.m.bus.ioRead(0x10) & 0x02) != 0, "set once the first character has left");
 
-        CHECK(g.tty->out() == "X", "and the byte really went out the line");
+        CHECK(g.tty->out() == "XY", "and both bytes really went out the line");
+    }
+
+    SECTION("88-2SIO -- write-then-poll pays one bit time per byte, poll-then-write none (#899)");
+    {
+        // The reporter's test on a real 88-2SIO (MC68B50, 9600 baud, 8N2): send bytes
+        // with 3,000 T-states of work after each, longer than a character. Poll first and
+        // then write, and the line is always free. Write first and then poll, and each
+        // byte also waits for the transfer to the shift register. The real board measured
+        // 129 us (258 T-states) more per byte. The model must give one bit time, to within
+        // one pass of the poll loop (IN + ANI + JZ = 27 T-states).
+        auto perByte = [](bool writeFirst) {
+            Rig g;
+            g.m.bus.ioWrite(0x10, 0x11);  // 8N2
+            const uint8_t n = 20;
+            if (writeFirst)
+                g.load({
+                    0x06, n,           // 0000: MVI B,n
+                    0x3E, 'U',         // 0002: MVI A,'U'
+                    0xD3, 0x11,        // 0004: OUT 11
+                    0xDB, 0x10,        // 0006: IN 10
+                    0xE6, 0x02,        // 0008: ANI 02
+                    0xCA, 0x06, 0x00,  // 000A: JZ 0006
+                    0x0E, 200,         // 000D: MVI C,200  -- 15 x 200 = 3,000 T of work
+                    0x0D,              // 000F: DCR C
+                    0xC2, 0x0F, 0x00,  // 0010: JNZ 000F
+                    0x05,              // 0013: DCR B
+                    0xC2, 0x02, 0x00,  // 0014: JNZ 0002
+                    0x76,              // 0017: HLT
+                });
+            else
+                g.load({
+                    0x06, n,           // 0000: MVI B,n
+                    0xDB, 0x10,        // 0002: IN 10
+                    0xE6, 0x02,        // 0004: ANI 02
+                    0xCA, 0x02, 0x00,  // 0006: JZ 0002
+                    0x3E, 'U',         // 0009: MVI A,'U'
+                    0xD3, 0x11,        // 000B: OUT 11
+                    0x0E, 200,         // 000D: MVI C,200
+                    0x0D,              // 000F: DCR C
+                    0xC2, 0x0F, 0x00,  // 0010: JNZ 000F
+                    0x05,              // 0013: DCR B
+                    0xC2, 0x02, 0x00,  // 0014: JNZ 0002
+                    0x76,              // 0017: HLT
+                });
+            uint64_t t0 = g.m.clock.now();
+            for (int i = 0; i < 1000000 && !g.m.cpu()->halted(); ++i) g.run(1);
+            CHECK(g.tty->out() == std::string(n, 'U'), "every byte went out");
+            return (long long)(g.m.clock.now() - t0) / n;
+        };
+        long long pollFirst  = perByte(false);
+        long long writeFirst = perByte(true);
+        long long extra      = writeFirst - pollFirst;
+        const long long bitT = 2000000 / 9600;
+        CHECK(pollFirst > 3000 && pollFirst < 3200, "poll, then write: the work and the loop only");
+        CHECK(extra >= bitT - 27 && extra <= bitT + 27,
+              "write, then poll: one bit time more per byte, to within one poll pass");
     }
 
     SECTION("88-2SIO -- THERE IS NO baud = 0, and the receiver's gap is why");
@@ -232,7 +341,9 @@ void test_sio2() {
         // told what a Teletype is -- it falls out of the control register.
         Rig g;
         g.m.bus.ioWrite(0x10, 0x08);  // word select 010: 7 data, even parity, 1 stop
-        g.m.bus.ioWrite(0x11, 'X');
+        g.m.bus.ioWrite(0x11, 'X');   // to the shift register, one bit time later...
+        g.m.clock.advance((uint64_t)(2000000 / 9600));
+        g.m.bus.ioWrite(0x11, 'Y');   // ...and this one waits for it to leave
         uint64_t ten = (uint64_t)(2000000 * 10 / 9600);
         g.m.clock.advance(ten - 1);
         CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "7E1: still busy at 10 bits - 1");
@@ -338,6 +449,7 @@ void test_sio2() {
         // POWER, though, is a different signal. The machine was switched OFF and ON.
         g.m.power();
         CHECK((g.m.bus.ioRead(0x10) & 0x01) == 0, "power-on-clear: the receiver IS empty");
+        CHECK((g.m.bus.ioRead(0x10) & 0x02) == 0, "...and the chip is held: TDRE is 0 until a master reset");
         CHECK(g.sio->channel("a")->endpoint() == "scripted", "...and the terminal is still plugged in");
     }
 
@@ -354,6 +466,61 @@ void test_sio2() {
 
         // A's line never saw it. Two chips, not one chip with an index.
         CHECK(g.tty->out().empty(), "a: heard nothing -- the channels are independent");
+    }
+
+    SECTION("88-2SIO -- a board added to a RUNNING machine comes up held too (#938)");
+    {
+        // No power cycle after the add: the chips were never reset, so they are in their
+        // power-on reset exactly as a fresh chip is. This is the issue's own repro.
+        Machine     m;
+        std::string err;
+        CHECK(m.add("2sio", "sio0", err) != nullptr, "the board goes in");
+        CHECK((m.bus.ioRead(0x10) & 0x02) == 0, "held: TDRE is 0");
+        m.bus.ioWrite(0x10, 0x15);
+        CHECK((m.bus.ioRead(0x10) & 0x02) == 0, "a control word alone does not release it");
+        m.bus.ioWrite(0x10, 0x03);
+        m.bus.ioWrite(0x10, 0x15);
+        CHECK((m.bus.ioRead(0x10) & 0x02) != 0, "a master reset, then a control word: TDRE is 1");
+    }
+
+    SECTION("88-2SIO -- `SET 6850 DEBUG=reset` names a channel used before its master reset");
+    {
+        dbg::Channel* ch = dbg::find("6850");
+        CHECK(ch != nullptr, "the 6850 debug channel exists");
+        std::string err;
+        CHECK(ch && ch->enable("reset", err), "and it has a `reset` flag");
+        Machine m;
+        m.add("2sio", "sio0", err);
+        m.power();
+        std::string log = debugCapture([&] {
+            for (int i = 0; i < 100; ++i) (void)m.bus.ioRead(0x10);  // a status-poll loop
+            m.bus.ioWrite(0x11, 0x41);
+            m.bus.ioWrite(0x11, 0x42);
+            m.bus.ioWrite(0x10, 0x15);
+            (void)m.bus.ioRead(0x13);
+            m.bus.ioWrite(0x12, 0x03);  // channel B: the right init, which is not logged
+            m.bus.ioWrite(0x12, 0x15);
+            (void)m.bus.ioRead(0x12);
+            m.bus.ioWrite(0x10, 0x03);  // channel A released: nothing more from A
+            m.bus.ioWrite(0x10, 0x15);
+            (void)m.bus.ioRead(0x10);
+            m.bus.ioWrite(0x11, 0x43);
+        });
+        if (ch) ch->disable("reset", err);
+        CHECK(countOf(log, "a port 10: status read before a master reset") == 1,
+              "a status-poll loop is logged ONCE, with the channel and its port");
+        CHECK(countOf(log, "a port 11: data write 41 before a master reset") == 1,
+              "the first data write is logged, with the byte");
+        CHECK(countOf(log, "data write 42") == 0, "the second data write is not");
+        CHECK(countOf(log, "a port 10: control write 15 before a master reset") == 1,
+              "a control word that is not a master reset is logged");
+        CHECK(countOf(log, "b port 13: data read before a master reset") == 1,
+              "a data read is logged, on the other channel");
+        CHECK(countOf(log, "port 12") == 0, "channel B's master reset and what follows: nothing");
+        CHECK(countOf(log, "before a master reset") == 4, "and nothing else");
+        CHECK(debugCapture([&] { m.power(); (void)m.bus.ioRead(0x10); })
+                      .find("a port 10: status read") == std::string::npos,
+              "with the flag off, nothing is logged");
     }
 
     SECTION("88-2SIO -- the base port is a jumper");
@@ -428,8 +595,12 @@ void test_sio2() {
         g.m.bus.ioWrite(0x10, 0x36);
         CHECK(g.m.bus.intPending(), "TDRE is true on an idle transmitter, so it is already asking");
 
-        g.m.bus.ioWrite(0x11, 'A');  // a character goes out; the register is now busy
-        CHECK(!g.m.bus.intPending(), "TDRE fell: the character is still on the wire");
+        g.m.bus.ioWrite(0x11, 'A');  // the data register is full until the transfer
+        CHECK(!g.m.bus.intPending(), "one character: TDRE clear until the shift register takes it");
+        g.m.clock.advance((uint64_t)(2000000 / 9600));  // one bit time
+        CHECK(g.m.bus.intPending(), "one bit time later the data register is empty: asking again");
+        g.m.bus.ioWrite(0x11, 'B');  // a second one waits; the register is now busy
+        CHECK(!g.m.bus.intPending(), "TDRE fell: a character waits behind the one on the wire");
 
         // EI ; HLT. The guest is now doing nothing whatever, and neither is the bus:
         // no cycle runs, no register is touched, and the CPU is parked. The ONLY
@@ -456,6 +627,45 @@ void test_sio2() {
         CHECK((g.m.bus.ioRead(0x12) & 0x02) != 0, "and is READY TO SEND");
         g.m.bus.ioWrite(0x13, 'x');  // must not crash, must not block
         CHECK((g.m.bus.ioRead(0x12) & 0x01) == 0, "and never has anything to say");
+    }
+
+    // THE RUN LOOP'S IDLE SIGNAL, READ ON A LINE THAT IS NOT THE CONSOLE (issue #948). An
+    // XMODEM sender on port B polls B for the receiver's ACK: those are empty polls, the
+    // guest waiting. Its block going out on B is bytes sent, the guest working. Both were
+    // invisible when the run loop watched only the host terminal, so the nap judged port B
+    // by whatever port A happened to be doing.
+    SECTION("88-2SIO -- the machine counts the guest waiting and working on port B (#948)");
+    {
+        Rig  g;
+        auto b = std::make_unique<ScriptedStream>();
+        ScriptedStream* line = b.get();
+        g.sio->channel("b")->connect(std::move(b));
+
+        // Waiting is the GUEST reading a status register and finding no byte. Each status
+        // read of port B counts once on port B's chip -- and nothing on port A, though the
+        // section brings port A's receiver up to date after the access too (that is the
+        // card keeping its other chip current, not the guest asking).
+        const Machine::LineActivity a0 = g.m.lineActivity();
+        (void)g.m.bus.ioRead(0x12);  // port B status, nothing on the line
+        (void)g.m.bus.ioRead(0x12);
+        const Machine::LineActivity a1 = g.m.lineActivity();
+        CHECK(a1.emptyPolls == a0.emptyPolls + 2, "two status reads of an empty port B: two empty polls");
+        CHECK(g.sio->channel("a")->emptyPolls() == 0, "...and none on port A, which the guest never read");
+        CHECK(a1.txBytes == a0.txBytes, "...and nothing was sent");
+
+        g.m.bus.ioWrite(0x13, 'x');  // port B data
+        CHECK(line->out() == "x", "the byte went out on port B");
+        CHECK(g.m.lineActivity().txBytes == a1.txBytes + 1, "a byte sent on port B is counted as work");
+
+        // A byte in the receive register is not a miss: polling B then is not waiting.
+        line->feed("A");
+        g.settle(0x12);  // the byte shifts in; RDRF rises
+        const uint64_t before = g.m.lineActivity().emptyPolls;
+        CHECK((g.m.bus.ioRead(0x12) & 0x01) != 0, "RDRF: port B has the byte");
+        CHECK(g.m.lineActivity().emptyPolls == before, "a status read that finds a byte is not waiting");
+        CHECK(g.m.bus.ioRead(0x13) == 'A', "the guest reads it");
+        (void)g.m.bus.ioRead(0x12);
+        CHECK(g.m.lineActivity().emptyPolls == before + 1, "...and the next status read finds none again");
     }
 
     SECTION("88-2SIO -- the LINE IS 8-BIT CLEAN. The transforms are the console's");
@@ -497,6 +707,7 @@ void test_sio2() {
         m.add("2sio", "sio0", err);
         m.add("memory", "mem0", err);
         m.power();
+        initAcia(m.bus, 0x10);
 
         Monitor mon(m);
         std::ostringstream out;
@@ -561,6 +772,7 @@ void test_sio2() {
         m.add("2sio", "sio0", err);
         m.add("memory", "mem0", err);
         m.power();
+        initAcia(m.bus, 0x10);
 
         Monitor mon(m);
         std::ostringstream out;
@@ -647,6 +859,137 @@ void test_sio2() {
               "and it says who it took it from, out loud");
     }
 
+    SECTION("a tap on the console is still the console (#1098)");
+    {
+        // `console|FILE` reads the same keyboard. The code compared the endpoint with the word
+        // `console`, so CONNECT took nothing and two units read one keyboard.
+        namespace fs = std::filesystem;
+        const fs::path  dir = fs::temp_directory_path() / "altair_console_tap";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        const std::string file = (dir / "t.txt").generic_string();
+        {
+            Machine     m;
+            std::string err;
+            auto*       s0 = dynamic_cast<Sio2Board*>(m.add("2sio", "sio0", err));
+            Monitor     mon(m);
+            auto        say = [&](const std::string& c) {
+                std::ostringstream o;
+                mon.exec(c, o);
+                return o.str();
+            };
+            say("CONNECT sio0:a console");
+            say("CONNECT sio0:b \"console|" + (dir / "no-such-folder" / "t.txt").generic_string() + "\"");
+            CHECK(s0->channel("a")->endpoint() == "console",
+                  "a tap that cannot open leaves the console with sio0:a");
+
+            const std::string took = say("CONNECT sio0:b \"Console|" + file + "\"");
+            CHECK(took.rfind("console taken from sio0:a\n", 0) == 0,
+                  "a tap on the console takes it, and says so first");
+            CHECK(s0->channel("a")->endpoint() == "null", "sio0:a no longer has it");
+            CHECK(say("SHOW CONSOLE").find("held by  sio0:b\n") != std::string::npos,
+                  "SHOW CONSOLE names sio0:b alone");
+            CHECK(say("BOARDS").find("b*") != std::string::npos, "BOARDS marks it as the holder");
+            say("CONNECT sio0:a console");
+            CHECK(s0->channel("b")->endpoint() == "null", "and a bare console takes it back");
+        }
+        {
+            // A machine file with two consoles is refused, whichever of them has the tap.
+            const std::string toml = (dir / "two.toml").string();
+            {
+                std::ofstream f(toml);
+                f << "[[board]]\ntype = \"2sio\"\nid = \"sio0\"\n\n"
+                     "  [board.unit.a]\n  connect = \"console\"\n\n"
+                     "  [board.unit.b]\n  connect = \"console|t2.txt\"\n";
+            }
+            Machine     m;
+            std::string err;
+            CHECK(!loadToml(toml, m, err), "a file with two consoles does not load");
+            CHECK(err.find("sio0:a, sio0:b") != std::string::npos,
+                  ("and it names both: " + err).c_str());
+        }
+        CHECK(endpointIsConsole("console") && endpointIsConsole("CONSOLE|a.txt|socket:2323"),
+              "the console, with a tap or without");
+        CHECK(!endpointIsConsole("null|console") && !endpointIsConsole("socket:2323|a.txt") &&
+                  !endpointIsConsole("consoles"),
+              "and nothing else");
+        fs::remove_all(dir, ec);
+    }
+
+    SECTION("SET connect=console takes the console, as CONNECT does (#1100)");
+    {
+        // SET wired the unit and took the console from nobody, so two units read one keyboard.
+        namespace fs = std::filesystem;
+        const fs::path  dir = fs::temp_directory_path() / "altair_console_set";
+        std::error_code ec;
+        fs::create_directories(dir, ec);
+        Machine m;
+        Monitor mon(m);
+        auto    say = [&](const std::string& c) {
+            std::ostringstream o;
+            mon.exec(c, o);
+            return o.str();
+        };
+        // The unit that holds the console, from SHOW CONSOLE. Two holders are both in it.
+        auto holder = [&] {
+            const std::string s = say("SHOW CONSOLE");
+            const size_t      p = s.find("held by  ");
+            return p == std::string::npos ? std::string() : s.substr(p + 9, s.find('\n', p) - p - 9);
+        };
+        auto stateOf = [&](const char* id, const char* unit) {
+            for (const auto& u : m.find(id)->units())
+                if (u.name == unit) return u.state;
+            return std::string("?");
+        };
+        say("BOARDS ADD 2sio sio0");
+        say("CONNECT sio0:a console");
+
+        // A unit's own setting.
+        std::string said = say("SET sio0:b connect=console");
+        CHECK(said == "console taken from sio0:a\nsio0:b: connect=console\n",
+              ("SET says first who it took the console from: " + said).c_str());
+        CHECK(holder() == "sio0:b", ("sio0:b alone holds it: " + holder()).c_str());
+        CHECK(stateOf("sio0", "a") == "null", "sio0:a is on null");
+        said = say("SET sio0:b connect=console");
+        CHECK(said == "sio0:b: connect=console\n" && holder() == "sio0:b",
+              "the holder takes it from nobody");
+
+        // A tap on the console. One that cannot open takes nothing.
+        const std::string bad = (dir / "no-such-folder" / "t.txt").generic_string();
+        said = say("SET sio0:a connect \"console|" + bad + "\"");
+        CHECK(said.find("taken") == std::string::npos && said.find(bad) != std::string::npos,
+              ("a tap that cannot open is refused: " + said).c_str());
+        CHECK(holder() == "sio0:b", "and leaves the console with sio0:b");
+        said = say("SET sio0:a CONNECT \"CONSOLE|" + (dir / "t.txt").generic_string() + "\"");
+        CHECK(said.rfind("console taken from sio0:b\n", 0) == 0, "a tap takes it, in any case");
+        CHECK(holder() == "sio0:a", ("sio0:a alone holds it: " + holder()).c_str());
+
+        // Another endpoint, and another setting, take nothing.
+        CHECK(say("SET sio0:b connect=loopback").find("taken") == std::string::npos &&
+                  say("SET sio0:a baud=9600").find("taken") == std::string::npos &&
+                  holder() == "sio0:a",
+              "only the console is taken");
+
+        // `connect` as a setting of the BOARD: the board has one line.
+        say("BOARDS ADD lpc lpt0");
+        CHECK(say("SET lpt0 connect=console") ==
+                  "console taken from sio0:a\nlpt0: connect=console\n",
+              "a board's own connect takes the console");
+        CHECK(holder() == "lpt0:prn", ("lpt0:prn alone holds it: " + holder()).c_str());
+
+        // On the line that adds the board. A board that is not added takes nothing.
+        CHECK(say("BOARDS ADD c700 c0 port=04 connect=console nosuch=1").find("taken") ==
+                      std::string::npos &&
+                  holder() == "lpt0:prn",
+              "a board that is refused leaves the console where it was");
+        said = say("BOARDS ADD c700 c0 port=04 connect=console");
+        CHECK(said == "console taken from lpt0:prn\nc0: c700 added\n",
+              ("BOARDS ADD takes it: " + said).c_str());
+        CHECK(holder() == "c0:prn", ("c0:prn alone holds it: " + holder()).c_str());
+        say("CONNECT c0:prn null");  // closes the console; the tap closed with its unit
+        fs::remove_all(dir, ec);
+    }
+
     SECTION("88-2SIO -- an INTERRUPT-DRIVEN echo, end to end, with no VI board");
     {
         // ACCEPTANCE TEST 4 (docs/boards/mits-2sio.md), and the one the whole
@@ -698,7 +1041,7 @@ void test_sio2() {
         // comes back: the 6850 receives the character and raises its own IRQ pin, but
         // that pin now reaches no backplane wire, so the 8080 is never interrupted, the
         // ISR at 0038h never runs, and the guest NOPs on, deaf. It was seen to echo
-        // about one run in twenty under load (TODO.md) -- and "under load" means only
+        // about one run in twenty under load -- and "under load" means only
         // that the host delivered the keystroke at a different instruction each time.
         //
         // A real 6850 cannot care WHEN in the guest's execution the byte lands: the

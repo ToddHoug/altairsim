@@ -144,7 +144,16 @@ bool Vdb8024Board::decodes(const BusCycle& c) const {
 
 uint8_t Vdb8024Board::read(const BusCycle& c) {
     if (c.type != Cycle::IoRead) return 0xFF;
-    if (c.port() == base_) return statusByte();
+    if (c.port() == base_) {
+        // A guest polling this port with no key latched is waiting (Board::emptyPolls,
+        // #948). The line hears of it too: the console counts its own misses for the MCP
+        // `run` (#861). This only asks. The key still crosses in pump(), never in a bus cycle.
+        if (!kbHave_) {
+            ++kbEmptyPolls_;
+            (void)kb_->readable();
+        }
+        return statusByte();
+    }
     // base+1 IN -- the keyboard data byte. Reading it clears the keyboard-ready strobe
     // (status D1), exactly as the physical read pulse clears the latch. That also drops
     // the VI line if we are strapped for interrupts -- the ISR's IN 01H is the implicit
@@ -273,15 +282,13 @@ bool Vdb8024Board::connect(const std::string& unit, const std::string& endpoint,
         err = "no endpoint resolver installed";
         return false;
     }
-    // A machine-file in:/out: PATH is relative to the machine file; rebase the copy the
-    // resolver opens (rebaseEndpointPaths knows the grammar). The `connect` unit property
+    // A machine-file in:/out: PATH is relative to the machine file; openEndpoint() rebases
+    // the copy it opens and keeps the spec as typed. The `connect` unit property
     // routes here too, so both the CONNECT command and a declarative connect are covered.
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(endpoint, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, endpoint, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;
@@ -303,7 +310,7 @@ std::vector<UnitDef> Vdb8024Board::units() const {
     return {{"keyboard", UnitKind::Serial, kb_->describe()}};
 }
 
-std::vector<Property> Vdb8024Board::unitProperties(const std::string& unit) {
+std::vector<Property> Vdb8024Board::boardUnitProperties(const std::string& unit) {
     if (unit != "keyboard") return {};
     std::vector<Property> p;
     // The keyboard is a line you CONNECT; `connect` is the endpoint on the far end, and

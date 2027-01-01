@@ -42,8 +42,8 @@ std::vector<Property> Cpu8080Board::properties() {
     {
         Property x;
         x.name = "idle";
-        x.help = "Stand down when the guest is only polling an empty keyboard. On by "
-                 "default -- the guest cannot tell, and a prompt stops burning a core.";
+        x.help = "At full speed, rest while the guest reads an empty serial line, on "
+                 "any port. On by default. The guest cannot see the rest.";
         x.kind = Kind::Bool;
         x.get  = [this] { return Value::ofBool(idle_); };
         x.set  = [this](const Value& v, std::string&) {
@@ -64,7 +64,7 @@ std::vector<Property> Cpu8080Board::properties() {
         // its crystal, or is the host the limit?
         //
         // READ-ONLY, AND READ-ONLY IS THE ABSENCE OF A SETTER (core/value.h, 1419215).
-        // No `x.set`: SHOW prints "(read-only)" in the column that says what you may
+        // No `x.set`: SHOW prints "(show-only)" in the column that says what you may
         // type, and CONFIG SAVE skips it (toml.cpp: `if (!p.set) continue`) -- a measured
         // rate is not configuration and must never be written back into a machine file.
         // It reads 0 before the machine has run, which is the truth and not a missing
@@ -73,7 +73,7 @@ std::vector<Property> Cpu8080Board::properties() {
         Property x;
         x.name  = "achieved_hz";
         x.help  = "LIVE: T-states per real second the run loop last reached -- the crystal "
-                  "you got, beside the one you asked for. Read-only; 0 until it has run.";
+                  "you got, beside the one you asked for. Show-only; 0 until it has run.";
         x.kind  = Kind::Int;
         x.radix = 10;
         x.unit  = "Hz";

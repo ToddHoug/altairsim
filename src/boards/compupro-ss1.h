@@ -45,7 +45,7 @@
 //     slave  IR7    = 2651 RxRDY
 //     slave  IR4    = math chip SVRQ        (inactive with the socket empty)
 //     slave  IR5    = math chip END         (inactive with the socket empty)
-//     slave  IR0    = unassigned (tied inactive)
+//     slave  IR0    = S-100 VI7*          (through J8 pins 8-9)
 //
 // The master's INT output is the card's pin-73 (pINT) driver, and the card claims the
 // IntAck cycle to feed the 8259A's CALL vector -- see read()/the INTA sequence in the
@@ -105,9 +105,9 @@ public:
     bool    assertsInt() const override;
     uint8_t assertsVi() const override;
 
-    // THE MASTER WATCHES VI0*-VI6*, so it is a VI priority encoder like the 88-VI: the
-    // bus tells it when a VI line moves, and it claims the IntAck cycle to drive the
-    // CALL vector. Do not put an SS-1 (with its 8259As programmed) and an 88-VI in the
+    // THE MASTER WATCHES VI0*-VI6* AND THE SLAVE VI7*, so the board is a VI priority
+    // encoder like the 88-VI: the bus tells it when a VI line moves, and it claims the
+    // IntAck cycle to drive the CALL vector. Do not put an SS-1 (with its 8259As programmed) and an 88-VI in the
     // same machine -- both would claim IntAck and the contention detector says so.
     bool    watchesVi() const override { return true; }
     int     intWinner() const override;
@@ -124,11 +124,13 @@ public:
     void deserialize(StateReader& r) override;
 
     uint64_t rxBytes() const override { return uart_.rxBytes(); }
+    // The guest found no byte on a status read (Board::emptyPolls, #948).
+    uint64_t emptyPolls() const override { return uart_.emptyPolls(); }
     std::vector<std::string> drainLog() override;
 
     std::vector<Property> properties() override;
     std::vector<UnitDef>  units() const override;
-    std::vector<Property> unitProperties(const std::string& unit) override;
+    std::vector<Property> boardUnitProperties(const std::string& unit) override;
     std::vector<MapEntry> ioMap() const override;
 
     bool connect(const std::string& unit, const std::string& endpoint,
@@ -187,6 +189,8 @@ private:
     // interrupt wire, and arm one alarm for the next moment the chip changes on its own.
     void     refresh();
     uint64_t nextEdge() const;
+    // Latch the IR edges since the last sample into both 8259As (see the .cpp).
+    void     senseEdges();
 
     // The 8253's counter clock: pin-49 ticks of the bus CLOCK, or 0 with no clock or bus.
     uint64_t pin49() const;
@@ -199,6 +203,7 @@ private:
     uint64_t mathAccess(bool pauses);
 
     // The slave IR each on-board source is wired to (reference sec. 4.2, stock shunt).
+    static constexpr int kSlaveVi7 = 0;
     static constexpr int kSlaveTimer0 = 1, kSlaveTimer1 = 2, kSlaveTimer2 = 3;
     static constexpr int kSlaveSvrq = 4, kSlaveEnd = 5;
     static constexpr int kSlaveTxRdy = 6, kSlaveRxRdy = 7;
@@ -226,6 +231,11 @@ private:
     // is always 0 at an instruction boundary, which is the only place a snapshot lands.
     uint8_t  intaByte_ = 0;
     uint16_t intaAddr_ = 0;
+
+    // The pin-49 tick of the last senseEdges(): a timer rise after it and up to now is an
+    // edge even if OUT reads high at both samples. Not serialized: a restore re-anchors it
+    // at the restored time, and a rise from before the snapshot is in the 8259A's latch.
+    uint64_t sensedAt_ = 0;
 
     Clock::Handle wake_ = Clock::kNone;
 };

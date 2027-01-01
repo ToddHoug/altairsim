@@ -171,13 +171,17 @@ If the host cannot do the strapped rate (an FTDI cable and 76800 baud), the card
 |---|---|---|
 | **Master reset** | the **guest**, writing `11` into the divide field | The only thing that resets a 6850. It does **not** clear the control register — *"Master reset does not affect other Control Register bits"* — it latches the whole byte it rode in on (write `0x83` and RIE survives), and it **holds the chip down** until a second control write. Modeled to the letter; see the two notes under the control register. |
 | **Bus reset** (`Reset::Bus`, the RESET switch) | the **backplane**, `RESET*` | **Nothing.** The 6850 has no RESET pin. The control register, the word format, RTS, the interrupt enables and any character in the receive register all survive it. |
-| **Power-on-clear** (`Reset::PowerOn`, POC\*) | the **power supply** | `Mc6850::powerOn`: zeroes the control register, clears RDRF, empties the receiver, leaves the transmitter ready, asserts RTS. |
+| **Power-on-clear** (`Reset::PowerOn`, POC\*) | the **power supply** | `Mc6850::powerOn`: zeroes the control register, clears RDRF and empties the receiver. The chip is then **held in its internal power-on reset** until the guest writes a master reset (issue #938). While it is held, TDRE reads 0, RTS is negated, a data write sends nothing and the receiver is off. A control word that is not a master reset does not release it. |
 
 - **Neither bus signal unplugs the `ByteStream`.** A guest that reset its UART and found the console gone would be a baffling thing to debug.
 
 > **`Reset::Bus` being a no-op is not laziness — it is the hardware** (see the cross-check under Sources, and DESIGN.md §6.1). This card used to reset both ACIAs on `RESET*`, which lost the guest's configuration *and destroyed a received byte*. `tests/test_sio2.cpp` now pins it: hit RESET with a character in the receiver and RIE armed, and both are still there afterwards.
 >
-> The one thing we do **not** model literally is power-on-clear's internals. A real 6850 comes up held in an internal reset that only the guest's first master reset releases; we skip the holding — nothing can observe it that does not also program the chip — and simply come up in a known good state at once, so the machine is usable the moment it is switched on.
+> **The power-on hold is modeled** (issue #938). A real 6850 comes up held in an internal reset, and only the guest's first master reset releases it. A guest that writes a character before the master reset prints nothing on a real 88-2SIO. IMDW was such a guest. It printed in altairsim and was silent on the real board. The chip now does the same as the real one. `SET 6850 DEBUG=reset` reports the first access of each kind to a chip that is still held, with the port. A guest that skips the master reset is then easy to find.
+>
+> A board added with `BOARDS ADD` to a running machine gets no power-on-clear, but its chips are new, so they also start held.
+>
+> **The receiver is off during either hold.** On a real serial port (`serial:`), the chip drops each byte that arrives during the hold, at the line rate. Every other endpoint keeps the byte in its host buffer: the console, a pipe, a file, a socket and a pty. The guest receives the byte after the release. A host buffer is not a wire, and keys piped to a guest before its first prompt must not be lost. `ByteStream::realWire()` makes the choice.
 
 ## Quirks reproduced (and what breaks if you don't)
 
@@ -185,7 +189,9 @@ If the host cannot do the strapped rate (an FTDI cable and 76800 baud), the card
 
 > The Mike Douglas Altair CP/M BIOS **infers the line speed by timing how long TDRE stays clear**. It counts ~21 µs ticks while polling; if the 16-bit counter's high byte reaches ≥ 11, it concludes **110 baud Teletype** and sets `sndNull`, so a NULL is sent after every CR.
 
-Hardwire TDRE and you **silently change what the guest decides to do**. So a write to the data register records `now + charTime` and the status bit is a *comparison against the clock*, not a stored flag. `tests/test_sio2.cpp` checks that TDRE is still clear one T-state early and set one T-state later.
+Hardwire TDRE and you **silently change what the guest decides to do**. For this reason, the status bit is a *comparison against the clock*, not a stored flag. The 6850 has two transmit registers (`src/chips/twostagetx.h`). A byte written to an idle transmitter moves into the shift register one bit time after the write, and the transfer sets TDRE. The data sheet gives this limit: *"within 1 bit-time of the write if the transmitter is idle"* (`reference/6850.md`). A real 8800c measured 0.6 to 1.5 bit times (issue #899). A second byte waits in the transmit data register, and TDRE stays clear until the first byte is sent. `tests/test_sio2.cpp` checks each edge one T-state early and at the edge. It also checks the cost of each byte. A guest that writes and then polls loses one bit time for each byte. A guest that polls and then writes loses none.
+
+The Mike Douglas BIOS times the wait between two bytes of its sign-on message. With two registers, each wait after the second byte is one character time, so the BIOS still finds 110 baud on a 110-baud line.
 
 **The character time follows the word format**, and falls out of the control register the guest wrote — 8N2 is 11 bits on the wire, 7E1 is 10. A guest that configures a Teletype gets a Teletype's timing, and nothing in the code was ever told what a Teletype is.
 

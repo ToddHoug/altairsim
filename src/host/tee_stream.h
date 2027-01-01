@@ -80,7 +80,7 @@ public:
     ~TeeStream() override;
 
     // The tap is `inner|FILE?opts`, so SHOW / CONFIG SAVE round-trip it.
-    std::string describe() const override { return inner_->describe() + "|" + fileSpec_; }
+    std::string doDescribe() const override { return inner_->describe() + "|" + fileSpec_; }
 
     // The data path -- the ONLY bytes logged are real transfers, never empty polls:
     //   write -> log a TX event, then forward.
@@ -93,7 +93,7 @@ public:
     // reads, as on a real terminal, so logging RX too would double every typed key
     // (the same reasoning as MirrorStream, host/mirror_stream.h).
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     // Everything below is verbatim passthrough, so RDRF/TDRE, pacing, the modem pins
     // and the line rate are exactly as if the tap were not there.
@@ -101,6 +101,9 @@ public:
     bool writable() const override { return inner_->writable(); }
     bool pacesItself() const override { return inner_->pacesItself(); }
     bool pacedReceive() const override { return inner_->pacedReceive(); }
+    bool realWire() const override { return inner_->realWire(); }
+    size_t rxPending() const override { return inner_->rxPending(); }
+    size_t txPending() const override { return inner_->txPending(); }
 
     // flush() pushes the LOG's buffer (so `tail -f` on the capture is live) as well as
     // the inner's -- it is NOT a row boundary (some boards flush every slice).
@@ -124,10 +127,11 @@ public:
     // The connect banner is the terminal server's, not guest traffic: it goes straight
     // to the wrapped socket and never into the capture.
     void greet(const std::string& owner) override { inner_->greet(owner); }
+    void setTitle(const std::string& t) override { inner_->setTitle(t); }
 
     // Reach the wrapped line -- for the --mcp console, which is a scripted line under a
     // `--log` tap and must still be fed and read directly (MirrorStream::inner()'s twin).
-    ByteStream* inner() { return inner_.get(); }
+    ByteStream* inner() override { return inner_.get(); }
 
 private:
     // --- formatting (all const: they only touch the mutable logging state below, so

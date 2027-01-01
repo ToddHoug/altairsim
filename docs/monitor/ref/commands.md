@@ -111,7 +111,7 @@ backplane resets the processor and nothing else.
 ### RUN — `R[UN]`
 
 ```
-RUN [addr]
+RUN [addr] [UNTIL "text"] [TIMEOUT=<seconds>]
 ```
 Start the machine. `RUN <addr>` is EXAMINE + RUN -- it loads the PC first,
 exactly as you would on the panel.
@@ -144,9 +144,29 @@ refuses any halt, because it cannot move the PC. A bare RUN refuses a HLT that
 nothing can end. It continues a HLT that waits for an interrupt (EI, then HLT),
 and the interrupt ends the halt.
 
+UNTIL "text" stops the run when the guest prints the text and then waits for
+a key. The guest must do both. A CP/M SUBMIT job prints A> before each of its
+lines, but it does not wait for a key there. UNTIL "A>" thus stops at the
+A> after the last line. The text can use the escapes of TYPE, such as \r.
+UNTIL watches the console, so a unit must hold the console.
+
+TIMEOUT=<seconds> stops the run after that many seconds of real time. The
+number is decimal. A timeout is a failure, so QUIT then exits with status 1.
+Without UNTIL, a run from a pipe stops when its input ends. With UNTIL, it
+continues until the text, the timeout, or another stop.
+
+A machine file can run a CP/M job with these. In a TOML "..." string the
+backslash doubles:
+
 ```
-RUN F800  ; boot the monitor PROM
-RUN       ; carry on from wherever the PC is
+startup = ["RUN FF00 UNTIL \"A>\"", "TYPE \"SUBMIT JOB\\r\"",
+           "RUN UNTIL \"A>\" TIMEOUT=600", "QUIT"]
+```
+
+```
+RUN F800             ; boot the monitor PROM
+RUN                  ; carry on from wherever the PC is
+RUN FF00 UNTIL "A>"  ; boot CP/M and stop at its prompt
 ```
 
 
@@ -172,6 +192,8 @@ S 10  ; ten of them
 ```
 altairsim> DEPOSIT 0 3E 05 06 0A 80 76  ; MVI A,5 / MVI B,0A / ADD B / HLT
 altairsim> EX 0
+0000  3E  >  00111110
+C0Z0M0E0I0 A=00 BC=0000 DE=0000 HL=0000 SP=0000 IE=0 PC=0000  MVI A,05
 altairsim> S 3
 C0Z0M0E0I0 A=05 BC=0000 DE=0000 HL=0000 SP=0000 IE=0 PC=0002  MVI B,0A
 C0Z0M0E0I0 A=05 BC=0A00 DE=0000 HL=0000 SP=0000 IE=0 PC=0004  ADD B
@@ -210,8 +232,8 @@ TYPE "\^C"               ; Ctrl-C, to stop a BASIC program
 This is how a machine file starts a program the monitor cannot reach. `startup`
 runs MONITOR commands; `XE TRK80` is input to SOLOS, a program INSIDE the machine.
 Put TYPE before the RUN that starts the guest and the guest reads it at its first
-prompt -- in a TOML the backslash doubles (\\r), because the config parser keeps
-one for the command:
+prompt -- in a TOML "..." string the backslash doubles (\\r), because the
+config parser keeps one for the command:
 
 ```
 startup = ["MOUNT sol0:tape1 \"TRK80.WAV\"", "TYPE \"XE TRK80\\r\"", "RUN C000"]
@@ -231,8 +253,9 @@ TYPE is for a line or two. To send a whole file, use PASTE.
 COMPARE <range> <addr>
 ```
 Byte for byte, a <range> against the SAME LENGTH starting at <addr> -- memory to
-memory, both in the machine's address space. Every mismatch prints both
-addresses and their bytes; then a total. It changes nothing and runs no cycle.
+memory, both in the machine's address space. The first 32 mismatches print both
+addresses and their bytes; then the total of all of them. COMPARE writes nothing.
+It reads through the bus, as DUMP does.
 
 ```
 COMPARE 0-FF 200        ; page 0 against page 2
@@ -243,7 +266,7 @@ COMPARE FF00-FFFF E000  ; the boot PROM against a copy up at E000
 ### DEPOSIT — `DE[POSIT]`
 
 ```
-DEPOSIT <byte> | DEPOSIT NEXT <bytes...> | DEPOSIT <addr> <bytes...>
+DEPOSIT <byte> [ROM] | DEPOSIT NEXT <bytes...> [ROM] | DEPOSIT <addr> <bytes...> [ROM]
 ```
 The front-panel switches DEPOSIT and DEPOSIT NEXT. The PC is the address, as
 on the panel:
@@ -260,8 +283,9 @@ The PC stops on the last byte written. To run what you wrote, give its start:
 RUN <addr>, or EX <addr> and then RUN.
 
 Each write is a REAL bus write. If no board decodes the address, the byte is
-gone, and DEPOSIT says so. A byte is 00-FF. A larger value is an error, and
-DEPOSIT writes nothing.
+gone, and DEPOSIT says so. With ROM, DEPOSIT burns the bytes into the ROM at
+that address instead. A byte is 00-FF. A larger value is an error, and DEPOSIT
+writes nothing.
 
 DEPOSIT needs a CPU, as the panel does. On a machine with no CPU, use EDIT,
 FILL or LOAD. While the processor is halted, DEPOSIT does nothing. RESET ends
@@ -334,8 +358,8 @@ One byte: hex, ASCII, and the bits as the panel's LEDs showed them. EXAMINE
 jams the address into the PROGRAM COUNTER, just like the panel switch, so
 `EX <addr>` also shows the register line and the disassembled instruction the
 PC now points at -- what the next STEP will execute. Bare EXAMINE is the
-panel's EXAMINE NEXT -- it steps one byte, quietly. Its cursor is its own; a
-DUMP does not move it.
+panel's EXAMINE NEXT -- it adds 1 to the PC and shows the byte there, without
+the register line. A DUMP does not move the PC.
 
 ```
 altairsim> EX 100
@@ -352,11 +376,15 @@ ends the halt. DUMP and DISASM still read memory while it is halted.
 ### FILL — `F[ILL]`
 
 ```
-FILL <range> <byte>
+FILL <range> <byte> [ROM]
 ```
+Write <byte> to each address in <range>. FILL writes through the bus, so an
+address in ROM does not change. With ROM, FILL burns the byte into ROM, as
+MOVE, EDIT and DEPOSIT do. The byte must be 00-FF.
 
 ```
-FILL 0-3FF 00
+FILL 0-3FF 00         ; clear the first 1K
+FILL FF00-FFFF FF ROM ; burn FF into the ROM at FF00
 ```
 
 
@@ -490,7 +518,7 @@ SET REG IX=8000  ; Z80 only
 ### SAVE — `SA[VE]`
 
 ```
-SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL|PRN]
+SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL|PRN|ASM] [ENTRY=<addr>,...] [CPU=8080]
 ```
 Memory to a file, through the bus -- so what you get is what the CPU would
 read, ROM included. The range is what to save; a byte nobody drives reads FF.
@@ -498,21 +526,37 @@ read, ROM included. The range is what to save; a byte nobody drives reads FF.
 THE NAME DECIDES THE FORMAT, and this is the other half of LOAD's rule rather
 than the same one: LOAD can open the file and see what it IS, and SAVE cannot
 -- the file does not exist yet. So a name ending .HEX writes Intel HEX, .OCT an
-octal listing, .PRN (or .LST) a disassembly listing, and anything else a flat
-binary. FORMAT= says it outright when the name would guess wrong, and wins.
+octal listing, .PRN (or .LST) a disassembly listing, .ASM 8080 source, and
+anything else a flat binary. FORMAT= says it outright when the name would guess
+wrong, and wins.
 
 OCTAL and PRN are LISTINGS, not load formats: OCTAL is split-octal addresses
 and octal bytes, the way the MITS manuals and front panel showed memory; PRN
 is the DISASM listing -- address, object bytes, mnemonic and any SYMBOLS labels
--- written to a file for reading and marking up. Both follow the console base.
+-- written to a file for reading and marking up. OCTAL is always in octal.
+PRN uses the console base, so a console in hex gives a listing in hex.
 LOAD does not read either back: BIN and HEX round-trip, OCTAL and PRN do not.
 
+ASM is source that Digital Research ASM assembles to the same bytes. SAVE
+follows the jumps and calls from the ENTRY= addresses, or from the start of the
+range. It writes the bytes that it reaches as instructions, and all other bytes
+as DB. It then prints the DB ranges, and each PCHL, which it cannot follow. If a
+DB range is code, add its address to ENTRY= and save again.
+
+The source is for the 8080 only. With another CPU, or no CPU, add CPU=8080.
+SYMBOLS names become labels. An LXI operand is always a number, because it can
+be an address or a count.
+
+To keep new names, put them in the .ASM file, assemble it, SYMBOLS LOAD the .PRN
+from ASM, and SAVE again. SAVE writes a new file: your comments are not in it.
+
 ```
-SAVE out.hex 0-FFF             ; Intel HEX, by its name
-SAVE out.bin F800-FFFF         ; a flat binary, by its name
-SAVE out.oct 100-1FF           ; an octal listing, by its name
-SAVE out.prn 100-1FF           ; a disassembly listing, by its name
-SAVE out.dat 0-FFF FORMAT=HEX  ; hex, though it is not called .hex
+SAVE out.hex 0-FFF                  ; Intel HEX, by its name
+SAVE out.bin F800-FFFF              ; a flat binary, by its name
+SAVE out.oct 100-1FF                ; an octal listing, by its name
+SAVE out.prn 100-1FF                ; a disassembly listing, by its name
+SAVE out.asm 100-1FF ENTRY=100,180  ; 8080 source, by its name
+SAVE out.dat 0-FFF FORMAT=HEX       ; hex, though it is not called .hex
 ```
 
 
@@ -521,6 +565,10 @@ SAVE out.dat 0-FFF FORMAT=HEX  ; hex, though it is not called .hex
 ```
 SEARCH <range> <bytes...>|"str"
 ```
+Find each place in <range> where the pattern starts. The pattern is one or more
+bytes (00-FF), or a quoted string, or both. SEARCH prints the address of each
+match, then the number of matches. A match must end inside the range. SEARCH
+changes nothing.
 
 ```
 SEA 0-FFFF C3
@@ -553,10 +601,11 @@ the registers. A bare word that names a register IS that register, so a literal
 is written with a leading zero (0A is ten, A is the accumulator). == != < > <= >=
 compare; && || combine; & | mask.
 
-IF works on EVERY kind. On a plain BREAK <addr> it is the PC-arrival state. On a
-MEM or IO breakpoint it is judged at the instruction BOUNDARY, against the state
-the instruction began with -- its inputs -- so a conditional cycle breakpoint
-stops just AFTER the access, where an unconditional one stops just before it.
+IF works on every kind but TAPE STOP. On a plain BREAK <addr> it is the
+PC-arrival state. On a MEM or IO breakpoint it is judged at the instruction
+BOUNDARY, against the state the instruction began with -- its inputs -- so a
+conditional cycle breakpoint stops just AFTER the access, where an unconditional
+one stops just before it.
 
 BREAK IO R also takes LOADS <expr>: like IF, but judged AFTER the IN retires, so
 it sees the byte the port just delivered. IF gates on the inputs; LOADS on the
@@ -681,15 +730,19 @@ by hex, and SHOW SYMBOLS to read the table. Two file kinds, and one absolute rul
 .PRN / .LST   an assembler LISTING -- CP/M ASM, Microsoft M80, DR MAC. It marks
               an EQU, so a constant is told apart from a program label.
 .SYM          the CP/M symbol file DR MAC/RMAC write and SID reads. A flat list
-              of name=value, no label/constant distinction. (L80 writes no .SYM.)
+              of name=value, no label/constant distinction. DR LINK writes
+              one too, and so does L80 with /N/Y: global names only.
 ```
 
 ADDRESSES MUST BE ABSOLUTE. A relocatable M80 listing is refused, by the line --
-link it and load the .SYM, or assemble to an absolute origin.
+link it and load the .SYM, or assemble to an absolute origin. The .PRN and .SYM
+from RMAC have addresses from before the link, but nothing marks them, so they are
+NOT refused. Load the .SYM that the linker writes.
 
 LOAD merges (the newest of a clashing name wins, and it says how many); REPLACE
-clears first; CLEAR empties the table. A file named in a machine's startup is
-reloaded on CONFIG LOAD and round-trips through CONFIG SAVE.
+clears first, unless the file is refused; CLEAR empties the table. A file named
+in a machine's startup is reloaded on CONFIG LOAD and round-trips through
+CONFIG SAVE.
 
 ```
 SYMBOLS LOAD prog.SYM
@@ -779,8 +832,8 @@ RAM             what you DEPOSITed is gone. LOAD/SAVE <file> <range> is for
                 memory, and it is a separate file for a reason.
 the registers   PC included, so a LOADed machine has not started.
 breakpoints     nor tracepoints, nor where TRACE was pointed.
-CONSOLE         stop and the transforms are the console's, not a board's in
-                the backplane. They survive CONFIG LOAD untouched.
+CONSOLE         stop, base, history and log belong to the person at the
+                keyboard. LOAD keeps them, unless the file names them.
 ```
 
 A SAVE IS A READ: it asks every property for its value and writes to nothing.
@@ -789,6 +842,9 @@ LOAD IS THE WHOLE MACHINE, so it REPLACES the one you have: the boards you had
 are out of the backplane, the new ones are in, and it is powered up and running
 its startup list -- a file whose startup says RUN comes up running. Naming that
 same file on the command line does the identical thing; there is one road.
+
+THE FILE ALSO SETS THE HOST. SAVE writes [display], [terminal] and the transforms
+of [console]. LOAD sets these keys to their defaults, then applies the file.
 
 AND IT IS ALL OR NOTHING. The machine is built off to one side first, so a file
 that will not load -- a key that does not parse, a disk image that is not there
@@ -905,11 +961,12 @@ DISCONNECT takes the cable out again; SHOW CONSOLE says which unit holds it.
 CONSOLE [<k>=<v>...]
 ```
 A shortcut for SET CONSOLE. CONSOLE k=v is SET CONSOLE k=v, and CONSOLE alone
-is SHOW CONSOLE. The help for SET CONSOLE follows.
+is SHOW CONSOLE. CONSOLE takes more than one setting. SET CONSOLE takes one.
+The help for SET CONSOLE follows.
 
 ```
 CONSOLE                        ; the settings, and which board unit holds the console
-CONSOLE upper=on strip7out=on  ; the same as SET CONSOLE upper=on strip7out=on
+CONSOLE upper=on strip7out=on  ; two settings in one command
 ```
 
 The console is the window you started altairsim in. These settings shape how
@@ -946,7 +1003,8 @@ disable it -- and that is why it must not be a key the guest needs.
 
 ```
 SET CONSOLE stop=1D                ; make it ^]  (hex: it is a byte on the wire; attn= also works)
-SET CONSOLE upper=on strip7out=on  ; two at once, the classic MITS BASIC pair
+SET CONSOLE upper=on               ; fold typed input to uppercase
+SET CONSOLE strip7out=on           ; with upper=on, the classic MITS BASIC pair
 SET CONSOLE DEBUG=dbg.log          ; the diagnostic channels print to dbg.log
 ```
 
@@ -967,6 +1025,22 @@ nobody -- which is exactly what the card does with no cable in it.
 
 ```
 DISC sio0:b
+```
+
+
+### DISPLAY — `DISP[LAY]`
+
+```
+DISPLAY CLOSE
+```
+Close every video window now. The guest does not stop or change. The windows
+stay shut until the guest runs again (RUN, or run, start or step under --mcp),
+even if a board draws. While the guest is stopped, and always under --mcp, a
+window's close box does the same for that one window. Picture settings are
+SET DISPLAY, not this.
+
+```
+DISPLAY CLOSE
 ```
 
 
@@ -992,12 +1066,53 @@ BOARDS ADD to build one from scratch. On the command line, `altairsim -s FILE` r
 the same file at startup and exits with its status. FILE is named from where you
 launched, and the paths in it are relative to it, as in a DO file.
 
+A LINE THAT FAILS DOES NOT STOP A DO FILE. The lines after it run, as in a
+machine's startup list. `-x` and `-s` stop at the first line that fails. A DO
+given as an `-x` line fails if any of its lines failed, so `-x` stops after it.
+
 It is a LINE RUNNER, not SIMH's scripting language: no arguments, no IF or GOTO.
 For conditional or interactive automation, drive a live guest over --mcp.
 
 ```
 DO cpm22-buffered.ini                  ; paths relative to the file's own directory
 DO examples/basic4k/basic4k.ini       ; run it from anywhere
+```
+
+
+### FAULT — `FA[ULT]`
+
+```
+FAULT [<id>:<u> [LIST | ADD <t>/<h>/<s> <kind> [count=N] | CLEAR <t>/<h>/<s> [<kind>] | CLEAR ALL]]
+```
+Makes a sector of a mounted disk bad. Use it to test the retry code of a guest.
+The disk image does not change. The faults are in the drive, and UNMOUNT removes
+them.
+
+<t>/<h>/<s> is the track, the head and the sector. The sector is the number that
+the guest asks for. Use * for all tracks, heads or sectors.
+<kind> is one of these:
+
+```
+data     The data field has a CRC error. The guest still gets the data.
+id       The ID field has a CRC error. The controller does not find the sector.
+missing  The sector has no ID field. The controller does not find the sector.
+write    The drive does not write the sector. The controller reports a fault.
+```
+
+With no count, the sector fails each time. With count=N, the sector fails N
+times. After that, the sector is good.
+
+FAULT with no unit lists the faults of all the drives. HITS is the number of
+times that a fault occurred. LEFT is the number of failures before the sector is
+good. SET <id> DEBUG=fault writes a line each time that a fault occurs.
+
+```
+FAULT fdc0:drive0 ADD 2/0/1 data count=2  ; two CRC errors, then good
+FAULT fdc0:drive0 ADD 5/*/* id            ; all of track 5, each time
+FAULT fdc0:drive0                         ; the faults of one drive
+FAULT fdc0:drive0 CLEAR 2/0/1
+FAULT fdc0:drive0 CLEAR ALL
+SET fdc0 DEBUG=fault                      ; a line for each fault
 ```
 
 
@@ -1020,7 +1135,7 @@ built-in's startup: like `base =`, it gives you the HARDWARE, and the lines afte
 do the MOUNTing and RUNning. For a machine from a FILE, use CONFIG LOAD.
 
 ```
-MACHINE default  ; the 56K CP/M Altair, DBL PROM at FF00
+MACHINE default  ; the 64K CP/M Altair, DBL PROM at FF00
 MACHINE none     ; an empty backplane: BOARDS ADD 8080 cpu0, ..., POWER, RUN 0
 ```
 
@@ -1066,7 +1181,7 @@ MOUNT dsk0:drive1 disks/master.dsk WP
 MOUNT dsk0:drive1 new.dsk CREATE      ; a blank disk to FORMAT from the guest
 MOUNT fd0:drive1 new.dsk CREATE media=8ds ; a blank 8" two-sided disk
 MOUNT dsk0:drive1 tnfs://fileserver/cpm/games.dsk ; an image on a TNFS server
-MOUNT mem0:rom0 roms/monitor.bin
+MOUNT prom0:rom0 roms/monitor.bin
 MOUNT ACR tape.bin                    ; the one cassette, its one tape: acr0:tape
 MOUNT ACR new.wav CREATE mode=record  ; a blank tape, in and recording
 MOUNT sol0:tape1 TRK80.WAV extract    ; mount a WAV and split it into .TAP files
@@ -1081,7 +1196,7 @@ file's own mounts come from -- as SHOW PATHS describes.
 ### REGION — `REGI[ON]`
 
 ```
-REGION ADD <id> type=ram|rom at=<addr> [size=|mount=]
+REGION ADD <id> type=ram|rom at=<addr> [<key>=<value>...]
 ```
 A region is a POPULATED part of a board. What is not covered by one is an
 empty socket: it decodes nothing and floats to FF. `at` is an address, so it
@@ -1090,6 +1205,24 @@ is hex; `size` is a size, so it is decimal, and K/M work.
 ```
 REGI ADD mem0 type=ram at=0 size=48K
 REGI ADD mem0 type=rom at=FF00 mount=builtin:dbl
+```
+
+REGION ADD takes these keys. A [[board.region]] table in a machine file
+takes the same keys.
+
+```
+type      ram|rom
+          RAM, or ROM (which needs a `mount`, unless you want an empty
+          socket)
+at        0x0..0xFFFF
+          Where it starts. An address: 0000, F800
+size      1..65536
+          How much. Decimal, and it takes a suffix: 48K, 1024, 2M
+mount
+          The ROM image. A file (relative to THIS FILE), or builtin:<name>
+relocate  true|false
+          Move a HEX/S-record image to `at` instead of its own record
+          address
 ```
 
 
@@ -1152,7 +1285,7 @@ SET BUS UNCLAIMED=WARN     ; warn on a cycle no board answered
 #### SET CONSOLE
 
 ```
-SET CONSOLE <k>=<v>...
+SET CONSOLE <k>=<v>
 ```
 The console is the window you started altairsim in. These settings shape how
 bytes cross it. SHOW CONSOLE lists them with their values, and which board unit
@@ -1188,7 +1321,8 @@ disable it -- and that is why it must not be a key the guest needs.
 
 ```
 SET CONSOLE stop=1D                ; make it ^]  (hex: it is a byte on the wire; attn= also works)
-SET CONSOLE upper=on strip7out=on  ; two at once, the classic MITS BASIC pair
+SET CONSOLE upper=on               ; fold typed input to uppercase
+SET CONSOLE strip7out=on           ; with upper=on, the classic MITS BASIC pair
 SET CONSOLE DEBUG=dbg.log          ; the diagnostic channels print to dbg.log
 ```
 
@@ -1199,11 +1333,13 @@ This does NOT choose which board is the console -- CONNECT does that
 ### SHOW — `SH[OW]`
 
 ```
-SHOW <id>|BOARDS|BOARD <type> [UNITS]|MACHINES|MACHINE [<name>]|BUS [MAP|IO|IRQ|CONTENTION]|ROMS|MOUNTS|PATHS|CONSOLE|DISPLAY|TERMINAL|JOYSTICKS|SERIAL|DEBUG|SYMBOLS|CLOCK|VERSION
+SHOW <id>[:<unit>]|BOARDS|BOARD <type> [UNITS]|MACHINES|MACHINE [<name>]|BUS [MAP|IO|IRQ|CONTENTION]|ROMS|MOUNTS|PATHS|CONSOLE|DISPLAY|TERMINAL|JOYSTICKS|SERIAL|DEBUG|SYMBOLS|CLOCK|VERSION
 ```
 
 ```
 SHOW mem0           ; regions and properties
+SHOW sio0:b         ; one unit: what it holds, its properties, and for a serial
+                    ; unit the bytes waiting for the guest (rx) and the host (tx)
 SHOW BOARDS         ; the board types you can add
 SHOW BOARD sol      ; one type's description and properties (add UNITS for just those)
 SHOW MACHINES       ; the built-in machines you can boot

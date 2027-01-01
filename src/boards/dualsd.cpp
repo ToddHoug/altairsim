@@ -1,8 +1,10 @@
 #include "boards/dualsd.h"
 
+#include "boards/floppy-drive.h"
 #include "core/bus.h"
 #include "core/statefile.h"
 #include "core/value.h"
+#include "host/cardimg.h"
 
 #include <cstdio>
 #include <cstring>
@@ -379,16 +381,6 @@ std::vector<MapEntry> DualSdBoard::ioMap() const {
 // ---------------------------------------------------------------------------
 // Units, MOUNT, UNMOUNT, and the [[board.drive]] sub-unit table (the two SD sockets).
 // ---------------------------------------------------------------------------
-static int dualsdDriveIndex(const std::string& unit, int count) {
-    if (unit.rfind("drive", 0) != 0) return -1;
-    const std::string n = unit.substr(5);
-    if (n.empty()) return -1;
-    for (char ch : n)
-        if (ch < '0' || ch > '9') return -1;
-    int i = std::stoi(n);
-    return (i >= 0 && i < count) ? i : -1;
-}
-
 std::vector<UnitDef> DualSdBoard::units() const {
     std::vector<UnitDef> u;
     for (int i = 0; i < kDrives; ++i) {
@@ -407,7 +399,7 @@ std::vector<UnitDef> DualSdBoard::units() const {
 }
 
 bool DualSdBoard::mount(const std::string& unit, const std::string& path, bool ro, std::string& err) {
-    int i = dualsdDriveIndex(unit, kDrives);
+    int i = driveUnitIndex(unit, kDrives);
     if (i < 0) {
         err = "no unit `" + unit + "` on " + id + " (it has drive0.." +
               std::to_string(kDrives - 1) + ")";
@@ -419,6 +411,8 @@ bool DualSdBoard::mount(const std::string& unit, const std::string& path, bool r
     // (a plain image, a MemoryMedia in a test) works the same way.
     auto media = openMedia(resolvePath(path), ro, err);
     if (!media) { err += pathNote(path); return false; }
+    // An image can be shorter than its card, so the length of the file is not the card's size.
+    if (!requireCardGeometry(*media, path, err)) { err += pathNote(path); return false; }
 
     if (media->readOnlyForced()) {
         char m[192];
@@ -434,7 +428,7 @@ bool DualSdBoard::mount(const std::string& unit, const std::string& path, bool r
 }
 
 bool DualSdBoard::unmount(const std::string& unit, std::string& err) {
-    int i = dualsdDriveIndex(unit, kDrives);
+    int i = driveUnitIndex(unit, kDrives);
     if (i < 0) { err = "no unit `" + unit + "` on " + id; return false; }
 
     Drive& d = drive_[(size_t)i];

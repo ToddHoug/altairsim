@@ -1,8 +1,12 @@
 #include "test.h"
 
+#include "boards/mits-frontpanel.h"
 #include "boards/s100-memory.h"
 #include "core/debug.h"
 #include "core/machine.h"
+
+#include <sstream>
+#include <string>
 
 using namespace altair;
 
@@ -93,6 +97,20 @@ private:
     uint32_t remaining_ = 0, moved_ = 0;
     bool     hold_ = false, cycleSteal_ = false;
     uint64_t gap_ = 40;
+};
+
+// A card that only watches the backplane, and writes down pHLDA for each memory read
+// it sees: the way the North Star FPB-A tells a DMA cycle from the CPU's.
+class HldaWatcher : public Board {
+public:
+    std::string type() const override { return "test-hlda"; }
+    std::vector<Property> properties() override { return {}; }
+    bool wantsSnoop() const override { return true; }
+    void snoop(const BusCycle& c) override {
+        if (c.type != Cycle::MemRead || !bus_) return;
+        if (bus_->hlda()) ++dmaReads; else ++cpuReads;
+    }
+    int dmaReads = 0, cpuReads = 0;
 };
 
 // 64K of RAM and an 8080, built by hand -- same shape as test_debug's Rig, with a
@@ -246,5 +264,91 @@ void test_dma() {
         CHECK(r.why == StopReason::Breakpoint && r.bp == bp,
               "the DMA's write to the destination tripped the breakpoint");
         CHECK(g.m.bus.memRead(Rig::kDst) == 0x40, "and the write itself landed -- not rolled back");
+    }
+
+    SECTION("pHLDA -- high on the backplane for every granted cycle, and only then");
+
+    // NOP ; HLT makes two CPU opcode fetches. The burst makes 16 reads of its own. A card watching the bus must see the
+    // 16 with pHLDA high and the CPU's with it low, and the wire must be low again after.
+    {
+        Rig g;
+        HldaWatcher w;
+        w.id = "watch0";
+        g.m.bus.attach(&w);
+        g.load({0x00, 0x76});
+        g.m.cpu()->setPc(0);
+        g.dma.start(Rig::kSrc, Rig::kDst, Rig::kLen, /*cycleSteal=*/false);
+
+        RunResult r = g.m.debug.run(0);
+        CHECK(r.why == StopReason::Halted, "the run reaches the HLT");
+        CHECK(w.dmaReads == (int)Rig::kLen, "every one of the 16 DMA reads had pHLDA high");
+        CHECK(w.cpuReads >= 2, "the CPU's opcode fetches had it low");
+        CHECK(!g.m.bus.hlda(), "and pHLDA is low once the grant is over");
+        g.m.bus.detach(&w);
+    }
+
+    SECTION("pHLDA -- low again after a breakpoint stops the run on a DMA cycle");
+    {
+        Rig g;
+        g.load({0x00, 0x00, 0x00, 0x76});
+        g.m.cpu()->setPc(0);
+        g.m.debug.add(BreakKind::MemWrite, Rig::kDst, Rig::kDst);
+        g.dma.start(Rig::kSrc, Rig::kDst, Rig::kLen, /*cycleSteal=*/false);
+        RunResult r = g.m.debug.run(0);
+        CHECK(r.why == StopReason::Breakpoint, "the DMA write tripped the breakpoint");
+        CHECK(!g.m.bus.hlda(), "and pHLDA did not stay high with the run stopped");
+    }
+
+    SECTION("the front panel -- a DMA cycle that ends a run slice is on the lamps");
+    {
+        Rig g;
+        FrontPanelBoard fp;
+        fp.id = "fp0";
+        g.m.bus.attach(&fp);
+        g.load({0x00, 0x76});
+        g.m.cpu()->setPc(0);
+        g.dma.start(Rig::kSrc, Rig::kDst, Rig::kLen, /*cycleSteal=*/false);
+        g.m.debug.run(1);  // the NOP, then the whole burst
+        CHECK(fp.addressLamps() == Rig::kDst + Rig::kLen - 1 &&
+                  fp.dataLamps() == 0x40 + Rig::kLen - 1 && fp.busStatus() == 0,
+              "the lamps show the controller's last write, not the CPU's fetch");
+        g.m.bus.detach(&fp);
+    }
+
+    SECTION("HISTORY and TRACE name the board that drove a DMA cycle");
+    {
+        // The tracepoint is on the controller's own write, so TRACE starts in the middle of
+        // the run, on a DMA cycle, and that cycle is the first line.
+        Rig g;
+        g.load({0x00, 0x76});
+        g.m.cpu()->setPc(0);
+        std::ostringstream trace;
+        g.m.debug.traceTo(&trace, 0);
+        g.m.debug.traceOff();
+        g.m.debug.add(BreakKind::MemWrite, Rig::kDst, Rig::kDst, nullptr, BreakAction::TraceOn);
+        g.dma.start(Rig::kSrc, Rig::kDst, Rig::kLen, /*cycleSteal=*/false);
+        CHECK(g.m.debug.run(0).why == StopReason::Halted, "the tracepoint does not stop the run");
+
+        const auto& names = g.m.debug.boardHandles();
+        int dma = 0, cpu = 0;
+        bool named = true;
+        for (const auto& r : g.m.debug.history(100)) {
+            if (!r.dma) {
+                ++cpu;
+                if (r.master != -1) named = false;
+                continue;
+            }
+            ++dma;
+            if (r.master < 0 || names[(size_t)r.master] != "dma0") named = false;
+            if (names[(size_t)r.responder] != "mem0") named = false;
+        }
+        CHECK(dma == 2 * Rig::kLen, "a read and a write for every byte moved");
+        CHECK(cpu == 2, "and the CPU's two fetches");
+        CHECK(named, "dma0 drove the DMA cycles, the CPU drove its own, mem0 answered");
+
+        std::string first = trace.str().substr(0, trace.str().find('\n'));
+        CHECK(first.find("3000 = 40") != std::string::npos &&
+                  first.find("dma0     -> mem0  [DMA]") != std::string::npos,
+              "the trace starts on the write that turned it on");
     }
 }

@@ -34,6 +34,7 @@
 // is exactly the guess the design forbids (DESIGN.md 0.1).
 // ---------------------------------------------------------------------------
 
+#include "chips/twostagetx.h"
 #include "core/board.h"     // IrqJumper, irqJumperProperty, Property, PinStrap-free
 #include "chips/mc6850.h"   // PinStrap, EndpointResolver -- shared serial vocabulary
 
@@ -118,6 +119,11 @@ public:
     // Bytes handed to the guest since power-on, monotonic -- the run loop's live-traffic
     // signal (the same role Mc6850::rxBytes plays; see board.h rxBytes()).
     uint64_t rxBytes() const { return rxCount_; }
+    // STATUS READS THAT FOUND NO BYTE, monotonic: the guest asked and the line had nothing
+    // for it -- the guest WAITING, the run loop's idle signal (#948, Board::emptyPolls).
+    // Counted here and not in the stream: the chip also checks the line to keep its own
+    // receiver current, and that is not the guest asking.
+    uint64_t emptyPolls() const { return emptyPolls_; }
 
     // The `connect` property turns an endpoint string into a stream. The resolver comes
     // in from the card because the chip is not allowed to know the grammar (DESIGN.md 7.7).
@@ -220,6 +226,7 @@ private:
 
     uint8_t rxData_  = 0;
     uint64_t rxCount_ = 0;
+    uint64_t emptyPolls_ = 0;  // emptyPolls() -- see above
     bool     rdrf_   = false;  // RDA: a byte is waiting
     bool     ovrn_   = false;  // ORE: a byte overwrote one not yet read
 
@@ -230,10 +237,11 @@ private:
 
     std::vector<std::string> log_;
 
-    // TBE/RDA are DEADLINES, not flags (DESIGN.md 7.5). The transmit register is empty
-    // once the character has had time to leave; receive is paced too, so a byte cannot
+    // TBE/RDA are DEADLINES, not flags (DESIGN.md 7.5). The transmitter is DOUBLE-buffered
+    // (chips/twostagetx.h): TBE falls only while a byte waits behind the one being shifted
+    // out. Receive is paced too, so a byte cannot
     // arrive "while the last one was still sitting there" (which is what an overrun is).
-    uint64_t txFreeAt_ = 0;
+    TwoStageTx tx_;
     uint64_t rxNextAt_ = 0;
 };
 

@@ -21,9 +21,14 @@
 #include "host/display_null.h"
 #include "host/audio.h"
 #include "host/endpoint.h"
+#include "host/cardimg.h"
 #include "host/media.h"
 #include "host/speaker.h"
 #include "host/stream.h"
+#include "host/terminal/stream.h"
+#include "platform/home.h"
+#include "platform/pty.h"
+#include "platform/socket.h"
 #include "test.h"
 
 #include <algorithm>
@@ -128,6 +133,123 @@ void test_cli() {
         CHECK(o.str().find("^C -- stopped") != std::string::npos,
               "and it says it stopped on a ^C");
     }
+
+    SECTION("RUN -- a caller waiting on a socket line gets the guest's first byte (#933)");
+    {
+        // A listening line answers its caller only in pump(), and RUN ran a slice of the
+        // guest before its first pump. So what the guest printed in that slice went to a line
+        // with no carrier, although the caller had dialed before RUN. The program resets the
+        // 6850 on sio0:b, prints SEND\r\n there at once, and stops on the breakpoint at 0121.
+        Machine m;
+        Monitor mon(m);
+        std::ostringstream sink;
+        mon.exec("BOARDS ADD 8080 cpu0", sink);
+        mon.exec("BOARDS ADD memory mem0", sink);
+        mon.exec("REGION ADD mem0 type=ram at=0 size=1K", sink);
+        mon.exec("BOARDS ADD 2sio sio0", sink);
+        mon.exec("DEPOSIT 100 31 00 02 3E 03 D3 12 3E 15 D3 12 21 30 01 7E B7 CA 21 01", sink);
+        mon.exec("DEPOSIT 113 DB 12 E6 02 CA 13 01 7E D3 13 23 C3 0E 01 C3 21 01", sink);
+        mon.exec("DEPOSIT 130 53 45 4E 44 0D 0A 00", sink);
+        mon.exec("BREAK 121", sink);
+
+        std::string err;
+        uint16_t    port = 0;
+        if (auto probe = platform::listenTcp(0, err)) port = probe->port();
+        CHECK(port != 0, "the OS hands us a free port");
+        mon.exec("CONNECT sio0:b socket:" + std::to_string(port), sink);
+
+        auto client = platform::connectTcp("127.0.0.1", port, err);
+        CHECK(client != nullptr, "the caller dials the listener");
+        if (client) {
+            bool up = false;
+            for (int i = 0; i < 400 && !up; ++i) {
+                client->poll();
+                up = client->established();
+                if (!up) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(up, "the caller is on the line before RUN");
+
+            std::ostringstream o;
+            mon.exec("RUN 100", o);
+            CHECK(m.cpu()->pc() == 0x121, "RUN stopped on the breakpoint after the print");
+
+            std::string got;
+            for (int i = 0; i < 400 && got.size() < 6; ++i) {
+                uint8_t buf[64];
+                client->poll();
+                for (size_t r; (r = client->read(buf, sizeof buf)) > 0;)
+                    got.append((char*)buf, r);
+                if (got.size() < 6) std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            CHECK(got == "SEND\r\n", ("the caller got \"" + got + "\", from the first byte").c_str());
+        }
+    }
+
+    // RUN ... UNTIL and TIMEOUT on a running guest are tested in
+    // tests/acceptance/run-until.cmake, in a process of their own. A run with a unit on the
+    // console reads the real stdin, and in this binary an ended stdin would stay ended for
+    // every later suite (Console::eof is the one Console's, and it never resets).
+    SECTION("RUN UNTIL/TIMEOUT -- bad words are refused before the guest runs (#1041)");
+    {
+        Machine m;
+        Monitor mon(m);
+        std::ostringstream sink;
+        mon.exec("BOARDS ADD 8080 cpu0", sink);
+        mon.exec("BOARDS ADD memory mem0", sink);
+        mon.exec("REGION ADD mem0 type=ram at=0 size=1K", sink);
+        mon.exec("DEPOSIT 0 C3 00 00", sink);
+        struct Bad { const char* cmd; const char* says; };
+        for (const Bad& b : {Bad{"RUN 0 UNTIL", "UNTIL needs a text"},
+                             Bad{"RUN 0 UNTIL \"\"", "the UNTIL text is empty"},
+                             Bad{"RUN 0 TIMEOUT=0", "must be 1 or more"},
+                             Bad{"RUN 0 TIMEOUT=x", "DECIMAL"},
+                             Bad{"RUN 0 SOON", "is not understood"},
+                             // No board here holds the console, so UNTIL has nothing to watch.
+                             Bad{"RUN 0 UNTIL \"A>\"", "no unit holds it"}}) {
+            Monitor fresh(m);
+            std::ostringstream o;
+            const uint16_t     before = m.cpu()->pc();  // DEPOSIT moved it; RUN 0 would too
+            fresh.exec(b.cmd, o);
+            CHECK(o.str().find(b.says) != std::string::npos,
+                  (std::string(b.cmd) + " says: " + b.says + "\n" + o.str()).c_str());
+            CHECK(fresh.failed(), (std::string(b.cmd) + " is a failure").c_str());
+            CHECK(m.cpu()->pc() == before,
+                  (std::string(b.cmd) + " did not set the PC or run the guest").c_str());
+        }
+    }
+
+    SECTION("HISTORY -- a four-byte Z80 instruction reads back as DISASM shows it (#983)");
+    {
+        // The instruction ring kept three bytes of each instruction, so the fourth byte of
+        // a Z80 instruction read back as 0: an operand became 00 (DD 36), the high byte of
+        // an address became 00 (DD 21, ED 4B), and in DD CB d op the operation itself was
+        // lost (BIT 0,(IX+05) read as RLC). Each HISTORY line must hold the mnemonic that
+        // DISASM gives for the same address.
+        Machine m;
+        Monitor mon(m);
+        std::ostringstream sink;
+        mon.exec("BOARDS ADD z80 cpu0", sink);
+        mon.exec("BOARDS ADD memory mem0", sink);
+        // LD IX,1234 runs first, so (IX+05) is 1239 -- in RAM, and clear of the code.
+        mon.exec("REGION ADD mem0 type=ram at=0 size=8K", sink);
+        mon.exec("DEPOSIT 0 DD 21 34 12 DD 36 05 7B ED 4B 34 12 DD CB 05 46 76", sink);
+        std::ostringstream hist;
+        mon.exec("RUN 0", sink);
+        mon.exec("HISTORY 5", hist);
+        const std::string h = hist.str();
+        struct Row { const char* at; const char* want; };
+        for (const Row& r : {Row{"0", "LD IX,1234"}, Row{"4", "LD (IX+05),7B"},
+                             Row{"8", "LD BC,(1234)"}, Row{"C", "BIT 0,(IX+05)"}}) {
+            std::ostringstream dis;
+            mon.exec(std::string("DISASM ") + r.at + " 1", dis);
+            CHECK(dis.str().find(r.want) != std::string::npos,
+                  (std::string("DISASM ") + r.at + " gives " + r.want).c_str());
+            CHECK(h.find(r.want) != std::string::npos,
+                  (std::string("HISTORY shows ") + r.want + "\n" + h).c_str());
+        }
+        CHECK(h.find("RLC") == std::string::npos, "no DD CB instruction reads as RLC");
+    }
+
     SECTION("command abbreviation -- table order IS the ranking; first match wins");
 
     // ---- Patrick's ranking, 2026-07-11. These eight are listed first. ----
@@ -580,6 +702,192 @@ void test_cli() {
               "FILL and DUMP work on a backplane with no processor");
     }
 
+    SECTION("COMPARE prints the first 32 differences and counts all of them");
+    {
+        Machine mc;
+        Monitor cmon(mc);
+        std::ostringstream o;
+        cmon.exec("BOARDS ADD memory mem0", o);
+        cmon.exec("REGION ADD mem0 type=ram at=0 size=1K", o);
+        cmon.exec("FILL 0-FF 00", o);
+        cmon.exec("FILL 100-1FF 11", o);
+        cmon.exec("FILL 200-2FF 00", o);
+        cmon.exec("FILL 280-280 AA", o);
+
+        std::ostringstream oneDiff;
+        cmon.exec("COMPARE 0-FF 200", oneDiff);
+        CHECK(oneDiff.str() == "0080 00 != 0280 AA\n1 difference(s)\n",
+              "COMPARE lists one mismatch and a total of 1");
+
+        std::ostringstream all;
+        cmon.exec("COMPARE 0-FF 100", all);
+        const std::string s = all.str();
+        size_t shown = 0;
+        for (size_t p = s.find(" != "); p != std::string::npos; p = s.find(" != ", p + 1)) ++shown;
+        CHECK(shown == 32, "COMPARE prints 32 mismatches, no more");
+        CHECK(s.find("001F 00 != 011F 11\n... (more)\n") != std::string::npos,
+              "the 32nd mismatch is 001F, then the cut is marked");
+        CHECK(s.find("256 difference(s)") != std::string::npos,
+              "COMPARE counts every mismatch past the 32 it prints: 256, not 33");
+    }
+
+    SECTION("a range past FFFF, and a byte or port over FF, is refused -- never cut (#996)");
+    {
+        Machine mw;
+        Monitor wm(mw);
+        std::ostringstream o;
+        wm.exec("BOARDS ADD memory mem0", o);
+        wm.exec("REGION ADD mem0 type=ram at=0 size=64K", o);
+        wm.exec("FILL 0-FFFF 00", o);
+        auto exec1 = [&](const std::string& line) {
+            std::ostringstream r;
+            wm.exec(line, r);
+            return r.str();
+        };
+        auto has = [](const std::string& s, const char* what) {
+            return s.find(what) != std::string::npos;
+        };
+
+        CHECK(has(exec1("FILL 0-F 1FF"), "byte is 8 bits: 00-FF (1FF)"),
+              "FILL refuses a byte over FF");
+        CHECK(mw.bus.peek(0) == 0x00, "...and fills nothing");
+        CHECK(has(exec1("OUT 10 1FF"), "byte is 8 bits: 00-FF (1FF)"),
+              "OUT refuses a byte over FF");
+        CHECK(has(exec1("SEARCH 0-F 1234"), "byte is 8 bits: 00-FF (1234)"),
+              "SEARCH refuses a pattern byte over FF, rather than searching for 34");
+        const std::string empty = exec1("SEARCH 10-13 \"\"");
+        CHECK(has(empty, "SEARCH: the pattern is empty") && !has(empty, "match"),
+              "an empty SEARCH pattern is an error, not a match at every address");
+
+        CHECK(has(exec1("FILL FFF8/10 AA"), "range runs past FFFF: FFF8/10"),
+              "FILL refuses a range past FFFF");
+        CHECK(mw.bus.peek(0x0000) == 0x00 && mw.bus.peek(0xFFF8) == 0x00,
+              "...and writes neither end -- 0000 is not filled by a wrap");
+        CHECK(has(exec1("FILL 0/FFFFFFFF AA"), "range runs past FFFF"),
+              "a LEN so large it would wrap 32 bits is still refused");
+        CHECK(has(exec1("D 0-1FFFF"), "range runs past FFFF"), "DUMP refuses, not clamps");
+        CHECK(has(exec1("DISASM 10000 CPU=8080"), "address is 16 bits"),
+              "DISASM refuses an address over FFFF");
+        const std::filesystem::path savedFile =
+            std::filesystem::temp_directory_path() / "altairsim-996.bin";
+        std::filesystem::remove(savedFile);
+        CHECK(has(exec1("SAVE \"" + savedFile.generic_string() + "\" 0-1FFFF"),
+                  "range runs past FFFF"),
+              "SAVE refuses a range past FFFF");
+        CHECK(!std::filesystem::exists(savedFile), "...and writes no file");
+        std::filesystem::remove(savedFile);
+
+        wm.exec("FILL 0-F 11", o);
+        CHECK(has(exec1("MOVE 0-F FFF8"), "the destination runs past FFFF"),
+              "MOVE refuses a block whose end lands past FFFF");
+        CHECK(mw.bus.peek(0xFFF8) == 0x00, "...and moves nothing");
+        CHECK(has(exec1("COMPARE FFF0-FFFF FFF8"), "the destination runs past FFFF"),
+              "COMPARE refuses a second block past FFFF");
+
+        const size_t nBreaks = mw.debug.breakpoints().size();
+        CHECK(has(exec1("BREAK 10000"), "address is 16 bits"), "BREAK refuses a PC over FFFF");
+        CHECK(has(exec1("BREAK MEM W 10000"), "address is 16 bits"),
+              "BREAK MEM refuses an address over FFFF");
+        CHECK(has(exec1("BREAK IO R 100"), "port is one byte: 00-FF"),
+              "BREAK IO refuses a port over FF");
+        CHECK(has(exec1("BREAK IO R F0-100"), "port is one byte: 00-FF"),
+              "BREAK IO refuses a port range that ends over FF");
+        CHECK(mw.debug.breakpoints().size() == nBreaks, "none of them was added");
+
+        // The edges stay legal.
+        CHECK(has(exec1("FILL FFF0-FFFF 22"), "filled FFF0-FFFF with 22"), "FILL may end at FFFF");
+        CHECK(has(exec1("MOVE 0-F FFF0"), "16 bytes moved") && mw.bus.peek(0xFFFF) == 0x11,
+              "MOVE may end at FFFF");
+        CHECK(has(exec1("D FFFF"), "FFF0"), "DUMP FFFF works");
+        CHECK(has(exec1("BREAK IO R FF"), "io r"), "BREAK IO R FF is a port");
+    }
+
+    SECTION("a number past 32 bits, and a wrong word, is refused -- never cut or ignored (#998)");
+    {
+        Machine mx;
+        Monitor xm(mx);
+        std::ostringstream o;
+        xm.exec("MACHINE default", o);  // a CPU, memory, and a disk board with empty drives
+        auto exec1 = [&](const std::string& line) {
+            std::ostringstream r;
+            xm.exec(line, r);
+            return r.str();
+        };
+        auto has = [](const std::string& s, const char* what) {
+            return s.find(what) != std::string::npos;
+        };
+
+        // Past 32 bits the low bits used to be kept, past every 16-bit check after it.
+        xm.exec("SET REG PC 123", o);
+        const uint8_t at0 = mx.bus.peek(0);
+        CHECK(has(exec1("EX 100000000"), "too large: '100000000'"), "EXAMINE refuses 2^32");
+        CHECK(mx.cpu()->pc() == 0x123, "...and does not move the PC to 0000");
+        CHECK(has(exec1("FILL 0 100000041"), "too large"), "FILL refuses a byte past 32 bits");
+        CHECK(mx.bus.peek(0) == at0, "...and fills nothing");
+        CHECK(has(exec1("IN 100000010"), "too large"), "IN refuses a port past 32 bits");
+        CHECK(has(exec1("STEP 4294967297"), "too large"), "STEP refuses a count past 32 bits");
+        CHECK(mx.cpu()->pc() == 0x123, "...and runs nothing");
+
+        // WHO looked up the cut value.
+        CHECK(has(exec1("WHO 10000"), "address is 16 bits: 0000-FFFF"), "WHO refuses 10000");
+        CHECK(has(exec1("WHO IO 110"), "port is one byte: 00-FF"), "WHO IO refuses 110");
+        CHECK(has(exec1("WHO FFFF"), "FFFF read"), "WHO FFFF still answers");
+        CHECK(has(exec1("WHO IO FF"), "port FF IN:"), "WHO IO FF still answers");
+
+        // RESET CPUX pulsed RESET* to the whole bus.
+        CHECK(has(exec1("RESET CPUX"), "usage: RESET [CPU]"), "RESET refuses a word that is not CPU");
+        CHECK(mx.cpu()->pc() == 0x123, "...and resets nothing");
+        CHECK(has(exec1("RESET CPU"), "CPU reset") && mx.cpu()->pc() == 0, "RESET CPU still works");
+
+        // HISTORY 0 said the history was empty.
+        xm.exec("STEP 3", o);
+        CHECK(has(exec1("HISTORY 0"), "HISTORY: the count must be 1 or more"), "HISTORY 0 is refused");
+        CHECK(has(exec1("HISTORY BUS 0"), "the count must be 1 or more"), "HISTORY BUS 0 is refused");
+        const std::string two = exec1("HISTORY 2");
+        CHECK(std::count(two.begin(), two.end(), '\n') == 2, "HISTORY 2 gives two lines");
+
+        // MASK= naming nothing was mask 0: every cycle.
+        CHECK(has(exec1("TRACE ON MASK="), "TRACE: MASK= names nothing"), "an empty MASK= is refused");
+        CHECK(has(exec1("TRACE ON MASK=,"), "MASK= names nothing"), "a MASK= of commas is refused");
+        CHECK(has(exec1("TRACE ON MASK=IN"), "trace on"), "MASK=IN is accepted");
+        xm.exec("TRACE OFF", o);
+
+        // A misspelt REPLACE merged without a word.
+        const std::filesystem::path sym = std::filesystem::temp_directory_path() / "altairsim-998.sym";
+        {
+            std::ofstream f(sym, std::ios::binary);
+            f << "0100 START\r\n";
+        }
+        const std::string symName = "\"" + sym.generic_string() + "\"";
+        CHECK(has(exec1("SYMBOLS LOAD " + symName + " REPLAC"),
+                  "SYMBOLS LOAD: unexpected 'REPLAC' -- the only option is REPLACE"),
+              "SYMBOLS LOAD refuses a word that is not REPLACE");
+        CHECK(has(exec1("SYMBOLS LOAD " + symName + " REPLACE X"), "unexpected 'X'"),
+              "...and a second word");
+        CHECK(mx.syms.empty(), "...and loads nothing");
+        CHECK(has(exec1("SYMBOLS LOAD " + symName + " REPLACE"), "1 symbol(s)"), "REPLACE still loads");
+        std::filesystem::remove(sym);
+
+        // A label that the listing gives no address for was left out without a word (#1087).
+        const std::filesystem::path prn = std::filesystem::temp_directory_path() / "altairsim-1087.prn";
+        {
+            std::ofstream f(prn, std::ios::binary);
+            f << " 0100 00        START:\tNOP\r\n"
+                 "                \tIF\tX\r\n                LOST:\r\n                \tENDIF\r\n"
+                 " 0101           \tEND\r\n";
+        }
+        const std::string left = exec1("SYMBOLS LOAD \"" + prn.generic_string() + "\" REPLACE");
+        CHECK(has(left, "1 symbol(s)") &&
+                  has(left, "1 label(s) not loaded -- the listing does not show the address: LOST"),
+              "SYMBOLS LOAD names the label that it did not load");
+        std::filesystem::remove(prn);
+
+        // UNMOUNT named the board twice: `dsk0: dsk0:drive0 is empty`.
+        const std::string um = exec1("UNMOUNT dsk0:drive0");
+        CHECK(has(um, "dsk0:drive0 is empty") && !has(um, "dsk0: dsk0:"),
+              "UNMOUNT of an empty drive names the board once");
+    }
+
     SECTION("SET CONSOLE base=octal -- the wire class reads and writes SPLIT octal");
     {
         // MITS documentation and the front panel speak octal. base=octal moves the
@@ -662,6 +970,197 @@ void test_cli() {
             for (const auto& u : sio->units())
                 if (u.name == "a") loop = u.state == "loopback";
         CHECK(loop, "CONNECT sio0:a LoopBack connects the loopback");
+    }
+
+    SECTION("CONNECT takes one endpoint word, quoted or not (#952)");
+    {
+        namespace fs = std::filesystem;
+        Machine mq;
+        Monitor monq(mq);
+        std::ostringstream sq;
+        monq.exec("BOARDS ADD 2sio sio0", sq);
+        Board* sio = mq.find("sio0");
+        auto unitState = [&](const std::string& unit) {
+            if (sio)
+                for (const auto& u : sio->units())
+                    if (u.name == unit) return u.state;
+            return std::string("?");
+        };
+        auto ex = [&](const std::string& cmd) {
+            std::ostringstream o;
+            monq.exec(cmd, o);
+            return o.str();
+        };
+
+        // The tokenizer keeps the opening quote of a quoted word; CONNECT must drop it.
+        CHECK(ex("CONNECT sio0:b \"loopback\"") == "sio0:b: connected to loopback\n",
+              "CONNECT sio0:b \"loopback\" connects the loopback");
+        CHECK(unitState("b") == "loopback", "and the unit says loopback, with no quote");
+
+        // A path with a space, in quotes, is one endpoint and opens that file.
+        const fs::path dir = fs::temp_directory_path() / "altairsim-952 dir";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        const std::string path = (dir / "log file.txt").generic_string();
+        const std::string r    = ex("CONNECT sio0:b \"out:" + path + "\"");
+        CHECK(r == "sio0:b: connected to out:" + path + "\n",
+              "a quoted out: path with a space connects to that path");
+        CHECK(fs::exists(dir / "log file.txt"), "and opens the file whose name has the space");
+        CHECK(!fs::exists(dir / "log"), "and not a file named after the first word");
+        monq.exec("CONNECT sio0:b null", sq);
+
+        // An unquoted path with a space is two words: refused, and nothing is connected.
+        // (A folder with no space in its name, so the split falls where this test says.)
+        const fs::path plain = fs::temp_directory_path() / "altairsim-952";
+        fs::remove_all(plain);
+        fs::create_directories(plain);
+        monq.exec("CONNECT sio0:b loopback", sq);
+        const std::string bad = ex("CONNECT sio0:b out:" + (plain / "sp").generic_string() +
+                                   " dir/log.txt");
+        CHECK(bad.find("unexpected 'dir/log.txt'") != std::string::npos,
+              "a second word is refused and named");
+        CHECK(bad.find("goes in quotes") != std::string::npos, "and the error says to quote it");
+        CHECK(!fs::exists(plain / "sp"), "no file is opened for the first word");
+        CHECK(unitState("b") == "loopback", "and the unit keeps its old endpoint");
+        fs::remove_all(dir);
+        fs::remove_all(plain);
+    }
+
+    SECTION("a connected line reports the endpoint as typed, not the path it opened (#953)");
+    {
+        // A PATH in an endpoint opens against the machine's folder. The line was given the
+        // rebased spec, and SHOW and CONFIG SAVE printed it: `out:o.txt` came back as
+        // `out:<folder>/o.txt`, and a saved machine file was nailed to that folder.
+        namespace fs = std::filesystem;
+        const fs::path dir = fs::temp_directory_path() / "altairsim-953";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        { std::ofstream(dir / "i.txt") << "x"; }
+        const std::string where  = dir.generic_string();
+        const std::string native = dir.string();  // with backslashes on Windows
+        auto noFolder = [&](const std::string& t) {
+            return t.find(where) == std::string::npos && t.find(native) == std::string::npos;
+        };
+
+        Machine mp;
+        Monitor monp(mp);
+        mp.dir = where;  // as a machine loaded from a file in that folder has
+        std::ostringstream sp;
+        monp.exec("BOARDS ADD 2sio sio0", sp);  // the 6850 pair: Sio2Port opens the line
+        monp.exec("BOARDS ADD sio sio1", sp);   // a serial board: SerialBoardBase opens it
+        auto state = [](Machine& mach, const std::string& id, const std::string& unit) {
+            if (Board* b = mach.find(id))
+                for (const auto& u : b->units())
+                    if (u.name == unit) return u.state;
+            return std::string("?");
+        };
+        monp.exec("CONNECT sio0:a out:o.txt", sp);
+        monp.exec("CONNECT sio0:b in:i.txt", sp);
+        monp.exec("CONNECT sio1:tty \"in:i.txt|cap.log\"", sp);
+        CHECK(fs::exists(dir / "o.txt"), "out:o.txt opens o.txt in the machine's folder");
+        CHECK(fs::exists(dir / "cap.log"), "and the tee's log goes there too");
+        CHECK(state(mp, "sio0", "a") == "out:o.txt", "the 2SIO's out: unit says out:o.txt");
+        CHECK(state(mp, "sio0", "b") == "in:i.txt", "the 2SIO's in: unit says in:i.txt");
+        CHECK(state(mp, "sio1", "tty") == "in:i.txt|cap.log",
+              "the SIO's tee says in:i.txt|cap.log");
+
+        std::ostringstream show;
+        monp.exec("SHOW sio0", show);
+        CHECK(show.str().find("out:o.txt") != std::string::npos &&
+                  noFolder(show.str()),
+              "SHOW prints the path as typed, without the folder");
+
+        const std::string saved = saveTomlText(mp);
+        CHECK(saved.find("\"out:o.txt\"") != std::string::npos &&
+                  saved.find("\"in:i.txt\"") != std::string::npos &&
+                  saved.find("\"in:i.txt|cap.log\"") != std::string::npos,
+              "CONFIG SAVE writes each endpoint as typed");
+        CHECK(noFolder(saved), "and never the machine's folder");
+
+        // The saved file loads from its own folder and opens the same files there.
+        monp.exec("CONNECT sio0:a null", sp);
+        monp.exec("CONNECT sio0:b null", sp);
+        monp.exec("CONNECT sio1:tty null", sp);
+        fs::remove(dir / "o.txt");
+        { std::ofstream(dir / "x.toml") << saved; }
+        {
+            // In a block: `ml` holds o.txt and i.txt open, and Windows cannot delete an
+            // open file, so the machine must be gone before the folder is removed.
+            Machine     ml;
+            std::string err;
+            CHECK(loadToml((dir / "x.toml").string(), ml, err), "the saved machine file loads");
+            CHECK(fs::exists(dir / "o.txt"), "and opens o.txt in its own folder again");
+            CHECK(state(ml, "sio0", "a") == "out:o.txt" &&
+                      state(ml, "sio1", "tty") == "in:i.txt|cap.log",
+                  "and the loaded lines still say what was typed");
+            CHECK(noFolder(saveTomlText(ml)), "and saving it again does not add the folder");
+        }
+
+        // pty:LINK names a path too: the link is made in the machine's folder.
+        if (platform::havePty()) {
+            std::ostringstream pr;
+            monp.exec("CONNECT sio0:a pty:con", pr);
+            CHECK(fs::is_symlink(dir / "con"), "pty:con makes the link in the machine's folder");
+            CHECK(state(mp, "sio0", "a") == "pty:con", "and the unit says pty:con");
+            monp.exec("CONNECT sio0:a null", sp);
+        }
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        CHECK(!ec, ("the test folder is removed: " + ec.message()).c_str());
+    }
+
+    SECTION("SHOW <id>:<unit> -- one unit, and a serial line's backlog (#934)");
+    {
+        Machine mu;
+        Monitor monu(mu);
+        std::ostringstream su;
+        monu.exec("BOARDS ADD 2sio sio0", su);
+        monu.exec("BOARDS ADD dcdd dsk0", su);
+        monu.exec("CONNECT sio0:a loopback", su);
+        auto show = [&](const std::string& cmd) {
+            std::ostringstream o;
+            monu.exec(cmd, o);
+            return o.str();
+        };
+
+        // Bytes the line holds for the guest: the loopback keeps what was written to it
+        // until the guest reads it, so 5 written is 5 waiting.
+        Board* sio = mu.find("sio0");
+        ByteStream* line = sio ? sio->unitStream("a") : nullptr;
+        CHECK(line != nullptr, "sio0:a has a stream once it is connected");
+        if (line) {
+            const uint8_t five[] = {'H', 'E', 'L', 'L', 'O'};
+            line->write(five, sizeof five);
+        }
+        std::string t = show("SHOW sio0:a");
+        CHECK(t.rfind("sio0:a  (serial)\n  holds       loopback\n", 0) == 0,
+              "SHOW sio0:a heads with the unit, its kind and what it holds");
+        CHECK(t.find("  rx waiting  5\n") != std::string::npos,
+              "rx waiting counts the bytes the guest has not read");
+        CHECK(t.find("  tx waiting  0\n") != std::string::npos,
+              "tx waiting is 0: a loopback holds nothing for the host");
+        CHECK(t.find("  baud ") != std::string::npos, "and the unit's properties follow");
+        CHECK(t.find("sio0:b") == std::string::npos, "and only that unit: not its sibling");
+
+        // A serial unit with nothing connected still answers, with 0 both ways.
+        t = show("SHOW sio0:b");
+        CHECK(t.find("  rx waiting  0\n  tx waiting  0\n") != std::string::npos,
+              "an unconnected serial unit shows 0 waiting both ways");
+
+        // A disk drive has no backlog, so it has no count lines.
+        t = show("SHOW dsk0:drive0");
+        CHECK(t.rfind("dsk0:drive0  (disk)\n  holds       (empty)\n", 0) == 0,
+              "SHOW of a disk unit shows what it holds");
+        CHECK(t.find("waiting") == std::string::npos, "and no rx/tx lines: a disk is not a line");
+
+        // The errors are subunit()'s, the same as SET <id>:<unit> gives.
+        t = show("SHOW sio0:zz");
+        CHECK(t.find("sio0 has no unit 'zz'.") != std::string::npos, "an unknown unit is named");
+        t = show("SHOW nosuch:a");
+        CHECK(t.find("no board 'nosuch'") != std::string::npos, "an unknown board is named");
+        t = show("SHOW sio0:a junk");
+        CHECK(t.find("unexpected 'junk'") != std::string::npos, "a word after the unit is refused");
+        CHECK(t.find("rx waiting") == std::string::npos, "and nothing is shown");
     }
 
     SECTION("a hex operand that starts with 0B is hex; % is the binary marker (#730)");
@@ -980,6 +1479,24 @@ void test_cli() {
     monN.exec("NEXT", sn);
     CHECK(cn->pc() == 0x0501, "NEXT on a non-call advances exactly one instruction, like STEP");
 
+    // NEXT decides from the byte at the PC, and that byte can be in a boot PROM. The Tarbell
+    // PROM starts with IN FC, which is not a call (#1093: NEXT saw FF there, an RST 7, and ran).
+    {
+        Machine            mp;
+        Monitor            monP(mp);
+        std::ostringstream sp;
+        monP.exec("BOARDS ADD 8080 cpu0", sp);
+        monP.exec("BOARDS ADD memory mem0", sp);
+        monP.exec("SET mem0 fill=zero", sp);
+        monP.exec("SET mem0 honors_phantom=read", sp);
+        monP.exec("REGION ADD mem0 type=ram at=0 size=64K", sp);
+        monP.exec("BOARDS ADD tarbell fdc0", sp);
+        monP.exec("POWER ON", sp);
+        monP.exec("EX 0", sp);
+        monP.exec("NEXT", sp);
+        CHECK(mp.cpu()->pc() == 0x0002, "NEXT on the IN FC of the Tarbell PROM is a single step");
+    }
+
     // A REAL breakpoint inside the callee still wins -- NEXT's temp target does not
     // hide it, and the stop is reported as the breakpoint it is.
     monN.exec("EX 0200", sn);
@@ -1174,6 +1691,264 @@ void test_cli() {
           "and the chip goes back into the SAME socket it came out of");
 
     // -----------------------------------------------------------------------
+    SECTION("REGION ADD, SHOW <board> and SHOW MOUNTS print a long ROM path whole (#905)");
+    {
+        // Each line was formatted into a fixed buffer, so a long mount path was cut off with
+        // nothing to show it. The path here is long only as WRITTEN: the machine has a
+        // directory, as one loaded from a file does, so a typed path is resolved against it
+        // and normalized, and what the board opens is short. That keeps the test off the
+        // host's own path length limit.
+        const auto dir = std::filesystem::temp_directory_path() / "altairsim-905";
+        std::filesystem::create_directories(dir);
+        {
+            std::ofstream f(dir / "rom.bin", std::ios::binary);
+            f << std::string(256, '\xFF');
+        }
+        std::string longPath;
+        while (longPath.size() < 600) longPath += "./";  // past every buffer: 128, 256, 512
+        longPath += "rom.bin";
+
+        Machine ml;
+        Monitor monL(ml);
+        std::ostringstream sl;
+        ml.dir = dir.generic_string();
+        monL.exec("BOARDS ADD memory mem0", sl);
+        std::ostringstream ra;
+        monL.exec("REGION ADD mem0 type=rom at=F000 mount=" + longPath, ra);
+        CHECK(ra.str() == "mem0:0: rom  F000-F0FF  " + longPath + "\n",
+              "the REGION ADD reply holds the whole path");
+        std::ostringstream sb;
+        monL.exec("SHOW mem0", sb);
+        CHECK(sb.str().find("0  rom  F000-F0FF  " + longPath + "\n") != std::string::npos,
+              "SHOW <board> lists the region with the whole path");
+        CHECK(sb.str().find(" " + longPath, sb.str().find("holds")) != std::string::npos,
+              "SHOW <board> lists the unit with the whole path");
+        std::ostringstream sm;
+        monL.exec("SHOW MOUNTS", sm);
+        CHECK(sm.str().find(" " + longPath) != std::string::npos,
+              "SHOW MOUNTS holds the whole path");
+        std::filesystem::remove_all(dir);
+    }
+
+    SECTION("SHOW tables size each column from its entries (#920)");
+    {
+        // A column was a fixed `%-16s` (or 7, 8, 14, 20), so a longer entry pushed the next
+        // column along and its text read as part of this one. Each check finds a header
+        // word's column, then asserts a row's text starts in that same column.
+        auto splitLines = [](const std::string& text) {
+            std::vector<std::string> v;
+            std::istringstream       is(text);
+            for (std::string l; std::getline(is, l);) v.push_back(l);
+            return v;
+        };
+        // The line that starts with `lead` (after its indent), or "" if none does.
+        auto row = [&](const std::string& text, const std::string& lead) {
+            for (const auto& l : splitLines(text)) {
+                size_t i = l.find_first_not_of(' ');
+                if (i != std::string::npos && l.compare(i, lead.size(), lead) == 0) return l;
+            }
+            return std::string();
+        };
+        // The column where `word` starts in the header line that holds `header`.
+        auto col = [&](const std::string& text, const std::string& header,
+                       const std::string& word) {
+            std::string h = row(text, header);
+            return h.empty() ? std::string::npos : h.find(word);
+        };
+        // The column where the next field starts after the first field of `line`.
+        auto field = [](const std::string& line, int n) {
+            size_t i = line.find_first_not_of(' ');
+            for (int k = 0; k < n && i != std::string::npos; ++k) {
+                i = line.find(' ', i);
+                if (i != std::string::npos) i = line.find_first_not_of(' ', i);
+            }
+            return i;
+        };
+
+        Machine mw;
+        Monitor monW(mw);
+        auto    show = [&](const std::string& cmd) {
+            std::ostringstream os;
+            monW.exec(cmd, os);
+            return os.str();
+        };
+
+        // ---- SHOW <id>: the value column, wider than 16 and under the cap ----
+        show("BOARDS ADD memory mem0");
+        show("REGION ADD mem0 type=ram at=0000 size=4096");
+        show("REGION ADD mem0 type=ram at=F000 size=256");
+        std::string t = show("SHOW mem0");
+        CHECK(row(t, "pages").find("0000-0FFF,F000-F0FF") != std::string::npos,
+              "pages is 19 characters -- wider than the old column");
+        const size_t legal = col(t, "property", "legal");
+        CHECK(legal != std::string::npos && row(t, "pages").find("(show-only)") == legal,
+              "pages: the legal column starts under 'legal'");
+        CHECK(row(t, "phantom").find("none|read|all") == legal,
+              "every other row's legal text is in the same column");
+        CHECK(t.find("  property         value               legal\n"
+                     "  ---------------- ------------------- -------------\n") != std::string::npos,
+              "a line of dashes under the header, one run per column, each as wide as it");
+
+        // ---- SHOW <id>: the name column, wider than 16 ----
+        show("BOARDS ADD disk1a dsk0");
+        t = show("SHOW dsk0");
+        CHECK(field(row(t, "mini_motor_control"), 1) == col(t, "property", "value"),
+              "mini_motor_control (18): its value starts under 'value'");
+        CHECK(field(row(t, "port"), 1) == col(t, "property", "value"),
+              "and so does every short name's value");
+        CHECK(field(row(t, "port"), 2) == col(t, "property", "legal"), "and the legal column");
+
+        // ---- SHOW BOARD <type>'s sub-unit schema: the key column ----
+        CHECK(field(row(t, "writeprotect"), 1) == col(t, "key", "type"),
+              "an alias's text starts under 'type'");
+
+        // ---- SHOW <id>: units, and a unit name longer than 7 ----
+        show("BOARDS ADD vgfwii fw0 base=E000");
+        t = show("SHOW fw0");
+        const std::string kb = row(t, "keyboard");
+        CHECK(!kb.empty() && field(kb, 1) == col(t, "unit", "kind"),
+              "unit 'keyboard' (8): its kind starts under 'kind'");
+        CHECK(field(kb, 2) == col(t, "unit", "holds"), "and what it holds under 'holds'");
+
+        // ---- SHOW <id>: a value over the cap puts its legal text on the next line ----
+        namespace fs        = std::filesystem;
+        const fs::path root = fs::temp_directory_path() /
+                              "altairsim-920-a-folder-whose-name-is-longer-than-the-cap";
+        fs::create_directories(root);
+        show("BOARDS ADD hostbridge hb0");
+        show("SET hb0 hostdir=" + root.generic_string());
+        t                  = show("SHOW hb0");
+        const std::string r = row(t, "hostdir_root");
+        CHECK(r.find("(show-only)") == std::string::npos,
+              "a long hostdir_root has nothing after it on its line");
+        const auto ls = splitLines(t);
+        auto       it = std::find(ls.begin(), ls.end(), r);
+        CHECK(it != ls.end() && it + 1 != ls.end() &&
+                  *(it + 1) == std::string(col(t, "property", "legal"), ' ') + "(show-only)",
+              "its legal text is on the next line, under 'legal'");
+        CHECK(field(row(t, "readonly"), 2) == col(t, "property", "legal"),
+              "and the rows below still line up");
+
+        // ---- SHOW <id>: a value of any length prints whole ----
+        std::string longDir = root.generic_string();
+        while (longDir.size() < 300) longDir += "/.";
+        show("SET hb0 hostdir=" + longDir);
+        CHECK(show("SHOW hb0").find("  hostdir          " + longDir + "\n") != std::string::npos,
+              "a 300-character value is not cut off");
+        fs::remove_all(root);
+
+        // ---- SHOW BUS MAP and IO: a board id longer than 8 ----
+        show("BOARDS ADD memory memorylongname0");
+        show("REGION ADD memorylongname0 type=ram at=8000 size=256");
+        t = show("SHOW BUS MAP");
+        CHECK(field(row(t, "8000-80FF"), 2) == field(row(t, "F000-F0FF"), 2),
+              "SHOW BUS MAP: 'ram' after a long id is in the same column as after a short one");
+        show("BOARDS ADD 2sio serialboard1");
+        t = show("SHOW BUS IO");
+        CHECK(field(row(t, "10-11"), 2) == field(row(t, "B0"), 2),
+              "SHOW BUS IO: IN/-- after a long id is in the same column as after a short one");
+
+        // ---- SHOW BUS IRQ: two boards strapped to one line ----
+        show("SET serialboard1:a interrupt=vi3");
+        show("SET serialboard1:b interrupt=vi3");
+        t = show("SHOW BUS IRQ");
+        const size_t now = col(t, "LINE", "NOW");
+        CHECK(row(t, "VI3").find("serialboard1:a,serialboard1:b") != std::string::npos,
+              "VI3 lists both straps");
+        CHECK(now != std::string::npos && row(t, "VI3").rfind("--") == now &&
+                  row(t, "VI0").rfind("--") == now,
+              "the NOW column lines up under 'NOW' on every line");
+
+        // ---- SHOW SYMBOLS: a source file name longer than 14 ----
+        const fs::path symDir = fs::temp_directory_path() / "altairsim-920-sym";
+        fs::create_directories(symDir);
+        const std::string symA = (symDir / "a-long-file-name.SYM").generic_string();
+        const std::string symB = (symDir / "B.SYM").generic_string();
+        {
+            std::ofstream f(symA, std::ios::binary);
+            f << "0100 START\r\n\x1a";
+        }
+        {
+            std::ofstream f(symB, std::ios::binary);
+            f << "0200 OTHER\r\n\x1a";
+        }
+        show("SYMBOLS LOAD " + symA);
+        show("SYMBOLS LOAD " + symB);
+        t = show("SHOW SYMBOLS");
+        // Each row ends in the EQU flag, after the source column: a short source is padded
+        // to the long one's width, so both rows end in the same column.
+        CHECK(!row(t, "START").empty() && row(t, "START").size() == row(t, "OTHER").size(),
+              "a short source is padded to the long one's width");
+        fs::remove_all(symDir);
+    }
+
+    // -----------------------------------------------------------------------
+    SECTION("BOARDS -- UNITS and MEMORY wrap at 32, only between items, and never cut");
+    {
+        // A chip name with no break point in it, longer than the 32 the columns wrap at.
+        const std::string chip = "a-rom-image-name-with-no-break-point-at-all.bin";
+        const auto romPath = std::filesystem::temp_directory_path() / chip;
+        {
+            std::ofstream f(romPath, std::ios::binary);
+            f << std::string(256, '\xFF');
+        }
+
+        Machine mw;
+        Monitor monW(mw);
+        std::ostringstream sw;
+        monW.exec("BOARDS ADD dcdd dsk0", sw);
+        monW.exec("BOARDS ADD vgmdc mdc0", sw);
+        monW.exec("BOARDS ADD memory mem0", sw);
+        monW.exec("REGION ADD mem0 type=ram at=0 size=48K", sw);
+        monW.exec("REGION ADD mem0 type=rom at=EF00 mount=" + romPath.string(), sw);
+        std::ostringstream bw;
+        monW.exec("BOARDS", bw);
+        std::filesystem::remove(romPath);
+
+        std::vector<std::string> wrapped;
+        {
+            std::istringstream inW(bw.str());
+            for (std::string l; std::getline(inW, l);) wrapped.push_back(l);
+        }
+        auto lineWith = [&](const std::string& s) -> std::string {
+            for (const auto& l : wrapped)
+                if (l.find(s) != std::string::npos) return l;
+            return {};
+        };
+        // Where a column starts, from the header.
+        const size_t unCol = lineWith("UNITS").find("UNITS");
+        const size_t memCol = lineWith("MEMORY").find("MEMORY");
+
+        const std::string dsk0Line = lineWith("4 disk: drive0(empty),");
+        CHECK(dsk0Line.rfind("  dsk0", 0) == 0, "the first UNITS line is on the board's own row");
+        CHECK(dsk0Line.find("drive2") == std::string::npos, "and the list wraps before drive2");
+        const std::string dsk1Line = lineWith("drive1(empty), drive2(empty),");
+        CHECK(dsk1Line.find_first_not_of(' ') == unCol + 2,
+              "a UNITS continuation has no ID and is indented 2 under UNITS");
+        CHECK(lineWith("drive3(empty)").find_first_not_of(' ') == unCol + 2,
+              "and so is the last one");
+
+        const std::string rw = lineWith("read/write  512 bytes");
+        CHECK(rw.find("sector") == std::string::npos, "a long MEMORY note wraps");
+        CHECK(lineWith("sector, status, data,").find_first_not_of(' ') == memCol + 11,
+              "and a wrapped note sits under the column after the address range");
+        CHECK(lineWith("command, repeated").find_first_not_of(' ') == memCol + 11,
+              "at a comma, never inside a word");
+
+        CHECK(lineWith("EF00-EFFF  rom").find(chip) == std::string::npos,
+              "a piece too long for the address line goes on a line of its own");
+        const std::string chipLine = lineWith(chip);
+        CHECK(chipLine.find_first_not_of(' ') == memCol + 11 && chipLine.size() > memCol + 32,
+              "where it is printed whole, past the wrap -- never cut");
+
+        CHECK(memCol - unCol <= 32 + 2, "the UNITS column is no wider than the wrap");
+        for (const auto& l : wrapped) {
+            if (l.find(chip) != std::string::npos || l.rfind("  --", 0) == 0) continue;
+            CHECK(l.size() <= memCol + 32, ("no other line passes the wrap: " + l).c_str());
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Subcommand SELECTORS abbreviate by prefix, the way every command word does
     // (resolveKeyword). `BOARDS REM` was the report that started this; the rest ride
     // the same helper. This drives the real dispatcher, not the resolver in isolation.
@@ -1265,9 +2040,11 @@ void test_cli() {
         // A bounded int prints its range in the property's own radix...
         CHECK(s.find("values: 0x0 .. 0xFF") != std::string::npos,
               "a port's range is shown in hex, the radix it is written in");
-        // ...a bit field in decimal, and a bool as on|off.
+        // ...a bit field in decimal, and a bool as true | false -- the spelling of its
+        // default and of CONFIG SAVE, not on | off.
         CHECK(s.find("values: 0 .. 7") != std::string::npos, "a bit field's range is 0 .. 7");
-        CHECK(s.find("values: on | off") != std::string::npos, "a bool is on | off");
+        CHECK(s.find("values: true | false") != std::string::npos, "a bool is true | false");
+        CHECK(s.find("on | off") == std::string::npos, "a bool is not on | off");
         // A free-form endpoint string constrains nothing, so it gets NO values line:
         // `connect` is the last property, so nothing after it may advertise values.
         const size_t cAt = s.find("\n  connect ");
@@ -1429,6 +2206,59 @@ void test_cli() {
               "a bogus option prints usage");
         CHECK(ob.str().find("unit 'tape'") == std::string::npos,
               "a bogus option does not fall through to a listing");
+    }
+
+    // -----------------------------------------------------------------------
+    // #921: a sub-unit table's keys are labelled by WHERE they can be used, they are
+    // printed by the type view and only pointed at by SHOW <id>, and HELP REGION lists
+    // every key REGION ADD takes, from the same schema.
+    // -----------------------------------------------------------------------
+    SECTION("cli: sub-unit keys -- where they work, where they show, HELP REGION (#921)");
+    {
+        // REGION ADD fills [[board.region]], so the region heading names it...
+        Machine            mr;
+        Monitor            monR(mr);
+        std::ostringstream orr;
+        monR.exec("SHOW BOARD memory units", orr);
+        CHECK(orr.str().find("[[board.region]]  (in a machine file, or REGION ADD)") !=
+                  std::string::npos,
+              "the region keys are labelled with REGION ADD too");
+
+        // ...and no monitor command adds a drive, so the drive heading does not.
+        Machine            md;
+        Monitor            monD(md);
+        std::ostringstream od;
+        monD.exec("SHOW BOARD tarbell units", od);
+        CHECK(od.str().find("[[board.drive]]  (in a machine file)\n") != std::string::npos,
+              "the drive keys are labelled machine file only");
+        CHECK(od.str().find("REGION ADD") == std::string::npos,
+              "the drive heading does not name REGION ADD");
+
+        // SHOW <id> points at the type view and prints no copy of the key table.
+        Machine            mi;
+        Monitor            monI(mi);
+        std::ostringstream oi;
+        monI.exec("BOARDS ADD memory m9", oi);
+        monI.exec("REGION ADD m9 type=ram at=0 size=4K", oi);
+        std::ostringstream os;
+        monI.exec("SHOW m9", os);
+        CHECK(os.str().find("[[board.region]] keys: SHOW BOARD memory UNITS") != std::string::npos,
+              "SHOW <id> points at SHOW BOARD <type> UNITS");
+        CHECK(os.str().find("relocate") == std::string::npos,
+              "SHOW <id> no longer prints the key table");
+
+        // HELP REGION lists every key in the schema -- relocate was the one it left out.
+        Machine            mh;
+        Monitor            monH(mh);
+        std::ostringstream oh;
+        monH.exec("HELP REGION", oh);
+        const auto keys = MemoryBoard::regionKeys();
+        CHECK(!keys.empty(), "the region schema has keys");
+        for (const auto& k : keys)
+            CHECK(oh.str().find("\n    " + k.name + " ") != std::string::npos ||
+                      oh.str().find("\n    " + k.name + "\n") != std::string::npos,
+                  ("HELP REGION lists the key '" + k.name + "'").c_str());
+        CHECK(oh.str().find("{region-keys}") == std::string::npos, "the token is expanded");
     }
 
     // -----------------------------------------------------------------------
@@ -1746,6 +2576,54 @@ void test_cli() {
         std::filesystem::remove(tmp, ec);
     }
 
+    // THE BOARD DECIDES WHAT NEEDS A `.geo`, NOT THE FILE NAME (#1007). Every `.img` was taken
+    // for a flash card, so a floppy named `.img` would not mount and CREATE asked it for a
+    // sector count.
+    SECTION("cli: a floppy named .img mounts and is created with no .geo");
+    {
+        namespace fs = std::filesystem;
+        setMediaResolver(openHostMedia);
+        const fs::path dir = fs::temp_directory_path() / "altairsim_img_floppy_test";
+        fs::remove_all(dir);
+        fs::create_directories(dir);
+        {
+            Machine mImg;
+            Monitor monImg(mImg);
+            auto    runImg = [&](const std::string& line) {
+                std::ostringstream o;
+                monImg.exec(line, o);
+                return o.str();
+            };
+            auto mount = [&](const char* unit, const char* name, const char* rest) {
+                return runImg(std::string("MOUNT ") + unit + " \"" + (dir / name).string() + "\"" + rest);
+            };
+            runImg("BOARDS ADD tarbell fd0");
+            runImg("BOARDS ADD dcdd dsk0");
+            runImg("BOARDS ADD dualsd sd0");
+
+            { std::ofstream(dir / "eight.img", std::ios::binary) << std::string(256256, '\0'); }
+            std::string o = mount("fd0:drive0", "eight.img", "");
+            CHECK(o.find(": mounted ") != std::string::npos, o.c_str());
+
+            o = mount("dsk0:drive0", "blank.img", " CREATE");
+            CHECK(o.find(": mounted ") != std::string::npos, o.c_str());
+            CHECK(fs::exists(dir / "blank.img") && !fs::exists(dir / "blank.geo"),
+                  "CREATE on a floppy makes one file, with no .geo");
+
+            o = mount("sd0:drive0", "card.img", " CREATE");
+            CHECK(o.find("format=") != std::string::npos,
+                  "CREATE on a card board with no size says how to give one");
+            CHECK(!fs::exists(dir / "card.img") && !fs::exists(dir / "card.geo"),
+                  "...and leaves no file behind");
+
+            o = mount("sd0:drive0", "card.img", " CREATE format=dualsd");
+            CHECK(o.find(": mounted ") != std::string::npos, o.c_str());
+            CHECK(fs::exists(dir / "card.img") && fs::exists(dir / "card.geo"),
+                  "CREATE format= makes the image and its .geo");
+        }
+        fs::remove_all(dir);
+    }
+
     // `media` AT MOUNT GOES IN WITH THE DISK (#777). It was applied after the mount, as a unit
     // property no disk has: "has no property 'media'", and the disk went in without it. A
     // blank that needs it was then refused, with an error that said to set the `media` the
@@ -1895,6 +2773,100 @@ void test_cli() {
         std::filesystem::remove(tapPath, ec);
     }
 
+    // FAULT -- bad sectors on a mounted disk (#966). The monitor half: the command, its list,
+    // its errors, the SHOW MOUNTS marker, and FA as its short form.
+    SECTION("cli: FAULT adds, lists and clears the bad sectors of a mounted disk");
+    {
+        setMediaResolver([](const std::string& path, bool ro, std::string&) {
+            return std::make_unique<MemoryMedia>(path, std::vector<uint8_t>(256256, 0xE5), ro);
+        });
+        Machine            fm;
+        Monitor            fmon(fm);
+        std::ostringstream fsink;
+        fmon.exec("BOARDS ADD tarbell fdc0", fsink);
+        fmon.exec("BOARDS ADD acr acr0", fsink);
+
+        CHECK(resolveCommand("FA") && std::string(resolveCommand("FA")->name) == "FAULT", "FA is FAULT");
+        CHECK(std::string(resolveCommand("FI")->name) == "FILL", "...and FI is still FILL");
+
+        auto fx = [&](const std::string& line) {
+            std::ostringstream o;
+            fmon.exec(line, o);
+            return o.str();
+        };
+        CHECK(fx("FAULT") == "  (no faults)\n", "no faults anywhere");
+        std::string o = fx("FAULT fdc0:drive0 ADD 2/0/1 data");
+        CHECK(o.find("no disk is mounted") != std::string::npos && fmon.failed(), "an empty drive: refused");
+
+        fx("MOUNT fdc0:drive0 a.dsk");
+        o = fx("FA fdc0:drive0 ADD 2/0/1 DATA count=2");
+        CHECK(o == "fdc0:drive0: fault 2/0/1 data count=2\n", "ADD says what it added");
+        fx("FAULT fdc0:drive0 ADD 5/*/* id");
+        o = fx("FAULT");
+        CHECK(o.find("UNIT") != std::string::npos && o.find("HITS") != std::string::npos &&
+                  o.find("LEFT") != std::string::npos,
+              "the list has a header");
+        CHECK(o.find("2/0/1 data count=2      0      2") != std::string::npos, "a count fault: 0 hits, 2 left");
+        CHECK(o.find("5/*/* id                0      -") != std::string::npos, "a hard fault: no LEFT");
+        CHECK(fx("FAULT fdc0:drive0") == fx("FAULT fdc0:drive0 LIST"), "LIST is the same as no word");
+        CHECK(fx("SHOW MOUNTS").find("(2 faults)") != std::string::npos, "SHOW MOUNTS marks the drive");
+
+        o = fx("FAULT fdc0:drive0 ADD 2/0/1 nonsense");
+        CHECK(o.find("bad fault kind") != std::string::npos, "a bad kind: the parser's reason");
+        o = fx("FAULT fdc0:drive0 ADD 2/0/1");
+        CHECK(o.find("bad fault '2/0/1'") != std::string::npos, "no kind: the parser's reason");
+        o = fx("FAULT fdc0:drive0 ZAP");
+        CHECK(o.find("usage: FAULT") != std::string::npos, "an unknown word: usage");
+        o = fx("FAULT acr0:tape ADD 0/0/1 data");
+        CHECK(o == "acr0:tape: the acr board does not take faults on its tape\n", "a tape recorder: refused");
+
+        o = fx("FAULT fdc0:drive0 CLEAR 5/*/*");
+        CHECK(o == "fdc0:drive0: cleared 5/*/*\n", "CLEAR one address");
+        o = fx("FAULT fdc0:drive0 CLEAR 9/0/1");
+        CHECK(o.find("no fault at 9/0/1") != std::string::npos, "CLEAR what is not there: refused");
+        CHECK(fx("SHOW MOUNTS").find("(1 fault)") != std::string::npos, "one fault, singular");
+        o = fx("FAULT fdc0:drive0 CLEAR ALL");
+        CHECK(o == "fdc0:drive0: no faults\n" && fx("FAULT") == "  (no faults)\n", "CLEAR ALL");
+        CHECK(fx("SHOW MOUNTS").find("fault") == std::string::npos, "...and SHOW MOUNTS says nothing");
+
+        fx("FAULT fdc0:drive0 ADD 1/0/1 write");
+        fx("UNMOUNT fdc0:drive0");
+        fx("MOUNT fdc0:drive0 a.dsk");
+        CHECK(fx("FAULT fdc0:drive0") == "  fdc0:drive0: no faults\n", "a new disk brings no faults");
+
+        CHECK(fx("SHOW DEBUG").find("fault") != std::string::npos, "SHOW DEBUG lists the fault flag");
+
+        // A North Star sector has no ID field, so its drives refuse an id fault (#970).
+        setMediaResolver([](const std::string& path, bool ro, std::string&) {
+            return std::make_unique<MemoryMedia>(path, std::vector<uint8_t>(179200, 0xE5), ro);
+        });
+        fx("BOARDS ADD mdsad fd0");
+        fx("MOUNT fd0:drive0 n.nsi");
+        o = fx("FAULT fd0:drive0 ADD 2/0/1 id");
+        CHECK(o == "fd0:drive0: bad fault '2/0/1 id': a North Star sector has no ID field. Give data, missing or write\n" &&
+                  fmon.failed(),
+              o.c_str());
+        CHECK(fx("FAULT fd0:drive0 ADD 2/0/1 missing") == "fd0:drive0: fault 2/0/1 missing\n", "a missing fault is taken");
+
+        // The Vector Graphic Micropolis board takes every kind (#971).
+        setMediaResolver([](const std::string& path, bool ro, std::string&) {
+            return std::make_unique<MemoryMedia>(path, std::vector<uint8_t>(338800, 0), ro);
+        });
+        fx("BOARDS ADD vgmdc mdc0");
+        fx("MOUNT mdc0:drive0 v.vgi");
+        CHECK(fx("FAULT mdc0:drive0 ADD 2/0/1 id") == "mdc0:drive0: fault 2/0/1 id\n", "the vgmdc takes an id fault");
+
+        // The 88-HDSK takes them too, on its own error byte (#972).
+        setMediaResolver([](const std::string& path, bool ro, std::string&) {
+            return std::make_unique<MemoryMedia>(path, std::vector<uint8_t>(4988928, 0), ro);
+        });
+        fx("BOARDS ADD hdsk hd0");
+        fx("MOUNT hd0:drive0 h.dsk");
+        CHECK(fx("FAULT hd0:drive0 ADD 405/1/23 missing") == "hd0:drive0: fault 405/1/23 missing\n",
+              "the hdsk takes a missing fault");
+        setMediaResolver(openHostFile);
+    }
+
     // -----------------------------------------------------------------------
     // A VERB EXISTS ONLY WHILE THE CARD THAT BRINGS IT IS IN A SLOT (core/board.h).
     //
@@ -1946,6 +2918,42 @@ void test_cli() {
         mon4.exec("REW acr0:tape", gone);
         CHECK(gone.str().find("unknown command") != std::string::npos,
               "pull the card and REWIND goes with it");
+    }
+
+    SECTION("cli: BOARDS ADD with a bad property adds no board (#984)");
+    {
+        Machine mb;
+        Monitor monb(mb);
+        auto add = [&](const std::string& cmd) {
+            Monitor fresh(mb);  // failed() is sticky: one Monitor per command
+            std::ostringstream o;
+            fresh.exec(cmd, o);
+            return std::make_pair(fresh.failed(), o.str());
+        };
+
+        auto [badKeyFailed, badKey] = add("BOARDS ADD 2sio sx bogus=1");
+        CHECK(badKeyFailed, "BOARDS ADD with an unknown key fails");
+        CHECK(badKey.find("sx: not added") != std::string::npos &&
+                  badKey.find("2sio added") == std::string::npos,
+              "BOARDS ADD with an unknown key says the board is not added");
+        CHECK(!mb.find("sx"), "BOARDS ADD with an unknown key leaves no board behind");
+
+        auto [noEqFailed, noEq] = add("BOARDS ADD 2sio sy junk");
+        CHECK(noEqFailed, "BOARDS ADD with a word that has no '=' fails");
+        CHECK(noEq.find("junk: not a key=value property") != std::string::npos &&
+                  noEq.find("sy: not added") != std::string::npos,
+              "BOARDS ADD names the word that has no '=' and adds nothing");
+        CHECK(!mb.find("sy"), "BOARDS ADD with a word that has no '=' leaves no board behind");
+
+        CHECK(add("BOARDS ADD 2sio sw port=0x40 bogus=1").first && !mb.find("sw"),
+              "a good property before a bad one does not keep the board");
+
+        auto [goodFailed, good] = add("BOARDS ADD 2sio sx port=0x20");
+        CHECK(!goodFailed && good == "sx: 2sio added\n" && mb.find("sx"),
+              "the id is free again, and a good property adds the board");
+        std::ostringstream show;
+        monb.exec("SHOW sx", show);
+        CHECK(show.str().find("0x20") != std::string::npos, "the good property was set");
     }
 
     // -----------------------------------------------------------------------
@@ -2223,7 +3231,7 @@ void test_cli() {
 
         mon6.exec("SET cpu0 idle=on", o);
         CHECK(m6.clock.idle() && !m6.clock.free(),
-              "a 2 MHz machine idles too -- the two are orthogonal");
+              "`idle` is on beside a 2 MHz crystal -- the two are set separately");
     }
 
     // TYPE puts keystrokes in the console's input buffer, as though a key were pressed --
@@ -2577,6 +3585,10 @@ void test_idle_judgement() {
 
     // A guest with something to say is working, not waiting -- excluded before we even count.
     CHECK(!guestIsWaiting({2000, 1, 0, 600}), "a guest that PRINTED something is not waiting");
+    // `wrote` is every line's bytes, not the console's (#948): an XMODEM sender sends a block
+    // on port B and polls it for the ACK, with nothing on the console. It is working.
+    CHECK(!guestIsWaiting({2000, 132, 0, 600}),
+          "a slice that only TRANSMITTED, on any line, is not waiting");
 
     // A stopped machine is not an idle one. A slice that retired nothing hit a breakpoint or
     // a HLT, and napping on it would be napping on a machine that is not running at all.
@@ -2665,9 +3677,148 @@ void test_may_nap() {
     // `SET cpu0 idle=off` ends the argument.
     CHECK(!mayNap(/*idle=*/false, true, true, /*paced=*/false), "idle=off -> never");
 
-    // Only an interactive console: a line wired to the console AND a host tty.
-    CHECK(!mayNap(/*idle=*/true, false, true, /*paced=*/false), "no console line -> never");
-    CHECK(!mayNap(/*idle=*/true, true, false, /*paced=*/false), "a piped console is a script -> never");
+    // WHERE THE CONSOLE IS DOES NOT MATTER (#948). A machine whose console is on a serial
+    // port, a socket or a terminal window has no line on the host console, and it waits at a
+    // prompt all the same. It used to need a line on the host console, so CP/M at A> on a
+    // serial console held a host core at 100%.
+    CHECK(mayNap(/*idle=*/true, /*stdioConsole=*/false, /*tty=*/true, /*paced=*/false),
+          "a console on a serial port or a socket, run from a terminal -> may nap");
+    CHECK(mayNap(/*idle=*/true, /*stdioConsole=*/false, /*tty=*/false, /*paced=*/false),
+          "no line on the host console, stdin not a terminal -> may nap: stdin is not read");
+
+    // A piped console is a script: it has a byte or it is at its end, so it never naps.
+    CHECK(!mayNap(/*idle=*/true, /*stdioConsole=*/true, /*tty=*/false, /*paced=*/false),
+          "a piped console is a script -> never");
+
+    SECTION("RUN naps on a guest waiting on port B, with no line on the host console (#948)");
+    {
+        // The guest spins on the 2SIO's port B status with nothing on either line, and counts
+        // its passes in DE:HL. Five instructions a pass, one empty status read: a wait. The
+        // console was the only line the nap watched, so this guest never napped: an XMODEM
+        // sender waiting on port B timed out at its own speed only when port A was not on
+        // the host console.
+        //
+        // The checks count the naps the run loop takes (Monitor::idleNaps). They used to
+        // compare the guest's speed over 150 ms with and without `idle`, and a busy host
+        // that stopped the test for part of one run failed it (#1000).
+        //
+        // 0000 MVI A,03 / OUT 12 / MVI A,15 / OUT 12  -- reset port B's 6850, then 8N1
+        // 0008 IN 12 / INX H / MOV A,H / ORA L / JNZ 0008 / INX D / JMP 0008
+        //
+        // untilNap: run until the first nap, for 10 s at most. Otherwise run 150 ms. A slow
+        // host only naps less in 150 ms, so a check for no nap cannot fail on one.
+        struct Run { uint64_t naps; uint64_t passes; };
+        auto run = [&](bool idle, const char* program, bool untilNap) {
+            Machine m;
+            Monitor mon(m);
+            std::ostringstream sink;
+            mon.exec("BOARDS ADD 8080 cpu0", sink);
+            mon.exec("BOARDS ADD memory mem0", sink);
+            mon.exec("REGION ADD mem0 type=ram at=0 size=1K", sink);
+            mon.exec("BOARDS ADD 2sio sio0", sink);
+            mon.exec(std::string("SET cpu0 idle=") + (idle ? "on" : "off"), sink);
+            mon.exec(std::string("DEPOSIT 0 ") + program, sink);
+            CHECK(m.clock.free(), "precondition: flat out");
+
+            std::atomic<bool>  done{false};
+            std::ostringstream o;
+            std::thread        t([&] { mon.exec("RUN 0", o); done = true; });
+            const auto t0 = std::chrono::steady_clock::now();
+            const auto limit = untilNap ? std::chrono::milliseconds(10000)
+                                        : std::chrono::milliseconds(150);
+            while (std::chrono::steady_clock::now() - t0 < limit &&
+                   !(untilNap && mon.idleNaps() > 0))
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            while (!done) {
+                Debugger::requestStop();
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            t.join();
+            Debugger::clearStopRequest();
+
+            uint64_t de = 0, hl = 0;
+            for (auto& rd : m.cpu()->registers()) {
+                if (rd.name == "DE") de = rd.get();
+                if (rd.name == "HL") hl = rd.get();
+            }
+            return Run{mon.idleNaps(), de * 65536 + hl};
+        };
+
+        const char* wait = "3E 03 D3 12 3E 15 D3 12 DB 12 23 7C B5 C2 08 00 13 C3 08 00";
+        const Run   spun   = run(/*idle=*/false, wait, /*untilNap=*/false);
+        const Run   napped = run(/*idle=*/true, wait, /*untilNap=*/true);
+        CHECK(spun.passes > 0 && napped.passes > 0, "precondition: both guests ran");
+        CHECK(spun.naps == 0, "with idle=off the waiting guest never naps");
+        CHECK(napped.naps > 0,
+              "a guest waiting on port B naps, with its console on no host line at all");
+
+        // The same spin, but it sends a byte on port B each time TDRE is set, as an XMODEM
+        // sender sends a block. It reads an empty receiver just as often, and it is WORKING.
+        // A transfer is never slowed, so it takes no nap with `idle` on.
+        //
+        // 0008 IN 12 / ANI 02 / JZ 0011 / OUT 13 / 0011 INX H / MOV A,H / ORA L / JNZ 0008
+        //      / INX D / JMP 0008
+        const char* send = "3E 03 D3 12 3E 15 D3 12 DB 12 E6 02 CA 11 00 D3 13 "
+                           "23 7C B5 C2 08 00 13 C3 08 00";
+        const Run   sender = run(/*idle=*/true, send, /*untilNap=*/false);
+        CHECK(sender.passes > 0, "precondition: the sender ran");
+        CHECK(sender.naps == 0, "a guest sending on port B never naps");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// THE THROTTLE'S BASELINE (cli/monitor.h, CrystalPacer).
+//
+// The guest can change the crystal during a run (SIMCLK, #918). The throttle kept the rate
+// and the baseline from the start of the run, so a switch from flat out to 2 MHz counted
+// every flat-out T-state at 2 MHz and slept for all of them. Driven with synthetic T-states
+// and wall times: no clock, no sleep.
+// ---------------------------------------------------------------------------
+void test_crystal_pacer() {
+    using clk = CrystalPacer::clk;
+    const clk::time_point t0{};
+    auto at = [&](double s) {
+        return t0 + std::chrono::duration_cast<clk::duration>(std::chrono::duration<double>(s));
+    };
+    auto near = [](double a, double b) { return a > b - 1e-6 && a < b + 1e-6; };
+
+    SECTION("CrystalPacer: steady pacing at one crystal");
+    {
+        CrystalPacer p;
+        p.start(0, 2000000, at(0));
+        // 1,000,000 T-states at 2 MHz are 0.5 s. 0.1 s of wall time has gone.
+        CHECK(near(p.sleepFor(1000000, 2000000, at(0.1)), 0.4), "ahead -> sleep the difference");
+        CHECK(p.sleepFor(1000000, 2000000, at(0.6)) == 0, "behind wall time -> no sleep");
+    }
+
+    SECTION("CrystalPacer: flat out never sleeps");
+    {
+        CrystalPacer p;
+        p.start(0, 0, at(0));
+        CHECK(p.sleepFor(500000000, 0, at(0.01)) == 0, "hz 0 is flat out");
+    }
+
+    SECTION("CrystalPacer: flat out, then 2 MHz, owes nothing for the flat-out work");
+    {
+        CrystalPacer p;
+        p.start(0, 0, at(0));
+        // A flat-out build: 100,000,000 T-states in 1 s of wall time.
+        CHECK(p.sleepFor(100000000, 0, at(1.0)) == 0, "flat out");
+        // The guest asks for 2 MHz. At the old baseline this is a 49 s sleep.
+        CHECK(p.sleepFor(100000000, 2000000, at(1.0)) == 0, "the switch itself starts a new baseline");
+        // 2,000 more T-states at 2 MHz are 1 ms.
+        CHECK(near(p.sleepFor(100002000, 2000000, at(1.0)), 0.001),
+              "paced from the switch, not from the start of the run");
+    }
+
+    SECTION("CrystalPacer: 2 MHz, then 4 MHz, paces at the new rate");
+    {
+        CrystalPacer p;
+        p.start(0, 2000000, at(0));
+        CHECK(near(p.sleepFor(2000000, 2000000, at(0.5)), 0.5), "1 s owed at 2 MHz, 0.5 s gone");
+        CHECK(p.sleepFor(2000000, 4000000, at(1.0)) == 0, "new crystal, new baseline");
+        CHECK(near(p.sleepFor(6000000, 4000000, at(1.0)), 1.0), "4,000,000 T-states at 4 MHz are 1 s");
+    }
 }
 
 // The achieved crystal, as the reflection layer sees it: read-only, and the run loop's
@@ -2854,8 +4005,8 @@ void test_achieved_hz() {
               "...and FORMAT=OCTAL overrides a name that is not .oct");
         std::ostringstream d5;
         mon.exec("SAVE " + dat + " 200-201 FORMAT=DECIMAL", d5);
-        CHECK(d5.str().find("BIN, HEX, OCTAL or PRN") != std::string::npos,
-              "...and an unknown FORMAT names all four, PRN included");
+        CHECK(d5.str().find("BIN, HEX, OCTAL, PRN or ASM") != std::string::npos,
+              "...and an unknown FORMAT names all five");
 
         // PRN is the fourth, WRITE-ONLY format (issue #176): a .PRN or .LST name picks
         // it, FORMAT=PRN overrides, and the file is the DISASM listing -- address,
@@ -2893,6 +4044,97 @@ void test_achieved_hz() {
         CHECK(d8.str().find("no CPU") != std::string::npos,
               "a .PRN with no CPU to disassemble is refused, not written empty");
 
+        // ASM is source, 8080 only (issue #1083, DESIGN.md 10.3.3). 0100 is CALL 0106 / RET,
+        // then data, then the RET at 0106. test_asmsource.cpp checks the text itself.
+        {
+            const uint8_t code[] = {0xCD, 0x06, 0x01, 0xC9, 0x08, 0xE9, 0xC9};
+            for (uint16_t i = 0; i < sizeof code; ++i) mm.bus.memWrite((uint16_t)(0x0100 + i), code[i]);
+            const std::string asmf = (dir / "img.asm").generic_string();
+            auto save = [](Monitor& to, const std::string& args) {
+                std::ostringstream said;
+                to.exec("SAVE " + args, said);
+                return said.str();
+            };
+            auto slurp = [](const std::string& path) {
+                std::ifstream in(path, std::ios::binary);
+                return std::string(std::istreambuf_iterator<char>(in), {});
+            };
+
+            std::string r = save(mon, asmf + " 100-106");
+            CHECK(r.find("(asm)") != std::string::npos, "a .ASM name saves source");
+            CHECK(r.find("5 of 7 bytes are code. DB: 0104-0105") != std::string::npos,
+                  "...traced from the start of the range, and the DB range is printed");
+            CHECK(slurp(asmf).find("L0100:\tCALL\tL0106\r\n") != std::string::npos,
+                  "...and the file is source with CR LF line ends");
+            r = save(mon, asmf + " 100-106 ENTRY=100,105");
+            CHECK(r.find("6 of 7 bytes are code. DB: 0104\n") != std::string::npos,
+                  "ENTRY= takes a list, and a one-byte DB range prints once");
+            CHECK(r.find("PCHL at 0105 was not followed.\n") != std::string::npos,
+                  "...and the PCHL is reported");
+            r = save(mon, asmf + " 100-106 ENTRY=100,104");
+            CHECK(r.find("undocumented opcode: 0104") != std::string::npos,
+                  "...and so is an undocumented opcode");
+            r = save(mon, dat + " 100-106 FORMAT=ASM cpu=8080 entry=100");
+            CHECK(r.find("(asm)") != std::string::npos, "FORMAT=ASM overrides the name, in any case");
+            r = save(mon, asmf + " 100-106 FORMAT=BIN");
+            CHECK(r.find("(bin)") != std::string::npos && slurp(asmf).size() == 7,
+                  "...and FORMAT=BIN overrides .ASM");
+
+            // Each refusal comes before the file is opened, so the 7 bytes are still there.
+            struct { const char* args; const char* why; } bad[] = {
+                {" 100-106 ENTRY=107", "ENTRY 0107 is not in 0100-0106"},
+                {" 100-106 ENTRY=FF", "ENTRY 00FF is not in 0100-0106"},
+                {" 100-106 ENTRY=100,", "ENTRY= has an address missing"},
+                {" 100-106 ENTRY=", "ENTRY= has an address missing"},
+                {" 100-106 ENTRY=100, 105", "ENTRY= has an address missing"},
+                {" 100-106 ENTRY=NOSUCH", "not a number"},
+                {" 100-106 ENTRY 105", "SAVE does not know 'ENTRY'"},
+                {" 100-106 CPU=Z80", "CPU=Z80?"},
+                {" 100-106 FORMAT=HEX ENTRY=100", "ENTRY= is for source"},
+                {" 100-106 CPU=8080 FORMAT=PRN", "CPU= is for source"},
+            };
+            for (const auto& b : bad) {
+                r = save(mon, asmf + b.args);
+                CHECK(r.find(b.why) != std::string::npos && r.find("saved") == std::string::npos,
+                      ("SAVE x.asm" + std::string(b.args) + " is refused: " + r).c_str());
+                CHECK(slurp(asmf).size() == 7, "...and the file is not touched");
+            }
+
+            r = save(mc, asmf + " 0-1");
+            CHECK(r.find("no CPU") != std::string::npos && r.find("add CPU=8080") != std::string::npos,
+                  "with no CPU, it is refused, and the message says what to add");
+            CHECK(slurp(asmf).size() == 7, "...and the file is not touched");
+            r = save(mc, asmf + " 0-1 CPU=8080");
+            CHECK(r.find("(asm)") != std::string::npos, "...and CPU=8080 is enough");
+
+            for (const char* cpuType : {"z80", "8085"}) {
+                Machine other;
+                Monitor mo(other);
+                std::ostringstream added;
+                mo.exec("BOARDS ADD " + std::string(cpuType) + " cpu0", added);
+                r = save(mo, asmf + " 0-1");
+                CHECK(r.find("SAVE writes source for the 8080 only") != std::string::npos &&
+                          r.find("add CPU=8080") != std::string::npos,
+                      (std::string(cpuType) + " is refused: " + added.str() + r).c_str());
+            }
+        }
+
+        // A start record is reported, and LOAD leaves the PC alone. The message said
+        // "(no CPU yet)" on every machine, a CPU or not (#996).
+        const std::string startHex = (dir / "start.hex").generic_string();
+        {
+            std::ofstream f(startHex);
+            f << ":02010000AABB98\n:0400000500000100F6\n:00000001FF\n";  // start 0100
+        }
+        mon.exec("EXAMINE 0", o);  // PC = 0000, so a PC set by LOAD would show
+        std::ostringstream s1;
+        mon.exec("LOAD " + startHex, s1);
+        CHECK(s1.str().find("start address 0100 (the PC is not set)") != std::string::npos,
+              "LOAD reports a HEX start address and says the PC is not set");
+        CHECK(s1.str().find("no CPU") == std::string::npos,
+              "LOAD on a machine with a CPU does not say there is no CPU");
+        CHECK(mm.cpu() && mm.cpu()->pc() == 0x0000, "LOAD does not move the PC to the start address");
+
         fs::remove_all(dir, ec);
     }
 
@@ -2922,7 +4164,8 @@ void test_achieved_hz() {
         // A relocatable value carries a trailing apostrophe in the object field.
         {
             std::ofstream f(reloc, std::ios::binary);
-            f << " 0100'314201   START:\tLXI\tSP,STACK\r\n";
+            f << "\tMACRO-80 3.44\t09-Dec-81\tPAGE\t1\r\n"
+                 "  0000'   C3 0000               START:\tJMP\t0\r\n";
         }
 
         Machine mm;
@@ -2981,6 +4224,49 @@ void test_achieved_hz() {
         mon.exec("EXAMINE OTHER", e2);
         CHECK(e2.str().find("0200") != std::string::npos, "the merged-in OTHER resolves to 0200");
 
+        // A file that only moves names we already have is in the saved machine too. Without
+        // it, the saved file loads back with START at its old address.
+        const std::string moved = (dir / "moved.SYM").generic_string();
+        {
+            std::ofstream f(moved, std::ios::binary);
+            f << "0300 START\r\n\x1a";
+        }
+        mon.exec("SYMBOLS LOAD " + moved, o);
+        CHECK(saveTomlText(mm).find("SYMBOLS LOAD \\\"" + moved) != std::string::npos,
+              "CONFIG SAVE names a symbol file that only redefined names");
+
+        // CONFIG SAVE and a file that `startup` names too: the saved list must load the files in
+        // the order they were loaded here, and must not take one name for a part of another.
+        {
+            auto symbolLines = [](Machine& saved) {
+                std::istringstream in(saveTomlText(saved));
+                std::string all, row;
+                while (std::getline(in, row))
+                    if (row.find("SYMBOLS LOAD") != std::string::npos) all += row + "\n";
+                return all;
+            };
+            auto quoted = [](const std::string& path) {
+                return "  \"SYMBOLS LOAD \\\"" + path + "\\\"\",\n";
+            };
+            Machine m3;
+            Monitor mon3(m3);
+            mon3.exec("STARTUP ADD SYMBOLS LOAD \"" + sym + "\"", o);
+            mon3.exec("SYMBOLS LOAD " + sym, o);
+            CHECK(symbolLines(m3) == quoted(sym), "a file that startup loads is not doubled");
+            mon3.exec("SYMBOLS LOAD " + moved, o);
+            CHECK(symbolLines(m3) == quoted(sym) + quoted(moved), "a later file follows startup");
+            mon3.exec("SYMBOLS LOAD " + sym, o);
+            CHECK(symbolLines(m3) == quoted(sym) + quoted(moved) + quoted(sym),
+                  "a startup file loaded again after another is saved after it");
+
+            Machine m4;
+            Monitor mon4(m4);
+            mon4.exec("STARTUP ADD SYMBOLS LOAD " + moved + ".old", o);
+            mon4.exec("SYMBOLS LOAD " + moved, o);
+            CHECK(symbolLines(m4).find(quoted(moved)) != std::string::npos,
+                  "a file whose name is part of a startup file's name is saved");
+        }
+
         // REPLACE clears first: after it, LOOP (from the .PRN) is gone.
         std::ostringstream s3;
         mon.exec("SYMBOLS LOAD " + sym + " REPLACE", s3);
@@ -2993,7 +4279,15 @@ void test_achieved_hz() {
         std::ostringstream s4;
         mon.exec("SYMBOLS LOAD " + reloc, s4);
         CHECK(s4.str().find("relocatable") != std::string::npos, "a relocatable .PRN is refused");
-        CHECK(s4.str().find("line 1") != std::string::npos, "and the line is named");
+        CHECK(s4.str().find("line 2") != std::string::npos, "and the line is named");
+
+        // Refused with REPLACE, it clears nothing: OTHER (from the .SYM) still resolves.
+        std::ostringstream s5;
+        mon.exec("SYMBOLS LOAD " + reloc + " REPLACE", s5);
+        CHECK(s5.str().find("relocatable") != std::string::npos, "REPLACE does not get it loaded");
+        std::ostringstream e3;
+        mon.exec("EXAMINE OTHER", e3);
+        CHECK(e3.str().find("0200") != std::string::npos, "and the symbols from before are kept");
 
         // CLEAR empties it.
         mon.exec("SYMBOLS CLEAR", o);
@@ -3216,6 +4510,33 @@ void test_achieved_hz() {
         Display::setFocusPolicy(false);  // a process-wide setting: put it back
     }
 
+    SECTION("SHOW MACHINE <name> is a read, and MACHINE none is the -n machine (#864)");
+    {
+        const HostSettings before = saveHostSettings();
+        Machine            mh;
+        Monitor            monH(mh);
+        std::ostringstream sh;
+        auto strip = [] { return storedText(Console::instance().properties(), "strip7out", "?"); };
+
+        // basic4k says strip7out = true. Loading it to print it set that on the live console.
+        monH.exec("SET CONSOLE strip7out=off", sh);
+        monH.exec("SHOW MACHINE basic4k", sh);
+        CHECK(sh.str().find("basic4k") != std::string::npos, "SHOW MACHINE prints the built-in");
+        CHECK(strip() == "false", "...and it leaves the live console as it was");
+
+        monH.exec("SET CONSOLE strip7out=on", sh);
+        monH.exec("SET CONSOLE history=33", sh);
+        monH.exec("SET DISPLAY crt=on", sh);
+        TerminalStream::settings().strip7in = true;
+        monH.exec("MACHINE none", sh);
+        CHECK(strip() == "false" && !Display::crt() && !TerminalStream::settings().strip7in,
+              "MACHINE none has the default host settings, as -n does");
+        CHECK(storedText(Console::instance().properties(), "history", "?") == "33",
+              "...and it keeps the operator's history");
+
+        restoreHostSettings(before);
+    }
+
     SECTION("the CRT look is a display setting, opt-in, and answerable before a window");
     {
         // Painting the window like the original tube (scan lines + the 4:3 stretch) is purely
@@ -3397,6 +4718,44 @@ void test_achieved_hz() {
               "an unclaimed IN reads the floating FF");
         CHECK(dead.find("OUT: nobody (an OUT here goes nowhere)") != std::string::npos,
               "and an unclaimed OUT is simply gone");
+    }
+
+    SECTION("SHOW BUS CONTENTION checks IN and OUT separately (#1013)");
+    {
+        Machine mc;
+        Monitor mon(mc);
+        auto run = [&](const char* line) {
+            std::ostringstream o;
+            mon.exec(line, o);
+            return o.str();
+        };
+        // One port number, two boards, no contention: the front panel answers only IN FF,
+        // and the ExpandoRAM II takes only OUT FF.
+        run("BOARDS ADD fp fp0");
+        run("BOARDS ADD bankmem bm0");
+        run("SET bm0 card=expandoram2");
+        std::string io = run("WHO IO FF");
+        CHECK(io.find("IN:  fp0") != std::string::npos && io.find("OUT: bm0") != std::string::npos,
+              "fp0 answers IN FF and bm0 answers OUT FF");
+        CHECK(run("SHOW BUS CONTENTION") == "  none.\n", "IN on one board and OUT on another is fine");
+
+        // The Flashwriter II answers IN only. The 88-DCDD answers both at 08 and 09.
+        // bm0 goes first: its RAM would share F000 with the Flashwriter II's screen.
+        run("BOARDS REMOVE bm0");
+        run("BOARDS ADD dcdd dsk0");
+        run("BOARDS ADD vgfwii fw0");
+        run("SET fw0 port=08");
+        CHECK(run("SHOW BUS CONTENTION") ==
+                  "  port 08 IN  driven by dsk0 fw0\n  port 09 IN  driven by dsk0 fw0\n",
+              "both shared IN ports are named, and no OUT");
+
+        // The mds shares 08-0A with the 88-DCDD in both directions.
+        run("BOARDS REMOVE fw0");
+        run("BOARDS ADD mds mds0");
+        std::string both = run("SHOW BUS CONTENTION");
+        CHECK(both.find("port 0A IN  driven by dsk0 mds0") != std::string::npos &&
+                  both.find("port 0A OUT driven by dsk0 mds0") != std::string::npos,
+              "a port shared both ways has an IN line and an OUT line");
     }
 
     SECTION("SHOW BUS IO -- separate IN and OUT columns, and the port range");
@@ -3890,6 +5249,7 @@ void test_achieved_hz() {
 
         // SHOW keyword set includes DEBUG.
         CHECK(has(cmon.complete("SHOW "), "DEBUG"), "SHOW offers the DEBUG keyword");
+        CHECK(has(cmon.complete("SHOW CL"), "CLOCK"), "SHOW offers the CLOCK keyword");
 
         // -------- DEBUG on a channel: the facility's keys ride with the board's --------
         // disk0 is a dcdd, a channel carrying `sector`/`seek`. Its word-2 keys are its
@@ -4163,6 +5523,92 @@ void test_achieved_hz() {
         // Leave the process-global sink as the other suites expect it.
         std::ostringstream reset;
         monu.exec("SET CONSOLE DEBUG=stderr", reset);
+        fs::remove_all(dir, ec);
+    }
+
+    SECTION("SET CONSOLE log= and [console] log start from the folder of their file (#1095)");
+    {
+        // `log` was opened from the launch folder. Every other file that the monitor writes
+        // is beside the machine, or beside the script that names it.
+        namespace fs = std::filesystem;
+        const fs::path  dir = fs::temp_directory_path() / "altairsim-logpath";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir / "s", ec);
+
+        Machine ml;
+        Monitor monl(ml);
+        ml.dir   = dir.generic_string();
+        auto run = [&](const std::string& c) {
+            std::ostringstream os;
+            monl.exec(c, os);
+            return os.str();
+        };
+        auto isOnly = [&](const char* leaf, const fs::path& where) {
+            return fs::exists(where / leaf) && !fs::exists(leaf);
+        };
+
+        const std::string said = run("SET CONSOLE LOG=typed1095.log");
+        CHECK(isOnly("typed1095.log", dir), "a typed log is beside the machine");
+        CHECK(said.find((dir / "typed1095.log").generic_string()) != std::string::npos,
+              "the reply names the file that was opened");
+        CHECK(run("SET CONSOLE log=off").find("log=\n") != std::string::npos, "off still closes it");
+        CHECK(!fs::exists(dir / "off") && !fs::exists("off"), "and is not a file name");
+        run("CONSOLE log=short1095.log");
+        CHECK(isOnly("short1095.log", dir), "the CONSOLE command follows the same rule");
+
+        { std::ofstream(dir / "s" / "a.do") << "SET CONSOLE log=script1095.log\n"; }
+        run("DO s/a.do");
+        CHECK(isOnly("script1095.log", dir / "s"), "a log in a script is beside the script");
+        run("SET CONSOLE log=off");
+
+        {
+            std::ofstream(dir / "s" / "m.toml")
+                << "[machine]\nname = \"logged\"\n[console]\nlog = \"file1095.log\"\n";
+        }
+        Machine     mf;
+        std::string why;
+        CHECK(loadToml((dir / "s" / "m.toml").string(), mf, why), ("it loads: " + why).c_str());
+        CHECK(isOnly("file1095.log", dir / "s"), "a [console] log is beside the machine file");
+        run("SET CONSOLE log=off");
+        fs::remove_all(dir, ec);
+    }
+
+    SECTION("a typed ~ is the home folder; a ~ in a script is not (#1101)");
+    if (const std::string home = platform::homeDir(); !home.empty()) {
+        // Nothing here makes a file in the real home folder: `hostdir` opens nothing, and the
+        // endpoint names a folder that is not there. acceptance-tilde opens real files.
+        namespace fs = std::filesystem;
+        const fs::path  dir = fs::temp_directory_path() / "altairsim-tilde";
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        fs::create_directories(dir, ec);
+        for (const std::string& base : {std::string(), dir.generic_string()}) {
+            Machine mt;
+            Monitor mont(mt);
+            mt.dir   = base;
+            auto run = [&](const std::string& c) {
+                std::ostringstream os;
+                mont.exec(c, os);
+                return os.str();
+            };
+            run("BOARDS ADD 2sio sio0");
+            run("BOARDS ADD hostbridge hb0 hostdir=~/x");
+            auto hostdir = [&] { return storedText(mt.find("hb0")->properties(), "hostdir", "?"); };
+            CHECK(hostdir() == home + "/x", "BOARDS ADD stores the full path");
+            run("SET hb0 hostdir=~/y");
+            CHECK(hostdir() == home + "/y", "SET stores the full path");
+
+            const std::string want = home + "/no-such-dir-1101/t.tap";
+            CHECK(run("CONNECT sio0:b in:~/no-such-dir-1101/t.tap").find(want) != std::string::npos,
+                  "CONNECT looks in the home folder");
+            CHECK(run("SET sio0:b connect=in:~/no-such-dir-1101/t.tap").find(want) != std::string::npos,
+                  "SET connect= looks in the home folder");
+
+            { std::ofstream(dir / "t.do") << "SET hb0 hostdir=~/z\n"; }
+            run("DO " + (dir / "t.do").generic_string());
+            CHECK(hostdir() == "~/z", "a ~ in a script is an ordinary character");
+        }
         fs::remove_all(dir, ec);
     }
 

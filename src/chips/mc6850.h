@@ -11,6 +11,7 @@
 //
 // It knows nothing about S-100. It has a clock, some pins, and a ByteStream.
 
+#include "chips/twostagetx.h"
 #include "core/board.h"     // IrqJumper, irqJumperProperty, Property -- pin 73's vocabulary
 #include "host/filter.h"
 
@@ -96,11 +97,15 @@ public:
     // is why every driver ever written does two OUTs.
     //
     // What powerOn() models is the machine being SWITCHED ON. The real chip has an
-    // internal power-on reset that holds it until the guest's first master reset
-    // releases it; we do not model the holding, because nothing can observe it that
-    // does not also program the chip. We just put it in a known good state at once --
-    // control register zeroed, receiver empty, transmitter ready, endpoint still
-    // connected -- so the card is usable the instant the machine comes up. DESIGN.md 6.1.
+    // internal power-on reset that "holds the chip in a reset state to prevent erroneous
+    // output transitions prior to initialization", and only the bus-programmed master
+    // reset releases it (reference/6850.md). That hold is modeled: until the guest writes
+    // 11 into the divide field, TDRE reads 0, nothing goes out, the receiver is off and
+    // RTS stays negated. A control word that is NOT a master reset does not release it.
+    //
+    // It is observable. IMDW used a 2SIO channel that nothing had set up since power-on:
+    // it printed here and was silent on the real board (issue #938). The endpoint stays
+    // connected. DESIGN.md 6.1.
     void powerOn(const Clock& clk);
 
     bool irq(const Clock& clk) const;   // the chip's IRQ pin, jumper or no jumper
@@ -119,7 +124,20 @@ public:
     // Clear-to-Send being high OR THE ACIA BEING MAINTAINED IN THE RESET CONDITION."
     // So a guest that master-resets and then polls for TDRE without programming the
     // format waits forever, on the real chip and now on this one.
+    //
+    // The power-on hold (powerOnHold_) is the same condition, entered differently. Both
+    // inhibit TDRE, drop a data write, and switch the receiver off. See powerOn().
     bool inReset() const;
+
+    // THE `reset` DEBUG FLAG (`SET 6850 DEBUG=reset`). The board calls this before each
+    // guest access, with the port, because the chip does not know its port and a line
+    // that says only "a" does not say which board. While the chip is still held by its
+    // power-on reset, it logs the first access of each kind (status read, data read,
+    // control write, data write): a program that uses a channel nothing has set up is
+    // silent on the real board (issue #938), and this line names the channel. Once per
+    // kind, so a status-poll loop does not fill the log. A master reset is the correct
+    // first write, so it is not logged.
+    void traceHeldAccess(uint8_t port, bool isData, bool isWrite, uint8_t v);
 
     IrqJumper jumper = IrqJumper::None;
 
@@ -142,6 +160,11 @@ public:
     // host/console.h) and a transfer runs on some OTHER line -- so the count has to live
     // where EVERY line's bytes pass, which is right here, at the one read from the stream.
     uint64_t rxBytes() const { return rxCount_; }
+    // STATUS READS THAT FOUND NO BYTE, monotonic: the guest asked and the line had nothing
+    // for it -- the guest WAITING, the run loop's idle signal (#948, Board::emptyPolls).
+    // Counted here and not in the stream: the chip also checks the line to keep its own
+    // receiver current, and that is not the guest asking.
+    uint64_t emptyPolls() const { return emptyPolls_; }
 
     // `resolve` is how the `connect` property turns an endpoint string into a
     // stream. It comes in from the card because the chip is not allowed to know
@@ -202,7 +225,7 @@ public:
     // SNAPSHOT/RESTORE (DESIGN.md 13). The owning card calls these. What travels is
     // the chip's live state -- the control byte, the received character and its
     // flags, the /DCD latch group, the sampled pins, and the two absolute-T-state
-    // deadlines (txFreeAt_/rxNextAt_ stay valid because the Clock's t_ travels).
+    // deadlines (tx_/rxNextAt_ stay valid because the Clock's t_ travels).
     // What does NOT: the straps (jumper/dcdStrap/ctsStrap/baud_ -- config) and the
     // stream_ (a host handle, re-CONNECTed). The card re-arms the Clock from
     // nextEdge() after restore; no Clock::Handle lives here to serialize.
@@ -249,6 +272,12 @@ private:
     // the sample. See ctsPin_.
     bool ctsNow() const;
 
+    // THE RECEIVER IS OFF WHILE THE CHIP IS HELD IN RESET. On a real wire (a host serial
+    // port) a byte that arrives then is lost, as it is on the real chip; on a host buffer
+    // (the console, a pipe, a file, a socket) it waits. Paced at the line rate: a byte is
+    // dropped only once the line could have delivered it. See the .cpp.
+    void discardWhileHeld(const Clock& clk);
+
     // Drive RTS (control bits 5-6) and BREAK at the endpoint. There is nowhere for
     // DTR to come from: the chip has no such pin.
     void driveControl();
@@ -275,7 +304,7 @@ private:
     //
     //   - `baud` is a DURATION IN T-STATES -- INSIDE emulated time -- so the guest can and
     //     does observe it. TDRE timing is one way (the Mike Douglas CP/M BIOS MEASURES it to
-    //     infer the line speed; see txFreeAt_). The INTER-CHARACTER GAP ON RECEIVE is the
+    //     infer the line speed; see tx_). The INTER-CHARACTER GAP ON RECEIVE is the
     //     other, and it is the one that bites: the 6850 has no handshaking, so THE BAUD RATE
     //     IS THE ONLY FLOW CONTROL THIS CARD HAS. In this simulator it is specifically what
     //     turns a host PASTE -- ten bytes appearing in the pty at once -- into a paced serial
@@ -296,7 +325,17 @@ private:
     uint8_t control_ = 0;
     uint8_t rxData_  = 0;
 
+    // THE INTERNAL POWER-ON RESET (see powerOn()). Set when the machine is switched on;
+    // cleared only by a master reset. Not the divide field: a control word with a real
+    // divide ratio would clear that, and must not clear this.
+    bool powerOnHold_ = true;  // a new chip has never been reset: it is held
+
+    // The kinds of access traceHeldAccess() has logged during this hold, one bit each.
+    // A diagnostic only, so it is not in the snapshot.
+    uint8_t heldTraced_ = 0;
+
     uint64_t rxCount_ = 0;  // rxBytes() -- see above. The run loop's live-traffic signal.
+    uint64_t emptyPolls_ = 0;  // emptyPolls() -- see above
 
     bool rdrf_ = false;
     bool ovrn_ = false;
@@ -353,12 +392,13 @@ private:
     std::vector<std::string> log_;
 
     // TDRE IS A DEADLINE, NOT A FLAG (DESIGN.md 7.5, and the reason Clock exists).
-    // The transmit register is empty once the character has had time to leave. A
-    // guest that reads the status port before then sees TDRE clear, which is the
-    // whole point -- the Mike Douglas CP/M BIOS TIMES how long it stays clear to
-    // work out the line speed, and a hardwired TDRE=1 silently changes what that
-    // BIOS decides to do.
-    uint64_t txFreeAt_ = 0;
+    // The 6850 is DOUBLE-buffered (chips/twostagetx.h, reference/6850.md): a byte written
+    // to an idle transmitter moves straight into the shift register and TDRE stays set; a
+    // byte written while another is still shifting holds TDRE clear until that shift ends.
+    // A guest that reads the status port before then sees TDRE clear, which is the whole
+    // point -- the Mike Douglas CP/M BIOS TIMES how long it stays clear to work out the
+    // line speed, and a hardwired TDRE=1 silently changes what that BIOS decides to do.
+    TwoStageTx tx_;
 
     // Receive is paced too, or a byte could never arrive "while the last one was
     // still sitting there" -- which is precisely what an overrun IS.

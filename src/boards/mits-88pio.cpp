@@ -59,6 +59,13 @@ uint8_t PioBoard::read(const BusCycle& c) {
         inFull_ = false;
         return inLatch_;
     }
+    // A guest polling status with no byte latched is waiting (Board::emptyPolls, #948). The
+    // line hears of it too: the console counts its own misses for the MCP `run` (#861).
+    // This only asks; the byte still crosses in pump().
+    if (!inFull_) {
+        ++emptyPolls_;
+        (void)in_->readable();
+    }
     return statusByte();  // CONTROL/STATUS channel
 }
 
@@ -139,7 +146,7 @@ std::vector<Property> PioBoard::properties() {
     return p;
 }
 
-std::vector<Property> PioBoard::unitProperties(const std::string& unit) {
+std::vector<Property> PioBoard::boardUnitProperties(const std::string& unit) {
     if (unit != "out" && unit != "in") return {};
     std::vector<Property> p;
     {
@@ -197,17 +204,13 @@ bool PioBoard::applyEndpoint(const std::string& unit, const std::string& endpoin
     }
 
     // An in:/out: PATH is rebased relative to the config dir (the board is the only
-    // thing that knows it) via rebaseEndpointPaths() -- the one place that knows the
-    // grammar -- and the ORIGINAL spec is remembered so a relative path does not
-    // double-rebase on CONFIG SAVE + reload. The lambda collects each PATH so a failed
-    // open can name the rule. Same rule the C700 follows.
+    // thing that knows it) by openEndpoint(), and the ORIGINAL spec is remembered so a
+    // relative path does not double-rebase on CONFIG SAVE + reload. `paths` lets a
+    // failed open name the rule. Same rule the C700 follows.
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(endpoint, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, endpoint, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;

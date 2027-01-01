@@ -58,20 +58,9 @@ bool Board::connectStream(const std::string& unit, std::unique_ptr<ByteStream> s
     return false;
 }
 
-// The default: pull the far end of every serial line this card carries, and prefix
-// each line with the card's id so `SHOW`-after-a-run reads "lpt0: print to ...". A
-// card that has no serial units (most of them) returns unitStream() == null for each
-// and this is empty, exactly as before. See the header note -- the board forwards
-// opaque strings and never learns what a printer is.
-std::vector<std::string> Board::drainLog() {
-    std::vector<std::string> out;
-    for (const auto& u : units()) {
-        ByteStream* s = unitStream(u.name);
-        if (!s) continue;
-        for (auto& line : s->drainLog()) out.push_back(id + ": " + std::move(line));
-    }
-    return out;
-}
+// The default is silence. What the far end of a line has to say is not the board's to
+// drain: Machine::drainBoardLog() takes it from every unitStream() itself (issue #893).
+std::vector<std::string> Board::drainLog() { return {}; }
 
 // THE `interrupt` STRAP, FOR EVERY BOARD THAT HAS ONE.
 //
@@ -120,6 +109,12 @@ static bool named(const Property& p, const std::string& key) {
     return false;
 }
 
+const Property* findProperty(const std::vector<Property>& props, const std::string& key) {
+    for (const auto& p : props)
+        if (named(p, key)) return &p;
+    return nullptr;
+}
+
 // A unit's name is the board's, and the board is the only one who knows them.
 // Nothing here guesses, and nothing accepts an index.
 bool Board::findUnit(const std::string& name, UnitDef& out) const {
@@ -132,6 +127,34 @@ bool Board::findUnit(const std::string& name, UnitDef& out) const {
     return false;
 }
 
+std::vector<Property> Board::unitProperties(const std::string& unit) {
+    std::vector<Property> props = boardUnitProperties(unit);
+    UnitDef u;
+    if (!findUnit(unit, u) || u.kind != UnitKind::Serial) return props;
+    const std::string key = lower(u.name);
+    Property t;
+    t.name = "title";
+    t.help = "Name of a terminal window on this unit. Empty means the unit's address";
+    t.kind = Kind::Str;
+    t.get  = [this, key] {
+        auto it = unitTitles_.find(key);
+        return Value::ofStr(it == unitTitles_.end() ? std::string() : it->second);
+    };
+    t.set = [this, key](const Value& v, std::string&) {
+        if (v.s().empty()) unitTitles_.erase(key);
+        else unitTitles_[key] = v.s();
+        ByteStream::titlesChanged();  // the machine renames the window on its next pump
+        return true;
+    };
+    props.push_back(std::move(t));
+    return props;
+}
+
+std::string Board::unitTitle(const std::string& unit) const {
+    auto it = unitTitles_.find(lower(unit));
+    return it != unitTitles_.end() ? it->second : id + ":" + unit;
+}
+
 // The one property-setting path, over a list of properties from wherever.
 //
 // `who` is only ever used to write a good error message -- "sio0:a has no
@@ -141,9 +164,7 @@ bool Board::findUnit(const std::string& name, UnitDef& out) const {
 // call the thing that refused.
 static bool setOne(std::vector<Property> props, const std::string& who, const std::string& key,
                    const std::string& text, std::string& err) {
-    const Property* p = nullptr;
-    for (const auto& x : props)
-        if (named(x, key)) p = &x;
+    const Property* p = findProperty(props, key);
 
     if (!p) {
         err = who + " has no property '" + key + "'. Valid properties:";
@@ -171,7 +192,7 @@ static bool setOne(std::vector<Property> props, const std::string& who, const st
     // signal. There is no second rule to keep in step -- which is why a card must say
     // "no setter" and NOT install a setter that always fails.
     if (!p->set) {
-        err = who + ": '" + p->name + "' is read-only -- " + p->help;
+        err = who + ": '" + p->name + "' is show-only -- " + p->help;
         return false;
     }
 
@@ -268,9 +289,9 @@ bool setProperty(Board& b, const std::string& key, const std::string& text, std:
 // for the same reason, in the same words, out of the same list.
 //
 // WHAT IT DOES NOT DO IS SET ANYTHING. There is nothing to set: the drive does not exist
-// yet. It validates, and hands the board the raw text to build from -- so the board still
-// parses its own values (`at` is hex, `size` takes a K, a path is a path), and the radix
-// rule lives where it always did, in the property's own declaration.
+// yet. It validates, and hands the board each value to build from, as Value::text() writes
+// it in the property's own radix: a flag is `true` or `false`, a count is decimal, an
+// address is `0x...`, and a path is as the file wrote it.
 //
 // WHICH KEY IT REFUSED goes back in *badKey, as an index into `kv`, when the refusal is
 // about one key. A key can sit a long way below its table's header -- TOML puts a bare
@@ -304,9 +325,7 @@ bool Board::loadSubUnit(const std::string& table, const KeyValues& kv, std::stri
         // Every refusal inside this loop is about THIS key.
         if (badKey) *badKey = n;
 
-        const Property* p = nullptr;
-        for (const auto& x : schema)
-            if (named(x, k)) p = &x;
+        const Property* p = findProperty(schema, k);
 
         // A KEY THE BOARD NEVER DECLARED. Say what it does take -- the reason this bug
         // was worth fixing is that `readonly` existed and nobody could find it, so a
@@ -356,9 +375,11 @@ bool Board::loadSubUnit(const std::string& table, const KeyValues& kv, std::stri
                 return false;
             }
 
-        // An Enum goes on in the schema's spelling, which validate() has just put in `v`:
-        // the board compares it exactly and CONFIG SAVE writes it back (#761).
-        canon.emplace_back(p->name, p->kind == Kind::Enum ? v.s() : text);
+        // THE VALUE THAT WAS CHECKED, NOT THE TEXT IT CAME FROM. An Enum goes on in the
+        // schema's spelling, which validate() has just put in `v`: the board compares it
+        // exactly and CONFIG SAVE writes it back (#761). `True` goes on as `true` and `$1`
+        // as `1`, so a board that reads fewer spellings than parseValue() does not matter.
+        canon.emplace_back(p->name, v.text(p->radix));
         written.push_back(k);
     }
 

@@ -2,11 +2,13 @@
 
 A C++ simulator of the **MITS Altair 8800** and the **S-100 bus**.
 
+**Download altairsim from https://altairsim.com.** The site has the ready-built packages for macOS, Linux and Windows. It also has more examples, with their media and documentation.
+
 `altairsim` is a **hardware development bench** that happens to run period software. The S-100 bus is a first-class modeled object rather than an implementation detail, because the point is to develop **new hardware** as well as to run old software.
 
 It boots Altair 4K and 8K BASIC (and the 1975 8080 BASIC 1.0) off cassettes, MITS Programming System II (polled *and* interrupt-driven), CP/M 2.2 off 8″ and 5¼″ floppies, CP/M 3 off CompactFlash and SD cards, Cromemco CDOS, SD Systems SDOS, and iCOM FDOS — every one a real period artifact, running unmodified.
 
-Every one of those boots is an **acceptance test**: it runs the period software on the whole machine through the real CLI and checks what lands on the terminal. There are more than forty of them. The tests carry their own disks and tapes, in `tests/media/` (plus the minidisk's two under `disks/`), so a fresh clone runs them without downloading anything first. The examples that ship live in `examples/`, one directory each; `acceptance-examples` runs them from a scratch directory with no repository in sight, and no other test reads them. The larger images that no test needs are fetched by `tools/fetch-disk-images.sh`.
+Every one of those boots is an **acceptance test**: it runs the period software on the whole machine through the real CLI and checks what lands on the terminal. There are more than forty of them. The tests carry their own disks and tapes, in `tests/media/` (plus the minidisk's two under `disks/`), so a fresh clone runs them without downloading anything first. The examples that ship live in `examples/`, one directory each; `acceptance-examples` runs them from a scratch directory with no repository in sight, and no other test reads them. More examples are at https://altairsim.com. The larger images that no test needs are fetched by `tools/fetch-disk-images.sh`.
 
 ```
 $ altairsim basic4k
@@ -34,7 +36,7 @@ That is the whole of it: put the tape in, toggle in the bootstrap MITS printed i
 
 **There are no dependencies.** A C++20 compiler and CMake ≥ 3.20 is the entire list. The TOML parser, the JSON encoder, the terminal emulator and the line editor are all in-tree, so a fresh clone builds with nothing to download.
 
-**SDL3 is the one exception, and it is detected rather than required.** Install it and the video boards (`vdm1`, `sol`, `dazzler`, `vdb8024`, `cadzilla`) open a real window — as does the built-in `terminal:` VT100; leave it out and they build headless against a null display, every test still passes, and the build never asks you for anything. `-DALTAIRSIM_ENABLE_SDL=OFF` forces headless even where SDL3 is present.
+**SDL3 is the one exception, and it is detected rather than required.** Install it and the video boards (`vdm1`, `sol`, `dazzler`, `vdb8024`, `vgfwii`, `polyvti`, `cadzilla`) open a real window — as does the built-in `terminal:` VT100; leave it out and they build headless against a null display, every test still passes, and the build never asks you for anything. `-DALTAIRSIM_ENABLE_SDL=OFF` forces headless even where SDL3 is present.
 
 ```sh
 git clone https://github.com/deltecent/altairsim.git
@@ -51,103 +53,52 @@ stays optional; add `--with-sdl` to link a private static SDL3 and get a window.
 
 **Built and run on Linux, macOS, and Windows.** The code is written to be portable — C++20, no dependencies, and every OS difference confined to `src/platform/` behind a header with zero conditionals — and all three platforms are proven: Linux (Ubuntu/GCC), macOS (a universal `x86_64`+`arm64` binary, so Intel and Apple Silicon both), and Windows on MSVC. See [`docs/building-linux.md`](docs/building-linux.md), [`docs/building-windows.md`](docs/building-windows.md), and [`docs/porting-notes.md`](docs/porting-notes.md).
 
-> **Pre-built packages for every platform.** The downloadable v0.4.0 archives cover macOS
-> (Apple Silicon and Intel), Linux `x86_64`, and Windows `x86_64` — each built natively on its
-> own platform and self-contained: SDL3 is linked statically, and on Windows so is the C
-> runtime, so there is nothing to install and no redistributable to chase. Prefer to build it
-> yourself? See [`docs/building-windows.md`](docs/building-windows.md) and its siblings.
+> **Pre-built packages for every platform.** Download them from https://altairsim.com. Each
+> GitHub Release also holds the same files. There are packages for macOS (Apple Silicon and
+> Intel), Linux `x86_64`, and Windows `x86_64`. Each one is built on its own platform and has
+> everything it needs. SDL3 is linked statically, and on Windows the C runtime is too, so there
+> is nothing else to install. To build it yourself, see
+> [`docs/building-windows.md`](docs/building-windows.md) and the other build documents.
 
-**CI runs the suite on every push.** GitHub Actions builds `altairsim` and runs the tests on all three platforms — Linux, macOS, and Windows are each a required check, each configured with `-Werror`/`/WX` so a warning on any toolchain reds the PR. The tests below are the same ones; you can run them yourself with `ctest`.
+**CI runs the suite on every push.** GitHub Actions builds `altairsim` and runs the tests on Linux for every pull request, and on macOS too when the change is in the core. After a code merge it builds all three platforms — Linux, macOS, and Windows. Each build uses `-Werror` or `/WX`, so a warning fails it, and a release needs all three green. The tests below are the same ones; you can run them yourself with `ctest`.
 
 ## What is in the box
 
-S-100 board types — most modeled from their own manuals, a few of our own design. Every one
-is added with `BOARDS ADD <type> <id>` or a `[[board]]` in a machine file, and `SHOW BOARDS`
-in the monitor prints this list with a one-line description of each (`SHOW BOARD <type>` for one).
+### Boards
 
-**CPUs** — each decodes nothing; it *drives* the bus.
+A board is one part of a machine on the simulated bus. You add a board with `BOARDS ADD <type> <id>`
+or with a `[[board]]` in a machine file. `SHOW BOARDS` in the monitor lists every type, and
+`SHOW BOARD <type>` shows the properties of one.
 
-| Board | What it is |
-|---|---|
-| `8080` | MITS 88-CPU — an 8080A at 2 MHz. |
-| `8085` | 8085 core — the 88-CPU's twin, with `RIM`/`SIM` and `TRAP`/`RST 5.5`/`6.5`/`7.5`. |
-| `z80` | Zilog Z80 card — the same bus, a different ISA. ZEXALL-validated. |
+Most boards are S-100 cards, and most of those are modeled from their own manuals. The S-100 boards
+include CPU boards (8080, 8085 and Z80), memory, and serial and modem boards. They also include
+floppy and hard-disk controllers, CompactFlash and SD boards, and cassette interfaces. Other
+boards give video and graphics, printer and parallel ports, interrupts and clocks, and sound
+and speech.
 
-**Memory**
+Some boards are not S-100 cards:
 
-| Board | What it is |
-|---|---|
-| `memory` | RAM/ROM card — a list of regions and `PHANTOM*`. Plain, unbanked. |
-| `bankmem` | S-100 bank-switched RAM — one card, four decoders (Vector, Cromemco 64KZ, North Star, ExpandoRAM II). |
-| `v2z80rom` | S100Computers V2 Z80 CPU board — its onboard paged MASTER monitor EEPROM at `F000`–`FFFF`. ROM only; pair it with a `z80` CPU and a RAM board. |
+- `fp` is the Altair front panel.
+- `sol` is the I/O that is built into the main board of the Sol-20: serial, keyboard,
+  parallel and cassette tape.
+- `hostbridge` is our own design. It copies files between the guest and the host.
 
-**Serial, console and modem**
+`fujinet` is an S-100 board that has not been built yet. It gives the machine disk images, a modem and a
+printer from FujiNet. The `fujinet` machine has it, and needs a running `fujinet-pc`.
 
-| Board | What it is |
-|---|---|
-| `2sio` | MITS 88-2SIO — two 6850 ACIAs. |
-| `sio` | MITS 88-SIO — one COM2502 UART. **Inverted** status bits. |
-| `uio` | MITS 88-UIO — a 6850 serial port and an 88-ACR cassette section on one card. |
-| `sbc` | SD Systems SBC-100/200 — a Z80 SBC: 8251 console, Z80-CTC, parallel port, boot PROM. |
-| `pmmi` | PMMI MM-103 — a Bell 103 modem on an S-100 card. |
-| `gsio` | Generic SIO — a strap-configurable serial card with two channels (`a`/`b`); basic transmit/receive; SIO Rev 1 default, plus SIO Rev 0, TU-ART, IMSAI SIO2, CompuPro IF2/SS1 profiles. |
-| `propio` | S100Computers Console IO — a Parallax-Propeller console, a single-channel strap-serial subtype. |
+[`docs/manual/ref/boards.md`](docs/manual/ref/boards.md) lists every board type with all of its
+properties. It is generated from the binary.
 
-**Storage — floppy, hard disk, CompactFlash and SD**
+### Machines
 
-| Board | What it is |
-|---|---|
-| `dcdd` | MITS 88-DCDD — 8″ hard-sector floppy, up to 16 drives. |
-| `mds` | MITS 88-MDS — 5¼″ minidisk. The DCDD's registers, different physics. |
-| `icom` | iCOM FD3712/3812 — 8″ floppy with a boot PROM; boots CP/M 2.2 and FDOS. |
-| `disk1` | CompuPro Disk 1 — NEC µPD765A, 24-bit DMA, a boot EPROM and a bit-banged serial line; boots CompuPro CP/M 2.2N. |
-| `disk1a` | CompuPro Disk 1A — NEC µPD765A, 24-bit DMA and a boot EPROM; boots CompuPro CP/M 2.2LD. |
-| `mdsa` / `mdsad` | North Star MDS-A (SD) / MDS-A-D (DD) — 5¼″ hard-sector floppy with no ports: a 1 K block of memory where a read is the command. Boots CP/M and North Star DOS. |
-| `versafloppy` | SD Systems VersaFloppy I/II — WD FD177x soft-sector; boots SDOS. |
-| `tarbell` / `tarbelldd` | Tarbell #1011 (SD) / #2022 (DD) — auto-boots CP/M the moment a disk is in it. |
-| `16fdc` / `64fdc` | Cromemco FDC — WD FD1793, a TMS 5501 console and an RDOS boot PROM; boots CDOS. |
-| `hdsk` | MITS 88-HDSK Datakeeper — a Pertec hard disk, 256-byte sectors from a linear image. |
-| `dualide` | S100Computers IDE-AB — two CompactFlash sockets (A:/B:) for CP/M 3. |
-| `dualsd` | S100Computers Dual SD — two microSD sockets for CP/M 3. |
+A machine is a whole computer: a set of boards in a machine file. The built-in machines are
+compiled into the binary, and `altairsim --list` names them. They include Altairs (`default`,
+`original`, `turnkey`) and BASIC and Programming System II machines (`basic4k`, `ps2`). They
+also include disk machines (`minidisk`, `tarbell`, `northstar`) and computers from other makers
+(`sol20`, `poly88`, `vg3sb`, `sbc200`). For example, the `sol20` machine is an `8080` board, memory,
+the `vdm1` video board, the `fp` front panel and the `sol` board.
 
-**Cassette** — `acr` (88-ACR, an 88-SIO B plus an FSK modem); `sol` and `uio` also carry tape.
-
-**Video and graphics** — need a `Display`.
-
-| Board | What it is |
-|---|---|
-| `vdm1` | Processor Technology VDM-1 — memory-mapped 16×64 video. |
-| `dazzler` | Cromemco Dazzler — color graphics from a framebuffer in main RAM. |
-| `cadzilla` | CADzilla — HD63484 ACRTC graphics processor and Bt453 RAMDAC; draws by command into 2 MB of its own frame memory, on a fixed VESA monitor. |
-| `vdb8024` | SD Systems VDB-8024 — an 80×24 video terminal on one board. |
-| `sol` | Processor Technology Sol-PC — serial, keyboard, parallel and CUTS tape as one card. |
-
-**Printer and parallel**
-
-| Board | What it is |
-|---|---|
-| `c700` | MITS 88-C700 — Centronics printer controller. Output-only; `CONNECT` it. |
-| `lpc` | MITS 88-LPC — line-buffered line-printer controller. |
-| `pio` / `4pio` | MITS 88-PIO / 88-4PIO — 8-bit parallel ports. |
-| `d7a` | Cromemco D+7A — analog + parallel I/O; reads host joysticks. |
-
-**Interrupts, clock and control**
-
-| Board | What it is |
-|---|---|
-| `fp` | The front panel — SENSE switches at `IN 0FFH`, and the lamps. |
-| `turnkey` | MITS 8800b Turnkey Module — a phantom boot PROM, an integrated 6850, and sense switches. |
-| `virtc` | MITS 88-VI/RTC — vectored interrupts (VI0–VI7 → `RST n`) and a real-time clock. |
-| `ss1` | CompuPro System Support 1 — a multifunction card: MSM5832 clock/calendar, a 2651 UART, an 8253 interval timer, dual 8259A interrupt controllers in a master/slave cascade, and a socket for an AMD 9511A or 9512 math chip. |
-| `hostbridge` | Guest ↔ host file transfer, sandboxed. **Ours, not a period card** — `R`/`W`/`HDIR`. |
-
-**More than thirty ready-built machines** are compiled into the binary; `altairsim --list`
-names them all. The Altairs proper — `default`, `original` (as it left Albuquerque),
-`altmon`, `amon`, `acuter`, `cuter`, `turnkey`, `rombasic`. The BASIC and PS2 benches —
-`basic4k`, `basic8k`, `ps2`, `ps2int`. The disk machines — `minidisk`, `tarbell`,
-`tarbelldd`, `icom`, `northstar`, `northstardd`, `disk1`, `disk1a`. Other CPUs and other makers — `z80`, `8085`, `sbc200`,
-`sbc200v`, `dualsd`, `dualide`, `dualidesd`. And the peripheral demos — `vdm1`, `dazzler`,
-`cadzilla`, `sol20`, `lineprinter`, `parallel`, `bankmem`, `compupro`.
+[`docs/manual/ref/machines.md`](docs/manual/ref/machines.md) lists every built-in machine.
 
 **All three Intel cores are exerciser-validated.** The 8080 passes TST8080, 8080PRE, CPUTEST and 8080EXM — all 25 CRC groups of the exerciser; the 8085 passes its own 8085EXM; the Z80 passes ZEXDOC and ZEXALL. Each core passed its gate *before* a single board was built on top of it. They are `ctest` targets, and they run in CI.
 
@@ -161,15 +112,17 @@ so it cannot drift from what the binary does.
 
 ```
 altairsim> BOARDS
-  ID    TYPE        I/O       UNITS                                                               MEMORY
-  ----  ----------  --------  ------------------------------------------------------------------  --------------------------------
-  fp0   fp          FF        -                                                                   -
-  cpu0  8080        -         1 cpu: 8080                                                         -
-  sio0  2sio        10,12     2 serial: a*, b                                                     -
-  dsk0  dcdd        08,09,0A  4 disk: drive0(empty), drive1(empty), drive2(empty), drive3(empty)  -
-  hb0   hostbridge  B0,B1     -                                                                   -
-  mem0  memory      -         1 rom: rom0                                                         0000-DFFF  ram  56K
-                                                                                                  FF00-FFFF  rom  dbl  phantom:all
+  ID     TYPE        I/O       UNITS                            MEMORY
+  -----  ----------  --------  -------------------------------  --------------------------------
+  fp0    fp          FF        -                                -
+  cpu0   8080        -         1 cpu: 8080                      -
+  sio0   2sio        10,12     2 serial: a*, b                  -
+  dsk0   dcdd        08,09,0A  4 disk: drive0(empty),           -
+                                 drive1(empty), drive2(empty),
+                                 drive3(empty)
+  hb0    hostbridge  B0,B1     -                                -
+  mem0   memory      -         -                                0000-FFFF  ram  64K
+  prom0  memory      -         1 rom: rom0                      FF00-FFFF  rom  dbl  phantom:all
 
   * holds the console
 ```
@@ -185,8 +138,9 @@ disassembles, annotated with symbols. `BREAK <addr>` sets a breakpoint and `BREA
 every bus cycle, and `HISTORY` is a flight recorder you read back after the fact — so a crash
 is a thing you rewind into, not a thing you try to reproduce. `SYMBOLS LOAD` pulls names from
 a `.PRN` or `.SYM` listing so addresses read as labels everywhere. `SNAPSHOT` and `RESTORE`
-freeze and thaw the entire machine to a file. `SET CONSOLE DEBUG` turns on a per-facility
-trace log. [`docs/debugger/`](docs/debugger/) walks through all of it.
+freeze and thaw the entire machine to a file. `SET <channel> DEBUG=<flag>` turns on a
+trace log for one board or chip, and `SHOW DEBUG` lists the channels.
+[`docs/debugger/`](docs/debugger/) walks through all of it.
 
 **An MCP server is built in** (`altairsim --mcp`), so Claude can drive the machine through
 typed, structured tools instead of screen-scraping a text CLI. It runs on the *same*
@@ -212,8 +166,11 @@ name = "myproject"
 base = "default"          # start from a machine, and say what is DIFFERENT
 
 [[board]]
-id    = "dsk0"            # the default's floppy controller...
-mount = "disks/cpm.dsk"   # ...with this project's disk in it
+id = "dsk0"                 # the default's floppy controller...
+
+  [[board.drive]]
+  unit  = 0
+  mount = "disks/cpm.dsk"   # ...with this project's disk in it
 ```
 
 `./altairsim.toml` is the one file the simulator *finds* rather than is *given*, and it is found **only when the command line names nothing**. `altairsim basic4k` means `basic4k` in every directory on earth. See [`docs/config.md`](docs/config.md).
@@ -291,3 +248,8 @@ distributed under the **GNU General Public License v2.0** — see
 [`tests/cpu/z80/PROVENANCE.md`](tests/cpu/z80/PROVENANCE.md). Those files are test
 fixtures the simulator *runs* as guest programs; they are not linked into or derived
 from the simulator, and their GPL terms do not extend to the rest of this repository.
+
+The three FujiNet images in `roms/FUJI-BOOTPAGE/`, `roms/FUJI-CONFIG/` and `roms/FUJI-LOADER/` are
+under the **GNU General Public License v3.0**. They are guest programs, copied from the FujiNet
+project and embedded as ROM images. [`LICENSE-FUJINET`](LICENSE-FUJINET) gives the terms and the
+location of the source.

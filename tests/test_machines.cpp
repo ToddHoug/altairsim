@@ -1,17 +1,36 @@
 #include "test.h"
 
 #include "boards/registry.h"
+#include "boards/s100-memory.h"
 #include "config/toml.h"
+#include "core/clock.h"
 #include "core/machines.h"
 #include "core/version.h"
+#include "host/console.h"
+#include "host/display.h"
+#include "host/media.h"
+#include "host/terminal/stream.h"
 
+#include <algorithm>
+#include <exception>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
 using namespace altair;
+
+// The lines of one table of a saved file, so a key is looked for in its own table: [console]
+// and [terminal] have the same key names, and a board can have a `base`.
+static std::string savedTable(const std::string& text, const std::string& name) {
+    const std::string head = "\n[" + name + "]\n";
+    const size_t      at   = text.find(head);
+    if (at == std::string::npos) return "";
+    const size_t from = at + head.size() - 1;
+    return text.substr(from, text.find("\n[", from) - from + 1);
+}
 
 // BUILT-IN MACHINES ARE IN THE BINARY, NOT ON THE DISK.
 //
@@ -99,7 +118,7 @@ void test_machines() {
               "so nothing was silently dropped on the way through");
     }
 
-    // ---- default: 56K, which is what CP/M means when it says 56K ----
+    // ---- default: 64K of RAM, with the DBL PROM shadowing its top page ----
     const BuiltinMachine* d = findMachine("default");
     CHECK(d != nullptr, "there IS a default machine -- no config file required");
     if (!d) return;
@@ -121,8 +140,11 @@ void test_machines() {
     // The DCDD is the one with consequences beyond this line, though: the default machine
     // is what `base = "default"` STARTS FROM, so its card list is now a contract that
     // other config files depend on. Adding a card here is no longer free.
-    CHECK(m.boards().size() == 6,
-          "a panel, a CPU, a 2SIO, an 88-DCDD, a HOST BRIDGE and a memory card");
+    CHECK(m.boards().size() == 7,
+          "a panel, a CPU, a 2SIO, an 88-DCDD, a HOST BRIDGE, a RAM board and a PROM board");
+    CHECK(m.find("prom0") != nullptr,
+          "the boot PROM is on its OWN board -- one memory board cannot hold RAM and ROM at "
+          "the same address, and on a real Altair DBL was on a separate card (#1004)");
     CHECK(m.find("hb0") != nullptr,
           "the host bridge is in the default machine -- it is the ONLY way to move a file "
           "in or out of a running guest (DESIGN.md 12.2 defers the alternative)");
@@ -141,20 +163,17 @@ void test_machines() {
         CHECK(u.state == "console", "and it is connected to the console");
     }
 
-    // RAM at 0000-DFFF, and NOTHING above it. The top 8K is where the PROM and
-    // the memory-mapped I/O lived; a machine claiming 64K of RAM would be lying
-    // about hardware nobody shipped.
+    // RAM at 0000-FFFF. A 64K Altair was a real machine -- four 16K boards -- and nothing in
+    // this one maps E000-FEFF, so ending the RAM at DFFF only left a hole (#1004).
     CHECK(m.bus.memRead(0x0000) != 0xFF || true, "0000 is populated");  // contents are random
     CHECK(!m.bus.lastUnclaimed(), "a board drives 0000");
     m.bus.memWrite(0x0000, 0x76);
     CHECK(m.bus.memRead(0x0000) == 0x76, "and it is RAM -- it stores a write");
 
-    m.bus.memWrite(0xDFFF, 0x3E);
-    CHECK(m.bus.memRead(0xDFFF) == 0x3E, "DFFF is the last byte of the 56K");
-
-    (void)m.bus.memRead(0xE000);
-    CHECK(m.bus.lastUnclaimed(), "E000 is NOT populated -- nobody drives it");
-    CHECK(m.bus.memRead(0xE000) == 0xFF, "so it floats to FF, which is the bus's answer");
+    m.bus.memWrite(0xE000, 0x3E);
+    CHECK(m.bus.memRead(0xE000) == 0x3E, "E000 is RAM now, not a hole");
+    m.bus.memWrite(0xFEFF, 0x5A);
+    CHECK(m.bus.memRead(0xFEFF) == 0x5A, "and so is FEFF, the byte below the PROM");
 
     // ---- original: the bare Altair as it left Albuquerque, 256 bytes ----
     const BuiltinMachine* k = findMachine("original");
@@ -167,6 +186,149 @@ void test_machines() {
     CHECK(m4.bus.memRead(0x00FF) == 0x21, "00FF is the top of the 256 bytes");
     (void)m4.bus.memRead(0x0100);
     CHECK(m4.bus.lastUnclaimed(), "and 0100 is empty backplane -- there is no card there");
+
+    // ---- poly88 ----
+    const BuiltinMachine* poly = findMachine("poly88");
+    CHECK(poly != nullptr, "the POLY 88 is a built-in machine");
+    if (!poly) return;
+
+    Machine mp;
+    CHECK(loadMachine(*poly, mp, err), "poly88 loads");
+    CHECK(mp.startup.size() == 1 && mp.startup[0] == "RUN",
+          "and starts its monitor ROM when altairsim starts");
+    Board* vti = mp.find("vti0");
+    CHECK(vti != nullptr && vti->type() == "polyvti", "its screen is the PolyMorphic VTI");
+    if (vti) {
+        mp.bus.memWrite(0xF800, 0xC8);
+        CHECK(mp.bus.memRead(0xF800) == 0xC8 && !mp.bus.lastUnclaimed(),
+              "with the screen RAM at F800, as the POLY 88 was supplied");
+        UnitDef u;
+        CHECK(vti->findUnit("keyboard", u) && u.state == "console",
+              "and the keyboard on the console");
+    }
+    Board* pcpu = mp.find("cpu0");
+    CHECK(pcpu != nullptr && pcpu->type() == "polycpu", "its processor is the PolyMorphic board");
+    CHECK(mp.bus.memRead(0x0000) == 0x31 && mp.bus.memRead(0x0003) == 0xC3,
+          "with the monitor at 0000");
+    mp.bus.memWrite(0x0C80, 0x5A);
+    CHECK(mp.bus.memRead(0x0C80) == 0x5A, "and the on-board RAM at 0C00");
+    CHECK(mp.clock.hz() == 1843200, "at 1.8432 MHz");
+    mp.bus.memWrite(0x1000, 0xA5);
+    mp.bus.memWrite(0xDFFF, 0x3C);
+    CHECK(mp.bus.memRead(0x1000) == 0xA5 && mp.bus.memRead(0xDFFF) == 0x3C,
+          "and 56K of RAM, which ends at DFFF");
+    (void)mp.bus.memRead(0xE000);
+    CHECK(mp.bus.lastUnclaimed(), "with nothing at E000");
+    CHECK(mp.bus.memRead(0x0400) == 0xFF, "an empty ROM socket hides the RAM board under it");
+
+    // ---- poly8813 ----
+    const BuiltinMachine* p8813 = findMachine("poly8813");
+    CHECK(p8813 != nullptr, "the System 88 with its disks is a built-in machine");
+    if (!p8813) return;
+
+    Machine md88;
+    CHECK(loadMachine(*p8813, md88, err), "poly8813 loads");
+    CHECK(md88.startup.size() == 1 && md88.startup[0] == "RUN", "and starts its ROM");
+    CHECK(md88.clock.hz() == 1843200, "at 1.8432 MHz");
+    CHECK(md88.bus.memRead(0x0000) == 0x31 && md88.bus.memRead(0x0400) == 0xC3 &&
+              md88.bus.memRead(0x0BF5) == 0x52,
+          "with the monitor and both disk ROMs");
+    md88.bus.memWrite(0x1800, 0xC8);
+    CHECK(md88.bus.memRead(0x1800) == 0xC8 && !md88.bus.lastUnclaimed(),
+          "the screen at 1800, where the disk software needs it");
+    (void)md88.bus.memRead(0x1000);
+    CHECK(md88.bus.lastUnclaimed(), "nothing at 1000");
+    (void)md88.bus.memRead(0x1FFF);
+    CHECK(md88.bus.lastUnclaimed(), "or just below the RAM");
+    md88.bus.memWrite(0x2000, 0xA5);
+    md88.bus.memWrite(0xFFFF, 0x3C);
+    CHECK(md88.bus.memRead(0x2000) == 0xA5 && md88.bus.memRead(0xFFFF) == 0x3C,
+          "and 56K of RAM from 2000");
+    Board* psd = md88.find("sd0");
+    CHECK(psd != nullptr && psd->type() == "polysd", "its controller is the single-density one");
+    if (psd)
+        for (const char* name : {"drive0", "drive1", "drive2"}) {
+            UnitDef u;
+            CHECK(psd->findUnit(name, u), "with three drives");
+        }
+
+    // ---- poly8813dd ----
+    const BuiltinMachine* p8813dd = findMachine("poly8813dd");
+    CHECK(p8813dd != nullptr, "the System 88 with double density is a built-in machine");
+    if (!p8813dd) return;
+
+    Machine mdd;
+    CHECK(loadMachine(*p8813dd, mdd, err), "poly8813dd loads");
+    CHECK(mdd.startup.size() == 1 && mdd.startup[0] == "RUN", "and starts its ROM");
+    CHECK(mdd.clock.hz() == 1843200, "at 1.8432 MHz");
+    CHECK(mdd.bus.memRead(0x0000) == 0x31 && mdd.bus.memRead(0x0400) == 0xC3 &&
+              mdd.bus.memRead(0x0BF5) == 0x52,
+          "with monitor 8.1 and both 8.1 disk ROMs");
+    CHECK(mdd.find("sd0") == nullptr, "it has no single-density controller");
+    Board* pdd = mdd.find("dd0");
+    CHECK(pdd != nullptr && pdd->type() == "polydd", "its controller is the double-density one");
+    mdd.bus.memWrite(0x1800, 0xC8);
+    CHECK(mdd.bus.memRead(0x1800) == 0xC8 && !mdd.bus.lastUnclaimed(), "the screen at 1800");
+    mdd.bus.memWrite(0x1D00, 0x5A);
+    CHECK(mdd.bus.memRead(0x1D00) == 0x5A && !mdd.bus.lastUnclaimed(),
+          "the controller's memory at 1C00-1EFF");
+    (void)mdd.bus.memRead(0x1FE0);
+    CHECK(mdd.bus.lastUnclaimed(), "nothing at 1FE0, where the ROM looks for the 8-inch board");
+    mdd.bus.memWrite(0x2000, 0xA5);
+    mdd.bus.memWrite(0xFFFF, 0x3C);
+    CHECK(mdd.bus.memRead(0x2000) == 0xA5 && mdd.bus.memRead(0xFFFF) == 0x3C,
+          "and 56K of RAM from 2000");
+    if (pdd)
+        for (const char* name : {"drive0", "drive1", "drive2"}) {
+            UnitDef u;
+            CHECK(pdd->findUnit(name, u), "with three drives");
+        }
+
+    // ---- fujinet ----
+    const BuiltinMachine* fuji = findMachine("fujinet");
+    CHECK(fuji != nullptr, "the FujiNet S-100 board has a built-in machine");
+    if (!fuji) return;
+
+    Machine mf;
+    std::vector<std::string> notes;
+    CHECK(loadMachine(*fuji, mf, err, &notes), "fujinet loads");
+    CHECK(mf.startup.size() == 1 && mf.startup[0] == "RUN FF00", "and starts the boot page");
+    CHECK(!notes.empty() && notes[0].find("fujinet-pc") != std::string::npos,
+          "its `#>` lines reach the operator, and say that it needs fujinet-pc");
+    CHECK(!mf.clock.free() && mf.clock.hz() == 2000000,
+          "at 2 MHz, because FujiNet answers in real time");
+    CHECK(mf.find("dsk0") == nullptr && mf.find("prom0") == nullptr,
+          "without the two boards of the default machine that have the same addresses");
+    Board* fb = mf.find("fuji0");
+    CHECK(fb != nullptr && fb->type() == "fujinet", "its disk controller is FujiNet's");
+    if (!fb) return;
+    Machine saved;
+    CHECK(loadTomlText(saveTomlText(mf), "saved.toml", saved, err) && saved.startup == mf.startup,
+          "CONFIG SAVE keeps the startup");
+    CHECK(saveTomlText(saved).find("connect = \"socket:127.0.0.1:1985\"") != std::string::npos,
+          "it calls fujinet-pc at its usual port");
+
+    // From here on nothing may call out: a fujinet-pc can be running on the computer that runs
+    // this test, and its disks are its owner's.
+    CHECK(fb->connect("link", "null", err), "the line can be taken off");
+    for (int port : {0x08, 0x09, 0x0A, 0x0B, 0x14, 0x15, 0x16, 0x17, 0xA0, 0xA1, 0xA2, 0xA3, 0x10,
+                     0x12, 0xB0, 0xFF}) {
+        (void)mf.bus.ioRead(static_cast<uint8_t>(port));
+        CHECK(!mf.bus.lastUnclaimed() && !mf.bus.lastContended(), "one board answers each port");
+    }
+    mf.bus.memWrite(0xFF00, 0xA5);
+    CHECK(mf.bus.memRead(0xFF00) == 0xC3 && !mf.bus.lastContended(),
+          "the boot page is at FF00, and the RAM under it is off the bus");
+    mf.reset(Reset::Bus);
+    mf.cpu()->setPc(0xFF00);
+    long steps = 0;
+    while (mf.cpu()->pc() != 0x0100 && steps < 2'000'000) {
+        mf.master()->step(mf.bus);
+        ++steps;
+    }
+    CHECK(mf.cpu()->pc() == 0x0100, "and it loads CONFIG and starts it");
+    mf.bus.ioWrite(0xA1, 0x10);
+    CHECK(mf.bus.memRead(0xFF00) == 0xA5, "ROMOFF gives the RAM back, with what was written to it");
 
     // Case, and the absence of a machine, both answer honestly.
     CHECK(findMachine("DEFAULT") != nullptr, "a machine name is not case-sensitive");
@@ -198,10 +360,9 @@ void test_machines() {
     CHECK(md.bus.memRead(0xFF06) == 0x0E && md.bus.memRead(0xFF07) == 0xEB, "FF06: MVI C,EB");
     CHECK(!md.bus.lastUnclaimed(), "and the PROM really is driving the bus for all of it");
 
-    // A GUEST CANNOT WRITE ROM. Not "the write is rejected" -- the board never
-    // answers the cycle, so nobody drives it and the byte is simply gone.
+    // A GUEST CANNOT WRITE ROM. The PROM board never answers a write cycle; the RAM
+    // under it does (see THE SHADOW below), and the PROM is untouched.
     md.bus.memWrite(0xFF00, 0x00);
-    CHECK(md.bus.lastUnclaimed(), "nobody decodes a write to the PROM");
     CHECK(md.bus.memRead(0xFF00) == 0x21, "so the PROM is untouched");
 
     // 2C00 is where DBL relocates itself to. It had better be RAM, or the PROM's
@@ -211,12 +372,22 @@ void test_machines() {
     md.bus.memWrite(0x2D70, 0xFF);
     CHECK(!md.bus.lastUnclaimed(), "and so is 2D70, the end of its sector buffer");
 
-    // The 8K hole. This is WHY the number is 56K and not 64K: the top of memory
-    // is where the PROM and the memory-mapped I/O lived.
+    // THE SHADOW. prom0 asserts PHANTOM* over FF00-FFFF and mem0 is strapped
+    // honors_phantom = "read": a read there comes from DBL, a write goes to the RAM under it.
     (void)md.bus.memRead(0xE000);
-    CHECK(md.bus.lastUnclaimed(), "E000-FEFF is a hole -- no RAM, no ROM, nothing");
+    CHECK(!md.bus.lastUnclaimed(), "E000 is RAM -- there is no 8K hole any more");
     (void)md.bus.memRead(0xFEFF);
-    CHECK(md.bus.lastUnclaimed(), "right up to the byte below the PROM");
+    CHECK(!md.bus.lastUnclaimed(), "right up to the byte below the PROM");
+
+    auto* ram = dynamic_cast<MemoryBoard*>(md.find("mem0"));
+    CHECK(ram != nullptr, "mem0 is a memory board");
+    if (ram) {
+        md.bus.memWrite(0xFF00, 0x99);
+        CHECK(!md.bus.lastUnclaimed(),
+              "a write to FF00 is CLAIMED -- the RAM under the PROM takes it");
+        CHECK(md.bus.memRead(0xFF00) == 0x21, "but a read still comes from DBL");
+        CHECK(ram->storeAt(0xFF00) == 0x99, "and the byte is in the RAM beneath");
+    }
 
     SECTION("a file or a built-in? decided by SPELLING, never by the filesystem");
 
@@ -288,6 +459,68 @@ startup = [
           "an escape this parser does not know is refused");
     CHECK(ebad.find("\\n") != std::string::npos, "...and the message names the offender");
 
+    SECTION("a startup list ends at the first ] that is outside a string");
+
+    // A refused list comes back as an entry no test expects, so it is never mistaken for an
+    // empty one.
+    using Lines    = std::vector<std::string>;
+    auto startupOf = [](const std::string& list) {
+        Machine     ml;
+        std::string el;
+        if (loadTomlText("[machine]\nname = \"x\"\nstartup = " + list + "\n", "list", ml, el))
+            return ml.startup;
+        std::printf("      %s\n", el.c_str());
+        return Lines{"(refused)"};
+    };
+
+    // `[` and `]` are CP/M option syntax, so a command line holds them.
+    const char* kBrackets = R"([
+  "RUN FF00 UNTIL \"A>\"",
+  "TYPE \"DIR [FULL]\\r\"",
+  "]",
+  "RUN",
+])";
+    const Lines bracketLines = {"RUN FF00 UNTIL \"A>\"", "TYPE \"DIR [FULL]\\r\"", "]", "RUN"};
+    CHECK(startupOf(kBrackets) == bracketLines, "a ] inside a quoted entry does not end the list");
+
+    Machine mbr;
+    mbr.name    = "brackets";
+    mbr.startup = bracketLines;
+    Machine     brback;
+    std::string ebr;
+    CHECK(loadTomlText(saveTomlText(mbr), "brackets (saved)", brback, ebr),
+          "...and what CONFIG SAVE writes for it loads back in");
+    CHECK(brback.startup == mbr.startup, "...with every command byte-identical");
+
+    CHECK(startupOf("['RUN']") == Lines{"RUN"}, "a single-quoted entry is not dropped");
+    const char* kLiteral = R"([
+  'LOAD "C:\roms\a#b [1].hex"',
+  "RUN",
+])";
+    CHECK(startupOf(kLiteral) == (Lines{"LOAD \"C:\\roms\\a#b [1].hex\"", "RUN"}),
+          "...and it is taken literally: a quote, a backslash, a # and a ] are text in it");
+    CHECK(startupOf("[\"TYPE 'A'\", 'TYPE \"B\"', '']") ==
+              (Lines{"TYPE 'A'", "TYPE \"B\"", ""}),
+          "...and each kind of quote is text inside the other");
+
+    CHECK(startupOf("[]").empty() && startupOf("[\n]").empty(), "an empty list is still empty");
+
+    const char* kCommented = R"(
+[machine]
+name    = "commented"
+startup = [            # not the end: ]
+  "TYPE \"DON'T\"",    #> a note with a ] and a "
+  "",
+]  # done
+)";
+    Machine     mcm;
+    std::string ecm;
+    Lines       cmnotes;
+    CHECK(loadTomlText(kCommented, "commented", mcm, ecm, &cmnotes) &&
+              mcm.startup == (Lines{"TYPE \"DON'T\"", ""}) &&
+              cmnotes == Lines{"a note with a ] and a \""},
+          "comments and `#>` notes between the entries are still not part of the list");
+
     SECTION("base = \"default\" -- start from a machine and say what is DIFFERENT");
 
     // THE MACHINE IS THE HARD PART TO GET RIGHT, AND IT IS THE PART NOBODY WANTS TO
@@ -310,7 +543,7 @@ id = "dsk0"
     std::string ed;
     CHECK(loadTomlText(kDelta, "delta", md2, ed), "a delta on the default machine loads");
     CHECK(md2.name == "delta", "...and `name` beats the base's, whatever order the keys are in");
-    CHECK(md2.boards().size() == 6, "...with every card the base brought still in the backplane");
+    CHECK(md2.boards().size() == 7, "...with every card the base brought still in the backplane");
     CHECK(md2.find("sio0") != nullptr, "...including the console you did not have to remember");
 
     // `id` WITH NO `type` IS "THE ONE ALREADY IN THE MACHINE". It must not fit a second
@@ -328,7 +561,7 @@ id = "dsk0"
           "...and an id that is in no base is refused, not ignored");
 
     // TYPE + AN ID THE BASE BROUGHT = REPLACE THE CARD OUTRIGHT. This is what makes a
-    // memory board re-fittable: regions are a LIST, so appending a 24K region to a 56K
+    // memory board re-fittable: regions are a LIST, so appending a 24K region to a 64K
     // board would OVERLAP it, not replace it. Naming the type says "this is the whole
     // card now".
     const char* kReplace = R"(
@@ -348,18 +581,17 @@ id   = "mem0"
     Machine     ms;
     std::string es;
     CHECK(loadTomlText(kReplace, "small", ms, es), "re-fitting a card the base brought loads");
-    CHECK(ms.boards().size() == 6, "...and REPLACES it -- there is not a second memory board");
+    CHECK(ms.boards().size() == 7, "...and REPLACES it -- there is not a second memory board");
     ms.bus.memWrite(0x5FFF, 0x42);
     CHECK(ms.bus.memRead(0x5FFF) == 0x42, "5FFF is the top of the new 24K");
     (void)ms.bus.memRead(0x6000);
     CHECK(ms.bus.lastUnclaimed(),
-          "...and 6000 is EMPTY: the base's 56K region is gone, not overlapped by the new "
+          "...and 6000 is EMPTY: the base's 64K region is gone, not overlapped by the new "
           "one. Two boards both answering 0000-5FFF is bus contention, and it is exactly "
           "what appending would have built");
-    (void)ms.bus.memRead(0xFF00);
-    CHECK(ms.bus.lastUnclaimed(),
-          "...and the DBL PROM went with the card it was on. Replace means replace: if you "
-          "want the ROM back, re-state it");
+    CHECK(ms.bus.memRead(0xFF00) == 0x21 && !ms.bus.lastUnclaimed(),
+          "...and the DBL PROM is still at FF00: it is on its own board, prom0, so replacing "
+          "the RAM board does not take it out");
 
     // REMOVE takes a card out of the slot.
     const char* kRemove = R"(
@@ -374,7 +606,7 @@ remove = true
     Machine     mr;
     std::string er;
     CHECK(loadTomlText(kRemove, "nodisk", mr, er), "a delta can pull a card out");
-    CHECK(mr.boards().size() == 5, "...and the backplane really is one card lighter");
+    CHECK(mr.boards().size() == 6, "...and the backplane really is one card lighter");
     CHECK(mr.find("dsk0") == nullptr, "...the floppy controller is gone");
     (void)mr.bus.ioRead(0x08);
     CHECK(mr.bus.lastUnclaimed(), "...and nobody answers port 08 any more -- it FLOATS, as an "
@@ -447,6 +679,138 @@ remove = true
         for (const auto& bt : boardTypes())
             CHECK(makeBoard(bt.name) != nullptr,
                   ("makeBoard builds '" + bt.name + "', so CONFIG SAVE can mark its defaults").c_str());
+
+    SECTION("CONFIG SAVE writes [display], and it loads back (#862)");
+    {
+        // [display] is the host's window, not a board, so the walk over the boards never
+        // reached it. A machine file that set `focus = true` lost it on a save and a load.
+        const bool focus0 = Display::focusPolicy(), kb0 = Display::keyboardToConsole(),
+                   crt0 = Display::crt();
+
+        // Load first: a load resets these settings, and it would overwrite what the test sets.
+        Machine     dm;
+        std::string de;
+        const BuiltinMachine* b = findMachine("default");
+        CHECK(b && loadMachine(*b, dm, de), "a machine to save");
+        Display::setFocusPolicy(true);
+        Display::setKeyboardToConsole(false);
+        Display::setCrt(true);
+        const std::string text = saveTomlText(dm);
+        CHECK(text.find("\n[display]\nfocus = true\nkeyboard = \"none\"\ncrt = true\n") !=
+                  std::string::npos,
+              "the save has a [display] section with all three keys");
+
+        // Flip them first: only the file can bring them to the values the save held.
+        Display::setFocusPolicy(false);
+        Display::setKeyboardToConsole(true);
+        Display::setCrt(false);
+        Machine     back;
+        std::string be;
+        CHECK(loadTomlText(text, "d (saved)", back, be), "the saved file loads");
+        CHECK(Display::focusPolicy(), "...focus came back");
+        CHECK(!Display::keyboardToConsole(), "...keyboard came back");
+        CHECK(Display::crt(), "...crt came back");
+        CHECK(saveTomlText(back) == text, "...and saving it again is byte-identical");
+
+        Display::setFocusPolicy(focus0);
+        Display::setKeyboardToConsole(kb0);
+        Display::setCrt(crt0);
+    }
+
+    SECTION("CONFIG SAVE writes the console's transforms, and not the operator's settings (#863)");
+    {
+        // basic4k sets `strip7out = true` in [console]. The save dropped it, and the copy
+        // printed MEMORY SIZ? for MEMORY SIZE?.
+        Console& con = Console::instance();
+        auto set = [&con](const char* name, const Value& v) {
+            for (auto& p : con.properties()) {
+                if (p.name != name) continue;
+                std::string e;
+                return p.set && p.set(v, e);
+            }
+            return false;
+        };
+        auto get = [&con](const char* name) {
+            for (auto& p : con.properties())
+                if (p.name == name) return p.get();
+            return Value::ofBool(false);
+        };
+        const Value strip0 = get("strip7out"), upper0 = get("upper"), bs0 = get("bsdel");
+
+        // Load first: the default machine has a [console] of its own, and it would
+        // overwrite what the test sets.
+        Machine     cm;
+        std::string ce;
+        const BuiltinMachine* b = findMachine("default");
+        CHECK(b && loadMachine(*b, cm, ce), "a machine to save");
+        CHECK(set("strip7out", Value::ofBool(true)) && set("upper", Value::ofBool(true)) &&
+                  set("bsdel", Value::ofStr("del")),
+              "three transforms set");
+        const std::string text  = saveTomlText(cm);
+        const std::string table = savedTable(text, "console");
+        CHECK(!table.empty(), "the save has a [console] table");
+        for (const char* key : {"upper", "strip7in", "strip7out", "crlf", "echo", "bell", "bsdel"})
+            CHECK(table.find(std::string("\n") + key + " = ") != std::string::npos,
+                  (std::string("the save has [console] ") + key).c_str());
+        CHECK(table.find("\nstrip7out = true\n") != std::string::npos &&
+                  table.find("\nbsdel = \"del\"\n") != std::string::npos,
+              "...with the values that were set");
+        for (const char* key : {"log", "history", "stop", "base"})
+            CHECK(table.find(std::string("\n") + key + " = ") == std::string::npos,
+                  (std::string("...and not the operator's ") + key).c_str());
+
+        set("strip7out", Value::ofBool(false));
+        set("upper", Value::ofBool(false));
+        set("bsdel", Value::ofStr("off"));
+        Machine     back;
+        std::string be;
+        CHECK(loadTomlText(text, "c (saved)", back, be), "the saved file loads");
+        CHECK(get("strip7out").b() && get("upper").b() && get("bsdel").s() == "del",
+              "...and the transforms came back");
+        CHECK(saveTomlText(back) == text, "...and saving it again is byte-identical");
+
+        set("strip7out", strip0);
+        set("upper", upper0);
+        set("bsdel", bs0);
+    }
+
+    SECTION("CONFIG SAVE writes [terminal], and it loads back");
+    {
+        // [terminal] is the same kind of table as [console], and the save left it out. A
+        // machine file with `strip7out = true` there lost it on a save and a load. On a
+        // guest that writes parity in bit 7, CR then prints as a glyph.
+        TerminalStream::Settings&      s  = TerminalStream::settings();
+        const TerminalStream::Settings s0 = s;
+
+        Machine     tm;
+        std::string te;
+        const BuiltinMachine* b = findMachine("default");
+        CHECK(b && loadMachine(*b, tm, te), "a machine to save");
+        s.strip7out = true;
+        s.upper     = true;
+        s.bell      = false;
+        s.bsdel     = BsMap::Del;
+        const std::string text  = saveTomlText(tm);
+        const std::string table = savedTable(text, "terminal");
+        CHECK(!table.empty(), "the save has a [terminal] table");
+        for (const char* key : {"upper", "strip7in", "strip7out", "crlf", "echo", "bell", "bsdel"})
+            CHECK(table.find(std::string("\n") + key + " = ") != std::string::npos,
+                  (std::string("the save has [terminal] ") + key).c_str());
+        CHECK(table.find("\nstrip7out = true\n") != std::string::npos &&
+                  table.find("\nbell = false\n") != std::string::npos &&
+                  table.find("\nbsdel = \"del\"\n") != std::string::npos,
+              "...with the values that were set");
+
+        s = TerminalStream::Settings{};
+        Machine     back;
+        std::string be;
+        CHECK(loadTomlText(text, "t (saved)", back, be), "the saved file loads");
+        CHECK(s.strip7out && s.upper && !s.bell && s.bsdel == BsMap::Del,
+              "...and the settings came back");
+        CHECK(saveTomlText(back) == text, "...and saving it again is byte-identical");
+
+        s = s0;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -473,7 +837,7 @@ void test_load_is_atomic() {
     Machine     live;
     std::string e;
     CHECK(loadMachine(*findMachine("default"), live, e), "the default machine loads");
-    CHECK(live.boards().size() == 6, "...and has six cards to lose");
+    CHECK(live.boards().size() == 7, "...and has seven cards to lose");
     const Board* wasMem = live.find("mem0");
     CHECK(wasMem != nullptr, "...one of which is the memory card");
 
@@ -501,7 +865,7 @@ id   = "bad"
     std::string why;
     CHECK(!loadTomlText(kHalfBad, "halfbad", live, why), "a file naming a card that does "
                                                          "not exist is refused");
-    CHECK(live.boards().size() == 6, "...and the machine still has its six cards");
+    CHECK(live.boards().size() == 7, "...and the machine still has its seven cards");
     CHECK(live.find("sioGOOD") == nullptr, "...WITHOUT the card the bad file had already "
                                            "fitted before it died -- the load left nothing "
                                            "behind");
@@ -521,7 +885,7 @@ id   = "bad"
     CHECK(loadTomlText(saved, "mine.toml", live, why),
           "the machine's own CONFIG SAVE output loads back into the RUNNING machine -- "
           "the round trip the manual sells");
-    CHECK(live.boards().size() == 6, "...and it is still six cards, not twelve");
+    CHECK(live.boards().size() == 7, "...and it is still seven cards, not fourteen");
     CHECK(saveTomlText(live) == saved, "...and it is the same machine: save it again and "
                                        "the text is identical");
 
@@ -543,7 +907,102 @@ fill = "zero"
     CHECK(loadTomlText(kDerived, "derived", live, why),
           "a file with a `base` loads into a machine that already has cards");
     CHECK(live.name == "derived", "...and it is the derived machine now");
-    CHECK(live.boards().size() == 6, "...with the base's cards, once each");
+    CHECK(live.boards().size() == 7, "...with the base's cards, once each");
+
+    // ---- THE HOST SETTINGS FOLLOW THE SAME RULE (#864) ----
+    //
+    // They are not on the scratch machine: they are process-wide, so the loader wrote them
+    // as it read the file. A failed load changed them, and a file that did not name a key
+    // kept the last machine's value. Every check here starts from CHANGED settings, because
+    // a process that has its defaults cannot show either bug.
+    SECTION("a load gives the same host settings at the monitor as at startup (#864)");
+    const HostSettings before = saveHostSettings();
+    Console&           con    = Console::instance();
+    auto conSet = [&con](const char* key, const char* value) {
+        std::string err;
+        return setPropertyIn(con.properties(), "console", key, value, err);
+    };
+    auto conGet = [&con](const char* key) { return storedText(con.properties(), key, "?"); };
+    auto dump   = [&con] {
+        std::string text;
+        for (const auto& list : {con.properties(), Display::properties(), TerminalStream::properties()})
+            for (const Property& p : list)
+                if (p.get) text += p.name + "=" + p.get().text(p.radix) + "\n";
+        return text;
+    };
+    auto changeAll = [&] {
+        Display::setFocusPolicy(false);
+        Display::setKeyboardToConsole(false);
+        Display::setCrt(true);
+        TerminalStream::settings().strip7in = true;
+        return conSet("upper", "true") && conSet("crlf", "true") && conSet("bsdel", "bs") &&
+               conSet("stop", "2") && conSet("base", "octal") && conSet("history", "33");
+    };
+    const std::string logA = (std::filesystem::temp_directory_path() / "altair-864-a.log").string();
+    const std::string logB = (std::filesystem::temp_directory_path() / "altair-864-b.log").string();
+    std::filesystem::remove(logA);
+    std::filesystem::remove(logB);
+
+    CHECK(changeAll() && conSet("log", logA.c_str()), "the settings to protect are set");
+    const std::string changed = dump();
+    const std::string kBadHost = R"(
+[machine]
+name = "badhost"
+[console]
+strip7out = true
+upper = false
+stop = 3
+base = "hex"
+history = 7
+log = ")" + logB + R"("
+[display]
+focus = true
+keyboard = "console"
+crt = false
+[terminal]
+strip7out = true
+bell = false
+[[board]]
+type = "nosuchcard"
+id   = "bad"
+)";
+    CHECK(!loadTomlText(kBadHost, "badhost", live, why), "a bad file is refused");
+    CHECK(dump() == changed, "...and it changed no host setting in any of the three tables");
+    CHECK(conGet("log") == logA, "...and the log is the one that was open");
+
+    CHECK(loadTomlText("[machine]\nname = \"plain\"\n", "plain", live, why), "a plain file loads");
+    CHECK(conGet("upper") == "false" && conGet("crlf") == "false" && conGet("bsdel") == "off",
+          "a [console] key that the file does not name is at its default");
+    CHECK(!Display::focusPolicy() && Display::keyboardToConsole() && !Display::crt(),
+          "...and a [display] key");
+    CHECK(!TerminalStream::settings().strip7in, "...and a [terminal] key");
+    CHECK(conGet("base") == "octal" && conGet("history") == "33" && conGet("log") == logA &&
+              con.attn() == 2,
+          "...and stop, base, history and log are the operator's: they stay");
+
+    // The reset happens once, at the outermost file, so a `base` is not reset by the file
+    // on top of it. basic4k says strip7out = true.
+    CHECK(changeAll(), "the settings are changed again");
+    CHECK(loadTomlText("[machine]\nname = \"b\"\nbase = \"basic4k\"\n[console]\nbell = false\n",
+                       "b", live, why),
+          "a file with a base loads");
+    CHECK(conGet("strip7out") == "true", "the base's key applies");
+    CHECK(conGet("bell") == "false", "...and so does the file's");
+    CHECK(conGet("upper") == "false", "...and a key that neither one names is at its default");
+    CHECK(loadTomlText("[machine]\nname = \"c\"\nbase = \"basic4k\"\n[console]\nstrip7out = false\n",
+                       "c", live, why) &&
+              conGet("strip7out") == "false",
+          "the file's key wins over the base's");
+
+    const std::string round = saveTomlText(live);
+    CHECK(changeAll(), "the settings are changed once more");
+    CHECK(loadTomlText(round, "round", live, why), "the save loads back");
+    CHECK(saveTomlText(live) == round, "...and the transforms in it replace the changed ones");
+
+    conSet("log", "off");
+    restoreHostSettings(before);
+    std::filesystem::remove(logA);
+    std::filesystem::remove(logB);
 }
 
 // ---------------------------------------------------------------------------
@@ -775,6 +1234,153 @@ void test_subunit_schema() {
               "...at the line of the TABLE, because no one key is wrong");
         CHECK(ek.find("this key is in") == std::string::npos,
               "...and with no key to place, it does not say where one is");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A VALUE THAT PASSED THE CHECK MEANS THE SAME THING TO THE BOARD.
+//
+// The door parses each value, and a board parses it once more to build from it. A board
+// that reads fewer spellings than the door did not refuse the rest: `readonly = "True"`
+// mounted the disk writable, and `unit = 0x1` put it in drive 0.
+// ---------------------------------------------------------------------------
+namespace {
+
+// Keeps what the door hands to a board.
+class TableRecorder : public Board {
+public:
+    KeyValues                got;
+    std::string              type() const override { return "recorder"; }
+    std::vector<Property>    properties() override { return {}; }
+    std::vector<std::string> subUnitTables() const override { return {"thing"}; }
+    std::vector<Property>    subUnitProperties(const std::string&) const override {
+        Property count, at, flag, path;
+        count.name = "count";
+        count.kind = Kind::Int;
+        at.name    = "at";
+        at.kind    = Kind::Int;
+        at.radix   = 16;
+        flag.name  = "flag";
+        flag.kind  = Kind::Bool;
+        path.name  = "path";
+        path.kind  = Kind::Str;
+        return {count, at, flag, path};
+    }
+
+protected:
+    bool addSubUnit(const std::string&, const KeyValues& kv, std::string&) override {
+        got = kv;
+        return true;
+    }
+};
+
+// What one [[board.drive]] table does to a fresh card: how it opened the image, whether it
+// took the table, and the disk in each drive. An exception is a result here, because one
+// that got out would end the whole suite.
+std::string driveTable(const std::string& type, const char* drives, const KeyValues& kv) {
+    Clock       c;
+    auto        b = makeBoard(type);
+    std::string err, out;
+    b->attachClock(&c);
+    setProperty(*b, "drives", drives, err);  // not every card has the setting
+    setMediaResolver([&out](const std::string& path, bool ro, std::string&) {
+        out += ro ? "protected, " : "writable, ";
+        return std::make_unique<MemoryMedia>(path, std::vector<uint8_t>(337568, 0), ro);
+    });
+    try {
+        out += b->loadSubUnit("drive", kv, err) ? "taken:" : "refused:";
+    } catch (const std::exception&) {
+        out += "THREW:";
+    }
+    setMediaResolver(openHostFile);
+    for (const auto& u : b->units()) out += " " + u.name + "=" + u.state;
+    return out;
+}
+
+} // namespace
+
+void test_subunit_values() {
+    SECTION("sub-unit tables: a value that passed the check means the same to the board");
+
+    // THE DOOR, FOR EVERY BOARD THERE IS AND WILL BE.
+    auto handed = [](const std::string& key, const std::string& text) {
+        TableRecorder b;
+        std::string   err;
+        return b.loadSubUnit("thing", {{key, text}}, err) ? b.got[0].second : "refused: " + err;
+    };
+    for (const char* t : {"11", "0xB", "$B", "00Bh", "0o13", "13q", "0b1011", "%1011", "#11", "1_1"})
+        CHECK(handed("count", t) == "11", (std::string("a count written ") + t).c_str());
+    for (const char* t : {"B", "0xB", "$B", "0Bh", "0o13", "%1011", "#11"})
+        CHECK(handed("at", t) == "0xB", (std::string("an address written ") + t).c_str());
+    for (const char* t : {"true", "True", "yes", "YES", "on", "On", "1"})
+        CHECK(handed("flag", t) == "true", (std::string("a flag set with ") + t).c_str());
+    for (const char* t : {"false", "False", "no", "NO", "off", "Off", "0"})
+        CHECK(handed("flag", t) == "false", (std::string("a flag cleared with ") + t).c_str());
+    CHECK(handed("path", "0x1 True.dsk") == "0x1 True.dsk", "text goes to the board as it was written");
+
+    // EVERY CARD WITH DRIVES, through the whole path.
+    for (const auto& t : boardTypes()) {
+        const auto tables = makeBoard(t.name)->subUnitTables();
+        if (std::find(tables.begin(), tables.end(), "drive") == tables.end()) continue;
+
+        const std::string one = driveTable(t.name, "2", {{"unit", "1"}, {"mount", "a.dsk"}});
+        for (const char* n : {"0x1", "$1", "01h", "0o1", "0b1", "%1", "#1", "0_1"}) {
+            const std::string got = driveTable(t.name, "2", {{"unit", n}, {"mount", "a.dsk"}});
+            CHECK(got == one, (t.name + ": `unit = " + n + "` is drive 1, not " + got).c_str());
+        }
+        for (const char* on : {"true", "True", "YES", "On", "1"}) {
+            const std::string got =
+                driveTable(t.name, "2", {{"unit", "0"}, {"mount", "a.dsk"}, {"writeprotect", on}});
+            CHECK(got.find("protected, ") == 0,
+                  (t.name + ": `writeprotect = " + on + "` protects the disk, not " + got).c_str());
+        }
+
+        // ONE DRIVE IS A RANGE OF 0..0, which the schema reads as "no limit" (core/value.h).
+        Clock       c;
+        std::string err;
+        auto        b = makeBoard(t.name);
+        b->attachClock(&c);
+        if (setProperty(*b, "drives", "1", err))
+            for (const char* n : {"1", "5", "99999999999", "-1"})
+                for (const KeyValues& rest : {KeyValues{}, KeyValues{{"mount", "a.dsk"}}}) {
+                    KeyValues kv = {{"unit", n}};
+                    kv.insert(kv.end(), rest.begin(), rest.end());
+                    const std::string got = driveTable(t.name, "1", kv);
+                    CHECK(got.find("refused:") == 0,
+                          (t.name + ": `unit = " + n + "` on a card with one drive: " + got).c_str());
+                }
+
+        // MOUNT AT THE MONITOR LOOKS THE NAME UP FIRST. The MCP tools do not.
+        std::string how;
+        try {
+            how = b->mount("drive99999999999", "a.dsk", false, err) ? "taken" : "refused";
+        } catch (const std::exception&) {
+            how = "THREW";
+        }
+        CHECK(how == "refused", (t.name + ": a drive number too long for an int: " + how).c_str());
+    }
+
+    // AND FROM A MACHINE FILE.
+    setMediaResolver([](const std::string& path, bool ro, std::string&) {
+        return std::make_unique<MemoryMedia>(path, std::vector<uint8_t>(337568, 0), ro);
+    });
+    Machine     m;
+    std::string err, how;
+    try {
+        how = loadTomlText("[machine]\nname = \"x\"\nbase = \"default\"\n[[board]]\nid = \"dsk0\"\n"
+                           "[[board.drive]]\nunit = $1\nmount = \"a.dsk\"\nreadonly = \"True\"\n",
+                           "t.toml", m, err)
+                  ? "loaded"
+                  : err;
+    } catch (const std::exception&) {
+        how = "THREW";
+    }
+    setMediaResolver(openHostFile);
+    CHECK(how == "loaded", ("`unit = $1` in a machine file: " + how).c_str());
+    if (Board* b = m.find("dsk0")) {
+        UnitDef d1;
+        CHECK(b->findUnit("drive1", d1) && d1.state == "a.dsk" && d1.readOnly,
+              "...puts the disk in drive 1, write-protected");
     }
 }
 
@@ -1077,6 +1683,150 @@ void test_toml_errors() {
                       "\n",
                       {"line 3: unterminated array"}),
           "a startup list that never closes is refused, at the line it opened");
+    CHECK(refusedWith(hdr + "startup = [\n  \"DIR [FULL]\",\n", {"line 3: unterminated array"}),
+          "...and a ] inside an entry does not close it");
+    CHECK(refusedWith(hdr + "startup = [RUN]\n", {"line 3: unexpected text"}),
+          "an entry with no quotes is refused, not dropped");
+    CHECK(refusedWith(hdr + "startup = [\n  \"RUN FF00\",\n  RUN,\n]\n", {"line 5: unexpected text"}),
+          "...at its own line, not the line the list opened");
+    CHECK(refusedWith(hdr + "startup = [\"RUN FF00\"] \"RUN\"\n", {"line 3: unexpected text"}),
+          "text after the closing ] is refused");
+    CHECK(refusedWith(hdr + "startup = [\n  \"RUN\",\n],\n", {"line 5: unexpected text"}),
+          "...and so is a comma there");
+    CHECK(refusedWith(hdr + "startup = [\"RUN\"]]\n", {"line 3: unexpected text"}),
+          "...and so is a second ]");
+    CHECK(refusedWith(hdr + "startup = [\"RUN]\n", {"line 3: unterminated string"}),
+          "an entry with no closing quote is refused");
+    CHECK(refusedWith(hdr + "startup = [\n  \"RUN,\n[[board]]\nid = \"cpu0\"\n",
+                      {"line 4: unterminated string"}),
+          "...at its own line, before the list can swallow the tables below it");
+    CHECK(refusedWith(hdr + "startup = [\n  'RUN,\n  'RUN',\n]\n", {"line 4: unterminated string"}),
+          "...in single quotes too");
+    CHECK(refusedWith(hdr + "startup = [\n  \"RUN\\\n  \",\n]\n", {"line 4: unterminated string"}),
+          "...and a backslash at the end of the line does not carry it to the next");
+    CHECK(refusedWith(hdr + "startup = [\n  \"LOAD \\nope\",\n  \"RUN\",\n]\n",
+                      {"line 4: unknown escape `\\n`"}),
+          "an unknown escape is refused at its own line, not at the line the list ends");
+
+    SECTION("the form of a value is checked: a list, one value, quotes (#1071)");
+
+    // `startup` with no brackets used to load as an empty list and run nothing.
+    for (const char* v : {"\"RUN FF00\"", "'RUN'", "RUN", "0"})
+        CHECK(refusedWith(hdr + "startup = " + v + "\n",
+                          {"t.toml: line 3: `startup` takes a list of commands"}),
+              "a startup that is not a list is refused");
+    // ...and a list for any other key was read as the text `[]`.
+    CHECK(refusedWith("[machine]\nname = [\"x\"]\n",
+                      {"line 2: 'name' takes one value -- only `startup` takes a list"}),
+          "a list for `name` is refused");
+    for (const char* k : {"id", "type", "port", "remove"})
+        CHECK(refusedWith(hdr + "[[board]]\n" + k + " = [\"x\"]\n", {"line 4:", "takes one value"}),
+              "...and for a [[board]] key");
+    CHECK(refusedWith(hdr + "[[board]]\nid = \"sio0\"\n[board.unit.a]\ntitle = [\"x\"]\n",
+                      {"line 6: 'title' takes one value"}),
+          "...and for a unit key");
+    CHECK(refusedWith(hdr + "[[board]]\nid = \"dsk0\"\n[[board.drive]]\nmount = [\n\"x\"]\n",
+                      {"line 6: 'mount' takes one value"}),
+          "...and for a sub-unit key, at the line the list opens");
+    CHECK(refusedWith(hdr + "Startup = [\"RUN\"]\n", {"line 3:", "did you mean 'startup'?"}),
+          "Startup with a list still gets the message about its case");
+    {
+        std::filesystem::remove("[]");
+        CHECK(refusedWith(hdr + "[console]\nlog = [\"x\"]\n", {"line 4: 'log' takes one value"}),
+              "a list for the console log is refused");
+        CHECK(!std::filesystem::exists("[]"), "...and no file named [] is made");
+    }
+
+    for (const char* k : {"name", "startup", "base"})
+        CHECK(refusedWith(std::string("[machine]\n") + k + " =  # a comment\n",
+                          {"line 2: no value after the `=`"}),
+              "a key with no value is refused");
+    CHECK(refusedWith(hdr + "[[board]]\nid = \"dsk0\"\n[[board.drive]]\nmount =\n",
+                      {"line 6: no value after the `=`"}),
+          "...in a sub-unit table too");
+
+    CHECK(refusedWith("[machine]\nname = \"abc # note\n", {"line 2: unterminated string"}),
+          "a value with no closing quote is refused");
+    CHECK(refusedWith("[machine]\nname = 'abc\n", {"line 2: unterminated string"}),
+          "...in single quotes too");
+    CHECK(refusedWith("[machine]\nname = \"\n", {"line 2: unterminated string"}),
+          "...and one quote alone");
+    for (const char* v : {"\"a\" b \"c\"", "\"\"\"abc\"\"\"", "'a' 'b'", "\"a\"b"})
+        CHECK(refusedWith(std::string("[machine]\nname = ") + v + "\n",
+                          {"line 2: unexpected text after the closing quote"}),
+              "text after the closing quote is refused");
+    CHECK(refusedWith("[machine]\nname = \"a\\\"b\"\n",
+                      {"line 2: unexpected text after the closing quote", "write '...'"}),
+          "...and an escaped quote is told the form that works");
+
+    CHECK(refusedWith(hdr + "startup = [\"REGS\" \"SHOW BUS\"]\n", {"line 3: a `,` is missing"}),
+          "two entries with no comma are refused");
+    CHECK(refusedWith(hdr + "startup = [\n  \"REGS\"\n  \"SHOW BUS\",\n]\n",
+                      {"line 5: a `,` is missing"}),
+          "...on two lines too, at the second entry");
+    for (const char* v : {"[,]", "[, \"REGS\"]", "[\"REGS\",, \"REGS\"]", "[\"REGS\",,]"})
+        CHECK(refusedWith(hdr + "startup = " + v + "\n", {"line 3: a `,` with no entry"}),
+              "a comma with no entry is refused");
+
+    CHECK(refusedWith("[machine]\nname = my_box\n", {"line 2: text needs quotes: name = \"my_box\""}),
+          "a name with no quotes is refused, and shown with its underscore");
+    CHECK(refusedWith("[machine]\nbase = default\n", {"line 2: text needs quotes: base = \"default\""}),
+          "...and a base");
+    CHECK(refusedWith("[machine]\nname = a\"b\n", {"text needs quotes: name = 'a\"b'"}),
+          "...and text with a \" in it is shown in single quotes");
+    CHECK(refusedWith(hdr + "[[board]]\nid = sio0\n", {"line 4: text needs quotes: id = \"sio0\""}),
+          "...and an id");
+    CHECK(refusedWith(hdr + "[[board]]\nid = \"z\"\ntype = z80\n",
+                      {"line 5: text needs quotes: type = \"z80\""}),
+          "...and a type");
+    CHECK(refusedWith(hdr + "[[board]]\nid = \"sio0\"\n[board.unit.a]\nconnect = null\n",
+                      {"line 6: [board.unit.a] on sio0: text needs quotes: connect = \"null\""}),
+          "...and a unit's text");
+    CHECK(refusedWith(hdr + "[[board]]\nid = \"dsk0\"\n[[board.drive]]\nunit = 0\nmount = my_disk.dsk\n",
+                      {"line 7: dsk0: text needs quotes: mount = \"my_disk.dsk\""}),
+          "...and a sub-unit's");
+    CHECK(refusedWith(hdr + "[console]\nbase = octal\n",
+                      {"line 4: [console]: text needs quotes: base = \"octal\""}),
+          "...and a choice in [console]");
+    CHECK(refusedWith(hdr + "[terminal]\nbsdel = bs\n", {"line 4: [terminal]: text needs quotes"}),
+          "...and in [terminal]");
+
+    {
+        // What must stay legal.
+        auto loads = [](const std::string& text, Machine& m) {
+            std::string err;
+            bool        ok = loadTomlText(text, "t.toml", m, err);
+            if (!ok) std::printf("      %s\n", err.c_str());
+            return ok;
+        };
+        Machine a, b, c, d, f, g;
+        CHECK(loads(hdr + "startup = []\nname = \"\"\n", a) && a.startup.empty() && a.name.empty(),
+              "an empty list and an empty string are values");
+        CHECK(loads(hdr + "startup = [\n  \"REGS\"\n  , \"SHOW BUS\", # last\n]\n", b) &&
+                  b.startup.size() == 2,
+              "a comma on the next line, and one after the last entry");
+        CHECK(loads("\xEF\xBB\xBF[machine]\nname = \"my_disk\"  # note\n", c) && c.name == "my_disk",
+              "a byte-order mark is skipped, and quoted text keeps its underscore");
+        CHECK(loads("[machine]\nname = \"C:\\disks\\\" # it's a \"note\"\n", d) &&
+                  d.name == "C:\\disks\\",
+              "a path that ends in a backslash ends at its quote, with a comment after it");
+        CHECK(loads("[[board]]\ntype = 8080\nid = \"cpu0\"\nclock_hz = 2_000_000\n"
+                    "[[board]]\ntype = \"2sio\"\nid = \"sio0\"\nport = B0\n"
+                    "[board.unit.a]\nbaud = 9_600\ntitle = 1\n"
+                    "[[board]]\ntype = \"memory\"\nid = \"mem0\"\n"
+                    "[[board.region]]\ntype = \"ram\"\nat = FF00\nsize = 256\n"
+                    "[display]\nfocus = off\n",
+                    f),
+              "numbers, hex and booleans need no quotes, in a text setting too");
+        CHECK(loads("[[board]]\ntype = \"ss1\"\nid = \"ss1\"\nmath = 9511a\n", g),
+              "nor does a choice that starts with a digit");
+        Machine n;
+        CHECK(loads("[machine]\nname = 1_000\n", n) && n.name == "1000",
+              "an underscore in a number is a digit separator, in a text setting too");
+        Machine h;
+        CHECK(loads("[[board]]\ntype = \"polycpu\"\nid = \"cpu0\"\nbase = E000\n", h),
+              "nor does a choice that is hex");
+    }
 
     SECTION("every loader error carries the line of the key or the table at fault");
 
@@ -1170,5 +1920,12 @@ void test_toml_errors() {
     e = loadErr("d.toml");
     CHECK(count(e, "line 3:") == 2 && e.find("c.toml: line 3: base: cannot open") != std::string::npos,
           "a base that cannot be opened still shows each level on the way to it");
+
+    std::ofstream(dir / "bad.toml") << "[machine]\nname = my_box\n";
+    put("e.toml", "bad.toml");
+    e = loadErr("e.toml");
+    CHECK(e.find("e.toml: line 3: ") != std::string::npos &&
+              e.find("bad.toml: line 2: text needs quotes") != std::string::npos,
+          "a value in the wrong form in a base names both files, each with its line");
     fs::remove_all(dir, ec);
 }

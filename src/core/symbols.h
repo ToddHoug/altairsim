@@ -12,19 +12,31 @@
 //
 // TWO FORMATS, and the difference is load-bearing:
 //
-//   .PRN  an assembler LISTING (CP/M ASM, Microsoft M80, DR MAC -- one geometry).
-//         It marks an EQU with '=' in column 7, so it can tell a program LABEL from a
-//         constant, and only labels feed the reverse (address->name) map.
+//   .PRN  an assembler LISTING, in one of two geometries. CP/M ASM and DR MAC put the
+//         address in columns 2-5 and the source at column 17, and mark a constant in
+//         column 7 ('=' for an EQU, '#' for a MAC SET). Microsoft M80 starts with a
+//         MACRO-80 page header, puts the address in columns 3-6 and the source at column
+//         33, and marks no constant, so its assignment is read from the source field.
+//         A listing can tell a program LABEL from a constant, and only labels feed the
+//         reverse (address->name) map.
 //   .SYM  the classic CP/M symbol file. A flat, alphabetical list of `HHHH NAME` pairs
 //         with NO label/EQU distinction, so it feeds name->value only. DR MAC/RMAC write
 //         it (every symbol); Microsoft L80 also writes one, but only with `/N/Y` and only
 //         the GLOBALS -- `FOO/N/Y/E` -> FOO.COM + FOO.SYM. (L80's `/M` prints a map to the
 //         console instead; that is not a file. Verified against the L80 manual 2026-07-17.)
+//         DR LINK writes one with no switches, also only the globals.
+//
+// A LABEL ALONE ON ITS LINE has no address in an ASM or MAC listing, and a label in a block that
+// a false IF skips looks the same. loadPrn takes the address from the lines around it, and only
+// when they prove it. LoadStats::unplaced names the labels that they do not settle.
 //
 // ABSOLUTE ADDRESSES ONLY. A relocatable M80 listing marks its addresses with a
-// trailing apostrophe; loadPrn REFUSES such a file and names the line, because a
+// trailing apostrophe; loadPrn REFUSES a file that defines a name at such an address and
+// names the line, because a
 // module-relative address referenced as if it were absolute is a silent wrong answer
-// (Patrick, 2026-07-17). A .SYM is written after linking and is absolute already.
+// (Patrick, 2026-07-17). A .SYM has no such mark and is not checked: MAC's, LINK's and
+// L80's are absolute. RMAC writes its .PRN and its .SYM before the link and marks neither,
+// and its .PRN lines look the same as an absolute MAC listing, so both are accepted.
 
 #include <cstdint>
 #include <map>
@@ -38,6 +50,7 @@ struct SymbolTable {
     struct Sym {
         uint32_t value = 0;
         bool isAddr = false;    // a program label (feeds byAddr); false for an EQU
+        bool isConst = false;   // a listing SAID it is a constant. Both false: a .SYM name
         std::string source;     // the file it came from -- SHOW SYMBOLS names it
     };
 
@@ -75,9 +88,10 @@ struct SymbolTable {
     std::string operandName(uint32_t value) const;
 
     // Merge one symbol, maintaining byAddr and counting a redefinition. `isAddr` decides
-    // whether it also enters the reverse map. Not usually called directly -- loadPrn/loadSym do.
+    // whether it also enters the reverse map; `isConst` is for a listing's EQU or SET. Not
+    // usually called directly -- loadPrn/loadSym do.
     struct LoadStats;
-    void put(const std::string& name, uint32_t value, bool isAddr,
+    void put(const std::string& name, uint32_t value, bool isAddr, bool isConst,
              const std::string& source, LoadStats& st);
 
     // What a load did, for the one-line operator summary.
@@ -85,17 +99,19 @@ struct SymbolTable {
         int added = 0;
         int redefined = 0;
         std::vector<std::string> redefinedNames;   // the first few, for the message
+        std::vector<std::string> unplaced;         // labels whose address the listing does not show
     };
 };
 
-// True if this looks like a CP/M .SYM (`HHHH NAME` at column 1) rather than a .PRN
-// listing (address at column 2, source at column 17). Backs autodetect when the
+// True if the first non-empty line has a hex digit at column 1, as in a CP/M .SYM
+// (`HHHH NAME`); any other file is taken for a .PRN listing. Backs autodetect when the
 // extension does not decide; the SYMBOLS command tries the extension first.
 bool looksLikeSym(std::span<const uint8_t> data);
 
 // Merge an assembler LISTING into `t`. `source` is the name SHOW SYMBOLS prints.
-// `replace` clears the table first. Returns false and fills `err` (naming the line)
-// ONLY on a hard format error -- a relocatable address. A listing this parser does not
+// `replace` drops what `t` held; without it the listing merges in. Returns false and
+// fills `err` (naming the line) ONLY on a hard format error -- a relocatable address --
+// and then `t` is exactly as it was, `replace` or not. A listing this parser does not
 // recognise simply yields no symbols (st.added == 0); the caller says so out loud, it
 // is not an error.
 bool loadPrn(std::span<const uint8_t> text, const std::string& source,

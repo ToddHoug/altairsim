@@ -6,18 +6,23 @@
 #include "core/crc32.h"
 #include "core/debug.h"
 #include "core/hex.h"
+#include "core/paths.h"
 #include "core/roms.h"
 #include "core/version.h"
 #include "cpu/cpu.h"
+#include "host/diskfaults.h"
 #include "host/console.h"
+#include "host/display.h"
 #include "host/endpoint.h"
 #include "host/filter.h"
 #include "host/mirror_stream.h"
 #include "host/tee_stream.h"
 #include "host/stream.h"
 #include "isa/isa.h"
+#include "platform/localtime.h"
 #include "util/json.h"
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -39,6 +44,12 @@ Json strSchema(const char* desc) {
     p["type"] = Json("string");
     p["description"] = Json(desc);
     return p;
+}
+// A `path` argument, with the one rule for where it starts.
+Json pathSchema(const char* desc) {
+    return strSchema((std::string(desc) + ". A relative path starts from the folder of the "
+                      "machine's .toml, as in a monitor command. For a built-in machine it "
+                      "starts from the folder that the server was started in.").c_str());
 }
 Json intSchema(const char* desc) {
     Json p = Json::obj();
@@ -116,7 +127,9 @@ Json toolList() {
                    Json::obj(), {}));
     list.push(tool("bus_io", "The I/O decode map.", Json::obj(), {}));
     list.push(tool("bus_contention",
-                   "Every address two boards BOTH actually drive. A PHANTOM* overlay is not "
+                   "Every address and every I/O port that two boards BOTH actually drive. A memory "
+                   "entry has addr and a cycle of read or write; a port entry has port and a cycle "
+                   "of in or out. A PHANTOM* overlay is not "
                    "contention and does not appear here -- the shadowed board switches itself "
                    "off, so only one board answers.",
                    Json::obj(), {}));
@@ -148,7 +161,7 @@ Json toolList() {
     }
     {
         Json p = Json::obj();
-        p["path"] = strSchema("Path to an Intel HEX or flat binary file");
+        p["path"] = pathSchema("Path to an Intel HEX or flat binary file");
         p["at"] = intSchema("Load address. Required for a flat binary; a HEX file places itself, "
                             "and giving `at` anyway relocates it so its FIRST data record lands "
                             "here (wrapping modulo 64K)");
@@ -176,7 +189,9 @@ Json toolList() {
                                     "(raw bytes; add a trailing \\r to submit a CP/M line). "
                                     "Control bytes go through untouched -- write one as the JSON "
                                     "escape it is: \\u0003 is ^C, \\u001a is ^Z, \\u001b is ESC. "
-                                    "\\x03 is NOT JSON and arrives as the characters x03.");
+                                    "\\x03 is NOT JSON and arrives as the characters x03. "
+                                    "Each character from \\u0000 to \\u00ff is one byte "
+                                    "(\\u00f0 is F0); a character above \\u00ff is refused.");
         p["until"]      = strSchema("Optional: stop as soon as this substring appears in the "
                                     "output (e.g. a prompt like \"A0>\").");
         p["timeout_ms"] = intSchema("Wall-clock ceiling for this call in ms (default 2000, max "
@@ -225,7 +240,8 @@ Json toolList() {
                        "other tool still works: each is served between two slices of the guest, "
                        "with the guest paused while it runs. Console output collects until "
                        "`recv` takes it. `SET cpu0 clock_hz=N` paces the guest to that crystal; "
-                       "at a prompt the server naps, as RUN does. Ends on `stop`, a HLT, a "
+                       "without it the guest runs flat out, and at a prompt the server naps, "
+                       "as RUN does. Ends on `stop`, a HLT, a "
                        "breakpoint, SET BUS UNCLAIMED=HALT, a BREAK TAPE STOP or a SIGINT -- "
                        "never on a timeout and never because the guest is idle. `status` says "
                        "whether it is still running and, if not, why it stopped. `run` and "
@@ -245,7 +261,9 @@ Json toolList() {
                               "`start` left it running, when it reads them itself. Control "
                               "bytes go through untouched -- write one as the JSON escape it is: "
                               "\\u0003 is ^C, \\u001a is ^Z, \\u001b is ESC. \\x03 is NOT JSON "
-                              "and arrives as the characters x03.");
+                              "and arrives as the characters x03. Each character from "
+                              "\\u0000 to \\u00ff is one byte (\\u00f0 is F0); a character "
+                              "above \\u00ff is refused.");
         list.push(tool("send", "Type at the guest console without running it.", p, {"text"}));
     }
     list.push(tool("recv",
@@ -323,7 +341,7 @@ Json toolList() {
     }
     {
         Json p = Json::obj();
-        p["path"]   = strSchema("Where to write the file.");
+        p["path"]   = pathSchema("Where to write the file");
         p["lo"]     = intSchema("First address to save.");
         p["hi"]     = intSchema("Last address (inclusive).");
         p["format"] = strSchema("BIN or HEX. Defaults to the filename (.hex -> HEX, else BIN). "
@@ -350,7 +368,7 @@ Json toolList() {
     }
     {
         Json p = Json::obj();
-        p["path"] = strSchema("Where to write the snapshot.");
+        p["path"] = pathSchema("Where to write the snapshot");
         list.push(tool("snapshot",
                        "Write the whole machine's STATE to a file: CPU registers and hidden "
                        "micro-state, the clock's time, and every board's serialized state. It is "
@@ -360,7 +378,7 @@ Json toolList() {
     }
     {
         Json p = Json::obj();
-        p["path"] = strSchema("The snapshot file to read back.");
+        p["path"] = pathSchema("The snapshot file to read back");
         list.push(tool("restore",
                        "Restore machine state from a snapshot. Refuses a snapshot whose topology "
                        "does not match this machine, with the reason.",
@@ -386,7 +404,7 @@ Json toolList() {
         Json p = Json::obj();
         p["id"]             = strSchema("Board id, e.g. dsk.");
         p["unit"]           = strSchema("Which unit on the board (its drive/socket name).");
-        p["path"]           = strSchema("Host path to the image or file to mount.");
+        p["path"]           = pathSchema("Host path to the image or file to mount");
         p["write_protect"]  = boolSchema("Mount read-only (a write-protect tab / a ROM socket).");
         p["create"]         = boolSchema("Create an empty file first if it does not exist -- for "
                                          "a blank disk you are about to FORMAT, or a fresh tape.");
@@ -397,6 +415,41 @@ Json toolList() {
                        "Mount a host file into a board's unit (a disk into a drive, a tape into a "
                        "deck, an image into a ROM socket). The board decides what it can take.",
                        p, {"id", "unit", "path"}));
+    }
+    // BAD SECTORS (#966): the FAULT command, with JSON back, so a test can check the hits.
+    {
+        Json p = Json::obj();
+        p["id"]    = strSchema("Board id of the disk controller, e.g. fdc0.");
+        p["unit"]  = strSchema("The drive, e.g. drive0. A disk must be mounted in it.");
+        p["fault"] = strSchema("<track>/<head>/<sector> <kind> [count=N]. Use * for any track, head "
+                               "or sector; the sector is the number the guest asks for. Kind: data "
+                               "(a data CRC error; the data still arrives), id (an ID CRC error), "
+                               "missing (no ID field), write (the drive will not write it). No count "
+                               "is a hard fault; count=N fails N times, then the sector is good. A "
+                               "fault with the same address and kind is replaced.");
+        list.push(tool("disk_fault_add",
+                       "Make a sector of a mounted disk bad, to test a guest driver's retry code. "
+                       "The image file does not change. The faults are lost at unmount.",
+                       p, {"id", "unit", "fault"}));
+    }
+    {
+        Json p = Json::obj();
+        p["id"]   = strSchema("Only this board. Leave it out for every drive in the machine.");
+        p["unit"] = strSchema("Only this drive of `id`.");
+        list.push(tool("disk_fault_list",
+                       "The bad sectors of the mounted disks: each fault, its hits (the times it "
+                       "failed a command) and, for a count fault, how many failures are left.",
+                       p, {}));
+    }
+    {
+        Json p = Json::obj();
+        p["id"]    = strSchema("Board id of the disk controller.");
+        p["unit"]  = strSchema("The drive.");
+        p["fault"] = strSchema("<track>/<head>/<sector> [<kind>]: the address as it was added. No "
+                               "kind removes every kind at that address.");
+        p["all"]   = boolSchema("Remove every fault of the drive.");
+        list.push(tool("disk_fault_clear", "Remove bad sectors from a mounted disk. Give `fault` or `all`.",
+                       p, {"id", "unit"}));
     }
     {
         Json p = Json::obj();
@@ -661,6 +714,8 @@ const char* stopReasonName(StopReason w) {
     case StopReason::StepTarget:   return "step-target";
     case StopReason::Unclaimed:    return "unclaimed";
     case StopReason::TapeStop:     return "tape-stop";
+    case StopReason::Matched:      return "match";    // the run tool's own words for these two
+    case StopReason::Timeout:      return "timeout";
     }
     return "?";
 }
@@ -773,6 +828,8 @@ struct FreeRun {
     clk::time_point nextSlice{};
     clk::time_point idleSince{};     // when this unbroken quiet began; unset = busy
     bool            servedSinceSlice = false;  // fairness: see runMcp
+    // `achieved_hz` (#903), counted from `tStates` for the same reason pacing is.
+    AchievedHzMeter meter;
 
     void rebase(clk::time_point wallNow, long long hz) {
         baseW     = wallNow;
@@ -805,6 +862,13 @@ struct McpSession {
     // tap is outside the mirror and inside the console filter, so the file holds what a
     // terminal would show. Set once at startup, read by console().
     std::string log;
+    // `--tool-log SINK` (issue #672): each tool call and its result, as text, for a person
+    // who watches. A text file (`null|FILE?fmt=text&append`) or a watch-only mirror
+    // (`null|pty?ro`, `null|socket:PORT?ro`, `null|serial:DEV?ro`) -- the resolver's own
+    // streams over a NullStream, so no sink code of its own. Owned by the session, not by
+    // the machine: a CONFIG LOAD does not rebuild it. Worker thread only. Null = off.
+    std::unique_ptr<ByteStream> toolLog;
+    bool                        toolLogCrlf = false;  // a mirror sink is a raw terminal
 
     // #490: guards `status` below. Every read/write is a whole-struct copy under this
     // lock -- see RunSnapshot's own comment for why individual atomics are not enough
@@ -868,19 +932,11 @@ Json statusResult(McpSession& sess, std::mutex& queueMu, const bool& haveCurrent
 // The scripted line the interactive tools drive -- reached THROUGH whatever wraps it.
 // Bare, the unit's stream IS the ScriptedStream; the console binding wraps it in the
 // console's transform FilterStream (always), under --log a TeeStream and under --mirror a
-// MirrorStream, so the stack is Filter -> [Tee ->] [Mirror ->] Scripted. Peel any of those decorators to reach the
-// ScriptedStream the guest ultimately talks to, which is the one we feed()/out().
-ScriptedStream* asScripted(ByteStream* s) {
-    while (s) {
-        if (auto* ss = dynamic_cast<ScriptedStream*>(s)) return ss;
-        if (auto* f = dynamic_cast<FilterStream*>(s)) { s = f->inner(); continue; }
-        if (auto* mir = dynamic_cast<MirrorStream*>(s)) { s = mir->inner(); continue; }
-        if (auto* sh = dynamic_cast<SharedStream*>(s)) { s = sh->inner(); continue; }
-        if (auto* tee = dynamic_cast<TeeStream*>(s)) { s = tee->inner(); continue; }
-        return nullptr;
-    }
-    return nullptr;
-}
+// MirrorStream, so the stack is Filter -> [Tee ->] [Mirror ->] Scripted. A unit with its own
+// tap has that around all of it, with the ConsoleRef between (Tee -> ConsoleRef -> Filter ...).
+// findStream() goes through all of them to the ScriptedStream the guest ultimately talks to,
+// which is the one we feed()/out().
+ScriptedStream* asScripted(ByteStream* s) { return findStream<ScriptedStream>(s); }
 
 // Does any serial unit's line still reach `ss`? False once CONFIG LOAD has replaced the
 // boards, or once every unit that held the console line has been re-wired.
@@ -910,13 +966,16 @@ bool holdsLine(Machine& m, const McpSession& s, Board& b, const std::string& uni
 
 // Take the console for b:unit with the --mcp answer to who holds it -- for CONNECT (the
 // monitor tool sets it as the taker) and for console(), which the connect tool calls.
-std::vector<std::string> takeLine(Machine& m, McpSession& s, Board* b, const std::string& unit) {
+// `had` is the line that b:unit was on before it was connected (Monitor::ConsoleTaker).
+std::vector<std::string> takeLine(Machine& m, McpSession& s, Board* b, const std::string& unit,
+                                  const ScriptedStream* had) {
     ScriptedStream* own = s.line ? asScripted(s.line.get()) : nullptr;
     const bool      held = own && anyUnitReaches(m, own);
     auto taken = takeConsole(m, b, unit, [&](Board& ob, const std::string& ou) {
         return holdsLine(m, s, ob, ou);
     });
-    if (held && !anyUnitReaches(m, own)) s.handover = true;
+    // The line lost its holder to this take, or the holder itself connected again.
+    if (own && (had == own || (held && !anyUnitReaches(m, own)))) s.handover = true;
     return taken;
 }
 
@@ -942,17 +1001,27 @@ ScriptedStream* console(Machine& m, McpSession& s, std::string& err) {
     // The units newly wired to `console`, gathered first: taking the console re-wires units,
     // and no unit list is walked while it changes. More than one only at startup; the last
     // one then holds the console, as a run of CONNECTs would leave it.
-    std::vector<std::pair<Board*, std::string>> arrivals;
+    //
+    // A unit with a tap (`console|FILE`) keeps its own stream, so it still says `console|...`
+    // once it has the line. It is an arrival only until it does.
+    struct Arrival {
+        Board*      board;
+        std::string unit;
+        bool        tapped;
+    };
+    std::vector<Arrival> arrivals;
+    ScriptedStream*      own = s.line ? asScripted(s.line.get()) : nullptr;
     for (const auto& b : m.boards())
         for (const auto& u : b->units())
-            if (u.kind == UnitKind::Serial && u.state == "console")
-                arrivals.emplace_back(b.get(), u.name);
+            if (u.kind == UnitKind::Serial && endpointIsConsole(u.state) &&
+                !(own && asScripted(b->unitStream(u.name)) == own))
+                arrivals.push_back({b.get(), u.name, u.state != "console"});
 
     // The line that is the console now, if any unit still reaches it: the session's line, or
     // (see the fallback below) a bare line one board owns.
     ScriptedStream* ss = nullptr;
     if (s.line) {
-        ss = asScripted(s.line.get());
+        ss = own;
         // Kept when a take moved it and its new holder is arriving (handover, above).
         if (!anyUnitReaches(m, ss) && !(handover && !arrivals.empty())) {
             ss = nullptr;
@@ -978,9 +1047,9 @@ ScriptedStream* console(Machine& m, McpSession& s, std::string& err) {
     if (!s.log.empty()) baseSpec += "|" + s.log + "?fmt=text&append";
 
     if (!arrivals.empty()) {
-        auto [b, unit] = arrivals.back();
+        auto [b, unit, tapped] = arrivals.back();
         // Take the console from the unit that holds it, and from every other arrival.
-        for (auto& t : takeLine(m, s, b, unit)) s.taken.push_back(std::move(t));
+        for (auto& t : takeLine(m, s, b, unit, nullptr)) s.taken.push_back(std::move(t));
         s.handover = false;  // the line is kept below, as the handover asks
         if (!s.line) ss = nullptr;  // a board's own bare line went with its unit
         s.conBoard.clear();
@@ -1010,7 +1079,15 @@ ScriptedStream* console(Machine& m, McpSession& s, std::string& err) {
         // copying them, so a SET CONSOLE made mid-session reaches the guest (issue #529).
         auto filt = std::make_unique<FilterStream>(std::make_unique<SharedStream>(s.line));
         filt->follow(Console::instance().filter());
-        if (b->connectStream(unit, std::move(filt), err)) {
+        // A tap stays where the operator put it, around the unit's ConsoleRef. The line goes
+        // in under it, as the stand-in for the host console (host/console.h, issue #1098).
+        // Opening the tap again on a line of ours would start its file over, and a `pty`
+        // would get a new name after CONNECT had printed the old one.
+        ConsoleRef* ref = tapped ? findStream<ConsoleRef>(b->unitStream(unit)) : nullptr;
+        if (ref) {
+            ref->standIn(std::move(filt));
+            ss = asScripted(s.line.get());
+        } else if (b->connectStream(unit, std::move(filt), err)) {
             ss = asScripted(s.line.get());
         } else {
             // A board not taught the seam refuses. Fall back to a bare line of its own --
@@ -1022,9 +1099,34 @@ ScriptedStream* console(Machine& m, McpSession& s, std::string& err) {
         s.conBoard = b->id;
         s.conUnit  = unit;
     }
-    if (ss) return ss;
+    if (ss) {
+        // `SET CONSOLE log=`: the guest's output goes to this line and never to the screen,
+        // so the log takes its copy here (issue #1096). It is the innermost stream, past the
+        // console's transforms, so the file holds what a terminal would show. Flushed at
+        // once, as --log is: the file is read while the session runs.
+        ss->onWrite([](const uint8_t* buf, size_t n) {
+            Console::instance().logOutput(buf, n);
+            Console::instance().flushLog();
+        });
+        return ss;
+    }
     err = "no console line: CONNECT a serial unit to 'console' to give it the console line.";
     return nullptr;
+}
+
+// A tool just connected a unit (`connect`, or `board_set` of a board's own `connect`). A unit
+// wired to the console takes it now, as after a monitor command -- left alone, it writes guest
+// output onto our stdout (issues #756, #759, #1100). `had` is the line the unit was on before:
+// the holder, connected to the console again, keeps its line, as with CONNECT. Returns the
+// "console taken from" lines, each with a newline before it, for the end of the tool's text.
+std::string afterConnect(Machine& m, McpSession& s, bool toConsole, const ScriptedStream* had) {
+    if (toConsole && s.line && asScripted(s.line.get()) == had) s.handover = true;
+    std::string conErr;
+    console(m, s, conErr);
+    std::string text;
+    for (const auto& t : s.taken) text += "\n" + t;
+    s.taken.clear();
+    return text;
 }
 
 // One slice of the guest, in instructions -- for `run` and for the free run alike.
@@ -1047,6 +1149,46 @@ bool sliceStops(StopReason w) {
     default:
         return false;
     }
+}
+
+// Console text to the bytes the guest reads (#985). A JSON string arrives as UTF-8, so
+// "ð" is C3 B0 here -- but a console line carries bytes, and the output side already
+// writes a guest byte F0 as ð. So each character up to U+00FF is that one byte. A
+// character above U+00FF is no byte at all and is refused. A byte that is not part of a
+// valid UTF-8 sequence goes through as itself (#1055). Half of a surrogate pair is the
+// exception: the parser hands a lone \ud83d over as ED A0 BD, and it is refused by name.
+bool consoleBytes(const std::string& s, std::string& out, std::string& err) {
+    out.clear();
+    const size_t n = s.size();
+    for (size_t i = 0; i < n;) {
+        const unsigned char c   = (unsigned char)s[i];
+        const size_t        len = utf8Length(s, i, /*surrogates=*/true);
+        if (len == 0) {
+            out += (char)c;
+            ++i;
+            continue;
+        }
+        unsigned long cp = c & (0x7Fu >> len);
+        for (size_t k = 1; k < len; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 0x3F);
+        if (cp > 0xFF) {
+            char b[160];
+            std::snprintf(b, sizeof b,
+                          "character %zu is U+%04lX, which is not one byte: a console "
+                          "character is \\u0000 to \\u00ff, one byte each",
+                          out.size() + 1, cp);
+            err = b;
+            return false;
+        }
+        out += (char)cp;
+        i += len;
+    }
+    return true;
+}
+
+// Where a tool's `path` argument is: beside the machine, as a path in a monitor command is
+// (Monitor::resolveInput), so `mem_load` finds the file that SAVE wrote (issue #1097).
+std::string hostPath(const Machine& m, const std::string& path) {
+    return resolveFrom(m.dir, expandUser(path));
 }
 
 // A HALTED PROCESSOR (#770), as the monitor's RUN and STEP treat it: `from` would move a
@@ -1082,6 +1224,7 @@ void publishFree(Machine& m, McpSession& sess) {
 }
 
 void endFreeRun(Machine& m, McpSession& sess, const std::string& why) {
+    sess.free.meter.finish(m.cpuCard(), sess.free.tStates, FreeRun::clk::now());
     sess.free.running = false;
     sess.free.stopped = why;
     publishFree(m, sess);
@@ -1090,6 +1233,49 @@ void endFreeRun(Machine& m, McpSession& sess, const std::string& why) {
 // Console output the free run holds for `recv`. A guest nobody reads -- a server logging
 // every request for hours -- would otherwise grow it without end.
 constexpr size_t kMaxHeldOutput = 1 << 20;
+
+// THE VIDEO WINDOW'S HOST TURN UNDER --mcp. The monitor drains the window's events once a RUN
+// slice and on every idle tick of its prompt (cli/monitor.cpp); this server had neither, so a
+// window a board opened was never serviced at all. The compositor's liveness ping went
+// unanswered (the window "is not responding") and its close box was queued and never read, so
+// the window stayed on the screen for the life of the process -- which, for an MCP server, is
+// the life of the client's whole session, long after the work in it was done.
+//
+// Under --mcp the display is never told the guest runs (the client owns run control, and there
+// is no prompt to hand the keyboard back to), so a close box always flags its window, and the
+// window is torn down here, at once, running or not. As at the monitor prompt, the window then
+// stays shut, even if its board draws, until the next run: each run, start and step calls
+// reopenWindows() first. DISPLAY CLOSE does the same for every window. Main thread only, like
+// every SDL call: this is the loop that runs the machine, never the reader thread.
+void serviceWindows() {
+    Display* d = Monitor::display();
+    if (!d || !d->isWindowed()) return;
+    d->pollEvents();
+    if (d->takeQuitRequest()) d->closeWindow();
+}
+
+// The guest is about to run: the windows closed by a close box or by DISPLAY CLOSE open again
+// on their board's next frame (host/display.h, reopenClosed).
+void reopenWindows() {
+    if (Display* d = Monitor::display()) d->reopenClosed();
+}
+
+// How often an idle server wakes to service an open window: often enough that the compositor
+// never calls it hung and a close box answers at once, rare enough to cost nothing.
+constexpr auto kWindowTick = std::chrono::milliseconds(50);
+
+// A `step` with a large count services the window once every this many instructions, so a
+// long step does not leave it unanswered.
+constexpr uint64_t kStepService = 4096;
+
+// Whether an idle server must wake to service the display: a window is up, or one was just
+// destroyed and the host's event loop must still turn to take it off the screen (macOS).
+bool windowsNeedService() {
+    Display* d = Monitor::display();
+    return d && d->needsService();
+}
+
+std::atomic<uint64_t> g_freeRunNaps{0};  // see freeRunNaps()
 
 // #602: ONE SLICE OF THE FREE RUN, run by runMcp's worker when no request is waiting. The
 // stop rules are `run`'s (sliceStops); the pacing and the idle nap are the monitor RUN's
@@ -1119,17 +1305,25 @@ void freeRunSlice(Machine& m, McpSession& sess) {
     ScriptedStream* con          = console(m, sess, err);  // null on a machine with none
     const uint64_t  rxBefore     = m.rxBytes();
     const size_t    outBefore    = con ? con->out().size() : 0;
-    const uint64_t  hungryBefore = con ? con->hungry() : 0;
+    // Every line's counts, as in runMachine (#948): a console on a socket, or a guest waiting
+    // on a line other than the console, waits as one on the scripted console does.
+    const Machine::LineActivity linesBefore = m.lineActivity();
 
     RunResult r = m.debug.run(kSliceSteps, false);  // keep a pending stop -- see `run`
     m.pump();
+    serviceWindows();
     f.steps += r.steps;
     f.tStates += r.tStates;
     f.sinceBase += r.tStates;
+    // Looked up each slice: a request served between two slices may have replaced the machine.
+    f.meter.sample(m.cpuCard(), f.tStates, clk::now());
 
     // What this slice did, taken BEFORE the held output is trimmed below.
-    const SliceWork work{r.steps, con ? con->out().size() - outBefore : 0,
-                         m.rxBytes() - rxBefore, con ? con->hungry() - hungryBefore : 0};
+    const Machine::LineActivity lines = m.lineActivity();
+    const SliceWork work{r.steps,
+                         (con ? con->out().size() - outBefore : 0) +
+                             (lines.txBytes - linesBefore.txBytes),
+                         m.rxBytes() - rxBefore, lines.emptyPolls - linesBefore.emptyPolls};
     if (con) f.dropped += con->trimOut(kMaxHeldOutput);
 
     if (sliceStops(r.why)) {
@@ -1143,7 +1337,7 @@ void freeRunSlice(Machine& m, McpSession& sess) {
     const auto now = clk::now();
 
     // THE IDLE NAP -- runMachine's rule (monitor.cpp): a guest that said nothing, received
-    // nothing and kept finding the console empty is at a prompt. Once that has lasted
+    // nothing and kept finding a line empty is at a prompt. Once that has lasted
     // kIdleWarmup, wait kIdleNap before the next slice, so a free-running guest at A> does
     // not hold a whole core. The wait ends early for a request, and a typed key is read
     // within one nap.
@@ -1156,13 +1350,16 @@ void freeRunSlice(Machine& m, McpSession& sess) {
     static constexpr uint64_t kIdleRatio  = 32;
     static constexpr auto     kIdleWarmup = std::chrono::milliseconds(20);
     static constexpr auto     kIdleNap    = std::chrono::milliseconds(4);
-    const bool idling = m.clock.free() && m.clock.idle() && con && con->drained() &&
+    // Typed input the guest has not read yet means it is not idle. A machine with no scripted
+    // console (its console on a socket or a serial port) naps on the lines alone (#948).
+    const bool idling = m.clock.free() && m.clock.idle() && (!con || con->drained()) &&
                         guestIsWaiting(work, kIdleRatio);
     if (!idling) {
         f.idleSince = clk::time_point{};
     } else if (f.idleSince == clk::time_point{}) {
         f.idleSince = now;
     } else if (now - f.idleSince >= kIdleWarmup) {
+        ++g_freeRunNaps;
         f.nextSlice = now + kIdleNap;
         return;
     }
@@ -1252,6 +1449,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         std::string err;
         Board* b = m.add(args.at("type").str(), args.at("id").str(), err);
         if (!b) return textResult(err, true);
+        b->setConfigDir(m.dir);
         return dataResult(boardJson(b), b->id + ": " + b->type() + " added");
     }
 
@@ -1259,11 +1457,18 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         Board* b = m.find(args.at("id").str());
         if (!b) return textResult("no board '" + args.at("id").str() + "'", true);
         std::string err;
-        if (!setProperty(*b, args.at("key").str(), args.at("value").str(), err))
-            return textResult(err, true);
-        return dataResult(propsJson(b), b->id + ": " + args.at("key").str() + "=" +
-                                            storedText(b->properties(), args.at("key").str(),
-                                                       args.at("value").str()));
+        // A path is rooted and its `~` expanded as in a typed SET.
+        b->setConfigDir(m.dir);
+        const std::string value =
+            expandTyped(b->properties(), args.at("key").str(), args.at("value").str());
+        const std::string     unit = unitWiredBy(*b, "", args.at("key").str());
+        const ScriptedStream* had  = unit.empty() ? nullptr : asScripted(b->unitStream(unit));
+        if (!setProperty(*b, args.at("key").str(), value, err)) return textResult(err, true);
+        // Read before the console is given to the unit: after that, it shows `scripted`.
+        std::string text = b->id + ": " + args.at("key").str() + "=" +
+                           storedText(b->properties(), args.at("key").str(), args.at("value").str());
+        if (!unit.empty()) text += afterConnect(m, sess, wiredToConsole(*b, unit), had);
+        return dataResult(propsJson(b), text);
     }
 
     if (name == "who") {
@@ -1334,6 +1539,22 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
                 a.push(j);
             }
         }
+        for (uint32_t P = 0; P <= 0xFF; ++P) {
+            for (Cycle t : {Cycle::IoRead, Cycle::IoWrite}) {
+                BusCycle c;
+                c.type = t;
+                c.addr = (uint16_t)P;
+                auto who = m.bus.respondersTo(c);
+                if (who.size() < 2) continue;
+                Json j = Json::obj();
+                j["port"] = Json((long long)P);
+                j["cycle"] = Json(t == Cycle::IoRead ? "in" : "out");
+                Json ids = Json::arr();
+                for (auto* b : who) ids.push(Json(b->id));
+                j["boards"] = ids;
+                a.push(j);
+            }
+        }
         Json d = Json::obj();
         d["contention"] = a;
         return dataResult(d, a.items().empty() ? "none" : a.dump());
@@ -1394,7 +1615,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
     }
 
     if (name == "mem_load") {
-        std::string path = args.at("path").str();
+        std::string path = hostPath(m, args.at("path").str());
         std::ifstream f(path, std::ios::binary);
         if (!f) return textResult("cannot open '" + path + "'", true);
         std::vector<uint8_t> data((std::istreambuf_iterator<char>(f)),
@@ -1498,7 +1719,9 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         std::string err;
         ScriptedStream* con = console(m, sess, err);
         if (!con) return textResult(err, true);
-        con->feed(args.at("text").str());
+        std::string bytes;
+        if (!consoleBytes(args.at("text").str(), bytes, err)) return textResult(err, true);
+        con->feed(bytes);
         return textResult("(typed)");
     }
 
@@ -1536,10 +1759,15 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         if (args.has("input") && !con) return textResult(err, true);
         if (std::string h = haltRefusal(m, cpu, args.has("from")); !h.empty())
             return textResult(h, true);
+        std::string input;  // #985: refused before anything moves
+        if (args.has("input") && !consoleBytes(args.at("input").str(), input, err))
+            return textResult(err, true);
 
+        reopenWindows();
         if (args.has("from")) cpu->setPc((uint16_t)args.at("from").integer());
-        if (args.has("input")) con->feed(args.at("input").str());
+        if (args.has("input")) con->feed(input);
         m.bus.resetUnclaimedWarnings();  // as `run` and RUN do (#580)
+        m.pump();  // #933: answer a waiting caller before the first slice, as `run` does
 
         FreeRun& f = sess.free;
         const auto now = FreeRun::clk::now();
@@ -1551,6 +1779,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         f.idleSince = FreeRun::clk::time_point{};
         f.nextSlice = now;
         f.rebase(now, m.clock.free() ? 0 : m.clock.hz());
+        f.meter.start(0, now);
         publishFree(m, sess);
 
         Json d = Json::obj();
@@ -1612,13 +1841,17 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         const long long stopAt = args.has("stop_at") ? args.at("stop_at").integer() : -1;
         if (args.has("stop_at") && (stopAt < 0 || stopAt > 0xFFFF))
             return textResult("`stop_at` must be an address from 0 to 65535", true);
+        std::string input;  // #985: refused before anything moves, as stop_at is
+        if (args.has("input") && !consoleBytes(args.at("input").str(), input, err))
+            return textResult(err, true);
 
         if (args.has("from")) cpu->setPc((uint16_t)args.at("from").integer());
-        if (args.has("input")) con->feed(args.at("input").str());
+        if (args.has("input")) con->feed(input);
 
         // Re-arm the unclaimed-port de-dup for this run, as runMachine does for a RUN, so
         // an absent port reported by the last run is reported again by this one (#580).
         m.bus.resetUnclaimedWarnings();
+        reopenWindows();  // a window closed until this run opens on its board's next frame
 
         // #490: publish a slice-boundary snapshot so `status`, answered out of band by the
         // reader thread, can report on THIS run without ever touching the Machine/CpuCore
@@ -1661,10 +1894,11 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         // waiting -- the same bargain the standalone monitor RUN already makes (#424). The
         // deadline below still bounds the call; pacing only declines to do all the emulated work
         // at once. Baseline is per-call: each run() re-bases, and there is no idle nap to rebase
-        // against (this loop STOPS on idle rather than napping).
-        const long long hz     = m.clock.hz();
-        const uint64_t  startT = m.clock.now();
-        const auto      start  = clk::now();
+        // against (this loop STOPS on idle rather than napping). A new crystal during the call
+        // -- SIMCLK from inside the guest (#918) -- starts a new baseline (CrystalPacer).
+        const auto   start = clk::now();
+        CrystalPacer pacer;
+        pacer.start(m.clock.now(), m.clock.free() ? 0 : m.clock.hz(), start);
 
         // IS A REAL DEVICE ON A LINE? -- a serial cable, a socket, anything but the MCP console
         // and an empty jack. This governs ONLY the idle-stop grace below (`idleDwell`): on such a
@@ -1705,10 +1939,19 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
             if (!o.empty()) { out += o; con->clearOut(); }
         };
 
+        // `achieved_hz` (#903), as the monitor's RUN measures it, from this call's own T-states.
+        CpuCard* const  card = m.cpuCard();
+        AchievedHzMeter meter;
+        meter.start(0, start);
+
         // `stop_at` is NEXT's one-shot PC target (Debugger::setStepTarget): no breakpoint id,
         // nothing for BREAK to list. Set for this call only -- every exit from the loop below is
         // a `break`, so the clear after it always runs.
         m.debug.setStepTarget((int)stopAt);
+        // #933: PUMP BEFORE THE FIRST SLICE. A listening line answers its caller only in
+        // pump(), and nothing pumps between requests. Without this, a caller who dialed
+        // before the run lost what the guest printed in its first slice.
+        m.pump();
         for (;;) {
             drain();
             if (!until.empty() && out.find(until) != std::string::npos) { stopped = "match"; break; }
@@ -1739,18 +1982,18 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
             // keeping it here cannot resurrect an old one.
             RunResult r = m.debug.run(kSliceSteps, false);
             m.pump();
+            serviceWindows();
             steps += r.steps;
             tStates += r.tStates;
             publishStatus(steps);  // #490: this slice's boundary, for `status` to read
 
             // Keep wall-clock in step with the crystal (see the baseline above). Only when a
             // clock_hz was asked for; free() is the flat-out default and never sleeps here.
-            if (!m.clock.free()) {
-                double want = (double)(m.clock.now() - startT) / (double)hz;
-                double got  = std::chrono::duration<double>(clk::now() - start).count();
-                if (want > got)
-                    std::this_thread::sleep_for(std::chrono::duration<double>(want - got));
-            }
+            if (const double s =
+                    pacer.sleepFor(m.clock.now(), m.clock.free() ? 0 : m.clock.hz(), clk::now());
+                s > 0)
+                std::this_thread::sleep_for(std::chrono::duration<double>(s));
+            meter.sample(card, tStates, clk::now());
 
             const size_t wroteBefore = out.size();
             drain();
@@ -1794,6 +2037,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         }
 
         m.debug.setStepTarget(-1);
+        meter.finish(card, tStates, clk::now());
 
         publishStatus(steps);  // #490: this call is done -- the next status poll's `steps`/`pc`
                                 // are this call's own final values (its `in_flight` comes from
@@ -1836,7 +2080,9 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         mon.setConsoleHolds(
             [&](Board& b, const std::string& unit) { return holdsLine(m, sess, b, unit); });
         mon.setConsoleTaker(
-            [&](Board* b, const std::string& unit) { return takeLine(m, sess, b, unit); });
+            [&](Board* b, const std::string& unit, const ScriptedStream* had) {
+                return takeLine(m, sess, b, unit, had);
+            });
         mon.exec(args.at("command").str(), os);
 
         // A monitor command can swap the console out from under us: CONFIG LOAD replaces
@@ -1869,6 +2115,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         uint64_t n = args.has("count") ? (uint64_t)args.at("count").integer() : 1;
         if (n == 0) n = 1;
 
+        reopenWindows();
         RunResult r;
         uint64_t steps = 0, tStates = 0;
         for (uint64_t i = 0; i < n; ++i) {
@@ -1876,6 +2123,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
             steps += r.steps;
             tStates += r.tStates;
             if (r.why != StopReason::Steps) break;  // HLT, breakpoint -- stop early
+            if (i % kStepService == kStepService - 1) serviceWindows();
         }
         m.pump();  // reflect the resting bus cycle on the panel, as monitor STEP does
 
@@ -2012,7 +2260,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
     }
 
     if (name == "mem_save") {
-        std::string path = args.at("path").str();
+        std::string path = hostPath(m, args.at("path").str());
         uint32_t lo = (uint32_t)args.at("lo").integer();
         uint32_t hi = (uint32_t)args.at("hi").integer();
         if (hi > 0xFFFF) hi = 0xFFFF;
@@ -2100,7 +2348,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
     }
 
     if (name == "snapshot") {
-        std::string path = args.at("path").str();
+        std::string path = hostPath(m, args.at("path").str());
         std::string err;
         bool ok = m.snapshot(path, err);
         if (!ok) return textResult(err, true);
@@ -2111,7 +2359,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
     }
 
     if (name == "restore") {
-        std::string path = args.at("path").str();
+        std::string path = hostPath(m, args.at("path").str());
         std::string err;
         std::vector<std::string> notes;
         bool ok = m.restore(path, err, notes);
@@ -2173,11 +2421,11 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
                 Json w = Json::obj();
                 w["level"] = Json((long long)win);
                 w["encoder"] = Json(b->id);
-                uint8_t rst = (uint8_t)(0xC7 | ((win & 7) << 3));  // RST n
+                uint8_t rst = (uint8_t)(0xC7 | ((b->viRst(win) & 7) << 3));  // RST n
                 w["vector"] = Json((long long)rst);
                 d["winner"] = w;
                 std::snprintf(buf, sizeof buf, "winner: level %d via %s -> RST %d (%02X)\n",
-                              win, b->id.c_str(), win, rst);
+                              win, b->id.c_str(), b->viRst(win), rst);
                 text += buf;
                 break;
             }
@@ -2219,7 +2467,7 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         Board* b = m.find(args.at("id").str());
         if (!b) return textResult("no board '" + args.at("id").str() + "'", true);
         std::string unit = args.at("unit").str();
-        std::string path = args.at("path").str();
+        std::string path = expandUser(args.at("path").str());
         bool wp = args.has("write_protect") && args.at("write_protect").boolean();
 
         // `media` goes in WITH the disk, checked before a file is made (issue #777), as at
@@ -2256,26 +2504,94 @@ Json callTool(Machine& m, McpSession& sess, const std::string& name, const Json&
         return dataResult(d, b->id + ":" + unit + " <- " + path + (wp ? " (WP)" : ""));
     }
 
+    // ---- disk_fault_*: the FAULT command (#966) ----
+    if (name == "disk_fault_add" || name == "disk_fault_clear") {
+        Board* b = m.find(args.at("id").str());
+        if (!b) return textResult("no board '" + args.at("id").str() + "'", true);
+        std::string unit = args.at("unit").str();
+        if (UnitDef ud; b->findUnit(unit, ud)) unit = ud.name;  // the board's spelling
+        const std::string at = b->id + ":" + unit;
+        if (!b->takesFaults(unit))
+            return textResult(at + ": the " + b->type() + " board does not take faults on that unit", true);
+        DiskFaults* f = b->faults(unit);
+        if (!f) return textResult(at + ": no disk is mounted -- a fault is on a disk", true);
+        std::string err;
+        Json        d = Json::obj();
+        d["id"]       = Json(b->id);
+        d["unit"]     = Json(unit);
+        if (name == "disk_fault_add") {
+            const std::string spec = args.at("fault").str();
+            if (!f->add(spec, err)) return textResult(at + ": " + err, true);
+            DiskFault parsed;
+            DiskFaults::parse(spec, parsed, err);
+            d["fault"] = Json(parsed.spec());
+            return dataResult(d, at + ": fault " + parsed.spec());
+        }
+        if (args.has("all") && args.at("all").boolean()) {
+            f->clearAll();
+            d["cleared"] = Json("all");
+            return dataResult(d, at + ": no faults");
+        }
+        if (!args.has("fault")) return textResult("give `fault` or `all`", true);
+        if (!f->clear(args.at("fault").str(), err)) return textResult(at + ": " + err, true);
+        d["cleared"] = Json(args.at("fault").str());
+        return dataResult(d, at + ": cleared " + args.at("fault").str());
+    }
+
+    if (name == "disk_fault_list") {
+        Board* only = nullptr;
+        if (args.has("id")) {
+            only = m.find(args.at("id").str());
+            if (!only) return textResult("no board '" + args.at("id").str() + "'", true);
+        }
+        std::string unit = args.has("unit") ? args.at("unit").str() : "";
+        if (only && !unit.empty())
+            if (UnitDef ud; only->findUnit(unit, ud)) unit = ud.name;
+        Json        list = Json::arr();
+        std::string text;
+        for (const auto& b : m.boards()) {
+            if (only && b.get() != only) continue;
+            for (const auto& u : b->units()) {
+                if (!unit.empty() && u.name != unit) continue;
+                const DiskFaults* f = b->faults(u.name);
+                if (!f) continue;
+                for (const DiskFault& e : f->list()) {
+                    Json j    = Json::obj();
+                    j["id"]   = Json(b->id);
+                    j["unit"] = Json(u.name);
+                    j["fault"] = Json(e.spec());
+                    j["kind"] = Json(faultKindName(e.kind));
+                    j["hard"] = Json(e.hard());
+                    j["hits"] = Json(e.hits);
+                    if (!e.hard()) j["left"] = Json(e.left);
+                    list.push(std::move(j));
+                    text += b->id + ":" + u.name + "  " + e.spec() + "  hits " + std::to_string(e.hits) +
+                            (e.hard() ? "" : ", " + std::to_string(e.left) + " left") + "\n";
+                }
+            }
+        }
+        Json d      = Json::obj();
+        d["faults"] = std::move(list);
+        return dataResult(d, text.empty() ? "no faults" : text);
+    }
+
     if (name == "connect") {
         Board* b = m.find(args.at("id").str());
         if (!b) return textResult("no board '" + args.at("id").str() + "'", true);
         std::string unit = args.at("unit").str();
-        std::string endpoint = args.at("endpoint").str();
+        // A path in it is rooted and its `~` expanded as in a typed CONNECT.
+        std::string endpoint = rebaseEndpointPaths(args.at("endpoint").str(), expandUser);
         std::string err;
+        b->setConfigDir(m.dir);
+        const ScriptedStream* had = asScripted(b->unitStream(unit));
         if (!b->connect(unit, endpoint, err)) return textResult(err, true);
         endpoint = canonicalEndpoint(endpoint);
-        // A unit wired to `console` takes the console now, as after a monitor command --
-        // left alone, it writes guest output onto our stdout (issues #756, #759).
-        std::string conErr;
-        console(m, sess, conErr);
+        const std::string taken = afterConnect(m, sess, endpointIsConsole(endpoint), had);
         Json d = Json::obj();
         d["id"] = Json(b->id);
         d["unit"] = Json(unit);
         d["endpoint"] = Json(endpoint);
-        std::string text = b->id + ":" + unit + " <-> " + endpoint;
-        for (const auto& t : sess.taken) text += "\n" + t;
-        sess.taken.clear();
-        return dataResult(d, text);
+        return dataResult(d, b->id + ":" + unit + " <-> " + endpoint + taken);
     }
 
     return textResult("no such tool: " + name, true);
@@ -2331,10 +2647,111 @@ struct QueuedMsg {
 // rather than on this cap, and a `notifications/cancelled` behind it waits the same way.
 constexpr size_t kMaxPending = 4096;
 
+// ---- --tool-log (issue #672) ----
+//
+// One block per tool call, for a person who watches:
+//
+//   14:02:07.311 > monitor {"command":"REGS"}
+//   14:02:07.312 < monitor
+//       PC=0100 SP=F000 ...
+//
+// The arguments are cut at kToolLogArgMax characters (a mem_load payload can be large) and
+// the result text at kToolLogLines lines -- a watcher sees what the assistant saw, and a
+// long DUMP does not bury the next call.
+constexpr size_t kToolLogArgMax = 200;
+constexpr size_t kToolLogLines  = 24;
+
+std::string toolLogStamp() {
+    using namespace std::chrono;
+    const auto now  = system_clock::now();
+    const auto secs = system_clock::to_time_t(now);
+    const auto ms   = (long long)(duration_cast<milliseconds>(now.time_since_epoch()).count() % 1000);
+    const platform::CalendarTime c = platform::localCalendar(secs);
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "%02d:%02d:%02d.%03lld", c.hour, c.minute, c.second, ms);
+    return buf;
+}
+
+void toolLogWrite(McpSession& sess, const std::string& text) {
+    if (!sess.toolLog) return;
+    std::string out;
+    out.reserve(text.size() + 32);
+    for (char ch : text) {
+        if (ch == '\n' && sess.toolLogCrlf) out += '\r';
+        out += ch;
+    }
+    sess.toolLog->write(reinterpret_cast<const uint8_t*>(out.data()), out.size());
+    sess.toolLog->flush();
+}
+
+void toolLogCall(McpSession& sess, const std::string& name, const Json& args) {
+    if (!sess.toolLog) return;
+    std::string line = toolLogStamp() + " > " + name;
+    if (args.isObj() && !args.fields().empty()) {
+        std::string a = args.dump();
+        if (a.size() > kToolLogArgMax) a = a.substr(0, kToolLogArgMax) + "...";
+        line += " " + a;
+    }
+    toolLogWrite(sess, line + "\n");
+}
+
+void toolLogResult(McpSession& sess, const std::string& name, const Json& result) {
+    if (!sess.toolLog) return;
+    std::string block = toolLogStamp() + " < " + name;
+    if (result.at("isError").boolean()) block += "  (error)";
+    block += "\n";
+    std::string text;
+    for (const auto& c : result.at("content").items())
+        if (c.at("type").str() == "text") {
+            if (!text.empty() && text.back() != '\n') text += '\n';
+            text += c.at("text").str();
+        }
+    // Each line of the text, indented. A CR left in a line is dropped, so a file holds clean
+    // lines and a terminal gets exactly one CR, from toolLogWrite().
+    size_t shown = 0, total = 0;
+    for (size_t start = 0; start < text.size();) {
+        const size_t nl  = text.find('\n', start);
+        std::string  one = text.substr(start, nl == std::string::npos ? std::string::npos
+                                                                       : nl - start);
+        start            = nl == std::string::npos ? text.size() : nl + 1;
+        if (!one.empty() && one.back() == '\r') one.pop_back();
+        ++total;
+        if (shown < kToolLogLines) {
+            block += "    " + one + "\n";
+            ++shown;
+        }
+    }
+    if (total > shown)
+        block += "    ... " + std::to_string(total - shown) + " more line" +
+                 (total - shown == 1 ? "" : "s") + "\n";
+    toolLogWrite(sess, block);
+}
+
+// Open the --tool-log sink. A mirror sink (pty, socket:, serial:) is forced watch-only: what a
+// watcher types there goes nowhere. Any other text is a file, opened to append (main() empties
+// it once, as for --log). Both are the resolver's own streams over a NullStream.
+bool openToolLog(McpSession& sess, const std::string& spec, std::string& err) {
+    std::string sink = spec;
+    if (isMirrorSink(spec)) {
+        sink += spec.find('?') == std::string::npos ? "?ro" : "&ro";
+        sess.toolLogCrlf = true;
+    } else {
+        sink += "?fmt=text&append";
+    }
+    sess.toolLog = resolveEndpoint("null|" + sink, err);
+    if (!sess.toolLog) return false;
+    if (auto* ms = dynamic_cast<MirrorStream*>(sess.toolLog.get()))
+        if (std::string note = ms->takeNote(); !note.empty())
+            std::cerr << "altairsim: --tool-log: open " << note << "\n";
+    return true;
+}
+
 } // namespace
 
+uint64_t freeRunNaps() { return g_freeRunNaps.load(); }
+
 int runMcp(Machine& m, std::istream& in, std::ostream& out, const std::string& mirror,
-           const std::string& log) {
+           const std::string& log, const std::string& toolLog) {
     // Take the console off "console" NOW, before anything runs: under --mcp stdin is the
     // JSON-RPC channel, not a keyboard, and a guest reading it would eat our next request.
     // A scripted line is one the interactive tools own. Quietly does nothing if the
@@ -2363,6 +2780,17 @@ int runMcp(Machine& m, std::istream& in, std::ostream& out, const std::string& m
     // tool call retries and surfaces the same error to the client.
     // The same goes for a --log file that could not be opened; with both asked for, the
     // error text itself says which one it was (a port, or a file).
+    // --tool-log is opened once, here, and kept for the whole session. A sink that cannot
+    // open (a port in use, a pty that cannot be made) ends the session before it starts:
+    // a person who asked to watch the calls must not find out an hour in.
+    if (!toolLog.empty()) {
+        std::string terr;
+        if (!openToolLog(sess, toolLog, terr)) {
+            std::cerr << "altairsim: --tool-log " << toolLog << " failed: " << terr << "\n";
+            return 2;
+        }
+    }
+
     if (!bindErr.empty() && (!mirror.empty() || !log.empty())) {
         std::cerr << "altairsim:";
         if (!mirror.empty()) std::cerr << " --mirror " << mirror;
@@ -2469,9 +2897,10 @@ int runMcp(Machine& m, std::istream& in, std::ostream& out, const std::string& m
                     !cv.wait_until(lk, sess.free.nextSlice, ready)) {
                     lk.unlock();
                     freeRunSlice(m, sess);
+                    if (sess.toolLog) sess.toolLog->pump();
                     continue;
                 }
-            } else if (!sess.mirror.empty()) {
+            } else if (!sess.mirror.empty() || sess.toolLog) {
                 // #683: A MIRROR NEEDS HOST I/O WHILE NOTHING RUNS. The watcher's wire is
                 // serviced from pump(), and between requests nothing called it: the tail
                 // of a long listing sat in the mirror's queue (a pseudo-terminal's kernel
@@ -2480,9 +2909,21 @@ int runMcp(Machine& m, std::istream& in, std::ostream& out, const std::string& m
                 // on THIS thread, the only one that may touch the machine. Without a
                 // mirror the wait is the plain one it always was. The tick is short because
                 // each one moves at most a kernel buffer's worth of a queued tail.
+                // The --tool-log watcher's wire is serviced the same way (issue #672).
                 if (!cv.wait_for(lk, std::chrono::milliseconds(10), ready)) {
                     lk.unlock();
-                    m.pump();
+                    if (!sess.mirror.empty()) m.pump();
+                    if (sess.toolLog) sess.toolLog->pump();
+                    serviceWindows();
+                    continue;
+                }
+            } else if (windowsNeedService()) {
+                // A WINDOW IS UP AND NOTHING RUNS: wake on a short tick to service it
+                // (serviceWindows, above), or it hangs on the screen until the process ends.
+                // The tick also runs for a moment after a window closes, so that it goes.
+                if (!cv.wait_for(lk, kWindowTick, ready)) {
+                    lk.unlock();
+                    serviceWindows();
                     continue;
                 }
             } else {
@@ -2546,7 +2987,10 @@ int runMcp(Machine& m, std::istream& in, std::ostream& out, const std::string& m
         } else if (method == "tools/call") {
             const Json& params = req.at("params");
             std::string name = params.at("name").str();
-            safeReply(id, callTool(m, sess, name, params.at("arguments")));
+            toolLogCall(sess, name, params.at("arguments"));
+            Json result = callTool(m, sess, name, params.at("arguments"));
+            toolLogResult(sess, name, result);
+            safeReply(id, result);
         } else if (method == "ping") {
             safeReply(id, Json::obj());
         } else {

@@ -59,6 +59,11 @@ the chip/drive split is spelled out there and in `src/chips/floppy.h` at length.
   select lands; the model gives the new drive all of them.
   The one deadline a wait-synced chip keeps is the index pulse that ends a `Write Track`. See
   "The `trackImageBytes(rate)` budget" below.
+- **S3 CRC Error on a sector search comes only with S4 Record Not Found.** `findSector` passes
+  each ID field on the way to the sector that it wants. A bad ID field that it passes sets S3
+  only if the search then fails (the WD177X status table). If the chip finds the sector, a bad
+  ID field on another sector does not matter. A BIOS reads S3 alone as a data CRC error, so a
+  wrong S3 makes a good sector look bad.
 
 ## The drive: `DiskImageDrive` over `DiskImage`
 
@@ -66,15 +71,113 @@ the chip/drive split is spelled out there and in `src/chips/floppy.h` at length.
 `DiskImage`. A raw `.DSK` holds **sector payloads only** — no gaps, no address marks, no CRCs
 (`src/host/disk.h`). So:
 
-- **ID fields are synthesized** from the mounted image's declared per-track `TrackFormat`
-  (`sectorIdAt`): the track is the physical head position, the sector counts from the format's
-  `startSector` (1 on a soft-sector card), and the CRCs always check (an image carries no rot).
+- **The ID fields come from the ID list, or are made up** (`sectorIdAt`). A format in this
+  session keeps its ID fields in the drive's ID list (see "The ID list" below). A track with no
+  list gets IDs made up from its `TrackFormat`. C is the physical head position, R counts up from
+  `startSector` (1 on a soft-sector board), and the mark is normal. The CRCs check, because
+  an image carries no bad bits. Only a fault from the drive's fault table makes one fail (see
+  "Bad sectors: the fault overlay" below).
 - **`DiskImage` is CHS with per-track geometry.** Each `(track, head)` slot carries a
   `TrackFormat{density, sectors, sectorSize, startSector}`; offsets are a **running sum** over
   the slots (`rebuild()`), so a disk whose tracks differ in size — the mixed-density disk — is
   expressible where one global geometry could not say it.
 - **The head position lives in the drive, not the chip's Track Register.** They may disagree;
   that is what a verify catches (Seek Error).
+- **Every write is synced before it returns.** `writeData` calls `DiskImage::sync()` after each
+  sector that lands. `writeTrackImage` and `formatTrack` call it once for the track, also when a
+  sector fails after `setTrackFormat` has changed the image. The boards that hold this drive
+  sync only on unmount, and a killed process never gets to the unmount (#900). A board does not need to
+  add its own per-write sync.
+
+## Bad sectors: the fault overlay
+
+`FAULT`, the `disk_fault_*` MCP tools and the `faults` key of a drive make a sector bad, to test
+the retry code of a guest (#966). A raw `.DSK` has no CRCs to damage (DESIGN.md §7.3). The
+faults are a table in the drive, `DiskImageDrive::faults()`, a `DiskFaults` from
+`src/host/diskfaults.h`. The image bytes never change.
+
+The drive applies the table at its seam with the chip, so the chip code does not change:
+
+| Kind | Where the drive applies it | Where a hit is counted |
+|---|---|---|
+| `data` | `sectorIdAt` gives `dataCrcOk = false`. The data still transfers. | `readData` |
+| `id` | `sectorIdAt` gives `idCrcOk = false` | `sectorNotFound` |
+| `missing` | `sectorIdAt` returns false for that index | `sectorNotFound` |
+| `write` | `writeData` returns false and writes nothing | `writeData` |
+
+**`FloppyDrive::sectorNotFound(int sector)` is the one new seam.** The chip calls it when a
+Type II command (WD17xx) or a data command (µPD765) ends with "not found". The chip reads every
+ID field on a track for each command. A count in `sectorIdAt` would wear a fault down on
+commands for other sectors. The drive counts the hit only if the sector is on the track. The
+default does nothing. The call is bookkeeping, and the guest cannot see it.
+
+**A `count=N` fault is armed while `left > 0`.** `DiskFaults::find` returns only an armed fault,
+and `DiskFaults::use` counts a hit and decrements `left`. A hard fault (no count) is always
+armed. `hits` counts every use, so a test can check how many times a guest tried.
+
+**Read Track and the deleted-mark list do not use the table.** They read through `idAt` and the
+raw image. Read Track returns the track as it is on the disk.
+
+**The debug line.** Each board declares the `fault` debug flag and gives each drive a channel
+getter with `setDebug`. The getter is lazy, because the channel is made at `Bus::attach`, after
+the drives exist. `useFault` writes one line through `dbg::line`, only when `ch->on(bit)` is true.
+
+**Where the table lives.** `mount` and `eject` clear the table, because the faults are for that
+disk. A board saves the table as the `faults` key (`driveFaultsKey`, `applyDriveFaults`), and
+serializes it next to the head position for `SNAPSHOT`. `Board::takesFaults` and
+`Board::faults` let the monitor and the MCP server find the table of a unit. When
+`takesFaults` is false, `FAULT` says that the board does not take faults. When it is true and
+`faults` returns `nullptr`, the drive is empty.
+
+**The hard-sector boards (#968).** The 88-DCDD and the 88-MDS have no chip and no
+`DiskImageDrive`. `HardSectorFdc` keeps a `DiskFaults` in each `Drive` and applies it in
+`syncSector`, after `readSector` fills the slot buffer. The card has no error bit, so the fault
+damages the bytes in the buffer, and the BIOS finds the error with its own checks. A hit counts in
+`read()`, when the guest first reads the damaged byte in that pass. `syncSector` runs for each
+slot that goes under the head. A count there would use up a fault on slots that the guest never
+read. A `write` fault makes `flushWrite` write nothing. `applyDriveFaults` has an overload
+that takes a `DiskFaults&`, so these boards use the same `faults` key rule. The 88-DCDD document
+has the table of the kinds.
+
+**The FDC+ at drive type 5 (#969).** `FdcPlusHdf` keeps a `DiskFaults` in each `Drive`. The
+firmware has error bits, so a fault sets the bit that the firmware sets for that error.
+`startRead` uses an `id` or a `missing` fault. `finishRead` uses a `data` fault, when the
+firmware checks the sum, and `fillTo` inverts byte 64 of the track. `finishWrite` uses a `write`
+fault and writes nothing. The address is the head position, `<cylinder>/<side>/0`, kept when the
+transfer starts. The serial drive (`line`) takes no faults, because its disks are files on the
+drive server. The FDC+ document has the table of the kinds.
+
+**The North Star MDS-A and MDS-A-D (#970).** `NorthStarFdc` keeps a `DiskFaults` in each
+`Drive`. The board never checks the check character, and the guest does. A `data` fault makes
+`readData` give the check character XOR `FF`, and counts there. A `missing` fault makes
+`loadSector` return false, so the body bit never comes, and counts once a pass. A `write` fault
+makes `commitWrite` write nothing. A North Star sector has no ID field, so the constructor calls
+`DiskFaults::refuse(FaultKind::Id, why)` on each drive's table. After that, `add` and `fromText`
+fail with the reason, so `FAULT ADD`, `disk_fault_add` and the `faults` key refuse `id` with no
+code of their own. `clearAll` and `deserialize` keep the refusal. A `missing` hit can be one more
+than the guest's tries. The CP/M BIOS waits for the sector flag by reading the A-status that
+holds the body bit. `loadSector` cannot tell that read from a wait for the body. The North
+Star document has the table of the kinds.
+
+**The Vector Micropolis and Dual-Mode (#971).** `MicropolisBoard` and `DualModeBoard` keep a
+`DiskFaults` in each `Drive`. Neither board looks inside the 275-byte slot. A fault inverts the
+byte that the guest checks: byte 269, the checksum, for `data`, and byte 1, the track, for `id`. On the `vgmdc`, the slot cache stays raw. `readData` inverts the byte as it returns it,
+and counts there. A `missing` fault keeps TF false, and `statusRegister` counts it once a pass
+(`missPass_`), at the first read after the time of TF. `endWrite` uses a `write` fault. On the
+`vgdmdc`, the transfer happens at START, so `readSlot` and `writeSlot` count each fault there. A
+`missing` fault returns before the slot goes to RAM. The `id` and `data` faults go in before the
+ECC compare. With ECC enable, the syndrome is then not 0, as for a real bad byte. The two board
+documents have the table of the kinds.
+
+**The 88-HDSK (#972).** `HdskBoard` keeps a `DiskFaults` in each `Drive`, one for each platter.
+The controller runs a Read Sector or a Write Sector at once, in `sectorAccess()`, so each fault
+is found and counted there. The check comes after the not-ready, illegal-sector and
+write-protect errors, so those errors use no fault. A `missing` or `id` fault sets CSTAT bit 4
+or bit 3 and does not move the sector. A `data` fault on a read copies the sector into the
+buffer and sets bit 2. A `write` fault on a write sets no bit and does not write. Seek uses no
+fault. `docs/boards/mits-88hdsk.md` has the table of the kinds.
+
+**The `icom`, `dualide` and `dualsd` boards take no faults.** Their `takesFaults` is false.
 
 ## Geometry in real time — the FORMAT path
 
@@ -101,37 +204,84 @@ gap … 0xFC(index) … gap … 0xFE track side sector N 0xF7 … gap … 0xFB <
         ^ID address mark  ^length code               ^data address mark   ^CRC-generate
 ```
 
-Per sector: `sectorSize = 128 << N`, capture the first sector number as `startSector`, and
+Per sector: record the sector number R and the length code N from the ID field. Then
 **accumulate the data field until `0xF7`** — the CRC-generate byte, which can never appear as
 literal track data, so accumulate-until-`0xF7` is unambiguous (the `0xE5` fill and the `0xDD`
-density signature are ordinary data, not special). Then:
+density signature are ordinary data, not special).
 
-1. Derive `TrackFormat{density = (rate ≥ 500 kbit/s ? DD : SD), sectors, sectorSize, startSector}` and call
-   `img->setTrackFormat(head, side, tf)`. That marks the slot valid and re-runs `rebuild()`, so
-   the following tracks' offsets — and the growth cap — follow.
-2. Write each sector's payload by a **sequential 1..N counter** from `startSector`, ignoring the
-   header's possibly-skewed sector number, so the fill stays contiguous and the file grows in
-   order. **Write exactly the bytes the guest streamed — never fabricate or pad the fill.** A
-   data field shorter than the recorded `sectorSize` is a malformed track and `writeSector`
-   rejects it → WRITE FAULT, which is honest.
+The data address mark is any of `0xF8`-`0xFB`. `0xFB` is the normal data mark and `0xF8` is
+the deleted data mark. `0xF9` and `0xFA` are the two user marks of the FD1771, and the drive
+records them as normal. A raw image has no place to keep the mark, so the drive keeps it in the
+ID list. An ID field that has no data field is not a sector.
 
-Return `false` (→ WRITE FAULT) only if nothing parsed or a write could not land.
+A raw image keeps one `TrackFormat` for each track: one sector size, and sector numbers from
+`startSector` to `startSector + sectors - 1`. The ID fields can come in any order, because an
+interleaved format is the usual case. After the parse:
 
-### The ascending-track-order invariant
+1. Check that the fields fit one `TrackFormat`. All fields must have the same N. The lowest R is
+   `startSector`, and each number from `startSector` to `startSector + sectors - 1` must occur
+   one time. A track that fails this check has no image form. Return `false` (→ WRITE FAULT)
+   before the image changes. `formatTrack`, the µPD765A path, uses the same rules.
+2. Derive `TrackFormat{density, sectors, sectorSize = 128 << N, startSector}` and call
+   `img->setTrackFormat(head, side, tf)`. The density comes from the chip's DDEN pin, not from
+   the data rate. `setTrackFormat` marks the slot valid and re-runs `rebuild()`, so the
+   following tracks' offsets and the growth cap follow.
+3. Write each field's payload to the sector that its own R names, in ascending order of R. The
+   file then grows in order. A track streamed as R = 2 … 26, 1 is sectors 1-26, and the data
+   of each field of an interleaved track goes to its own sector (#931). **Write exactly the
+   bytes the guest streamed — never fabricate or pad the fill.** A data field shorter than the
+   recorded `sectorSize` is a malformed track and `writeSector` rejects it → WRITE FAULT, which
+   is honest.
 
-Correctness rests on one fact: **FORMAT writes tracks 0→N in order.** So when a track is
-(re)formatted to a *larger* geometry, `rebuild()` moving the following tracks' offsets clobbers
-nothing valid — they have not been written yet, or are about to be overwritten. Every real
-Tarbell format program formats ascending (`pd2/FORMAT.ASM`, `pd2/DFORMAT.ASM`). A fully-correct
-out-of-order / cross-density reformat of an *already populated* disk would have to shift the
-tail by the size delta first; that is **deferred** (see below).
+Return `false` (→ WRITE FAULT) if nothing parsed, if the track has no image form, or if a write
+could not land.
+
+### The ID list
+
+A raw image keeps the payloads and the `TrackFormat`. It has no place for the ID fields
+themselves. The drive keeps them in memory, in `DiskImageDrive::ids_`, one list for each
+`(track, side)`. Each entry holds C, H, R and N as written, and whether the data mark is
+`0xF8`. The entries are in the order that the ID fields go round the track. Because of the
+list, the chip reads back what the guest formatted. That includes an interleave, a C that is not
+the physical track, an H that is not the selected side, and a deleted sector.
+
+- **Three things write the list.** `writeTrackImage` stores it after the check in step 1
+  passes. `formatTrack` (the µPD765A) stores the IDs it was given. `writeData` changes the mark
+  of one entry when the chip writes the sector. The 179x `a0` bit and the 765's Write Deleted
+  Data write a deleted mark. On a track with no list, a deleted mark first makes the list from the
+  made-up IDs.
+- **The list must match the geometry.** `sectorIdAt` uses a list only when its length is the
+  track's sector count. Otherwise it makes up the IDs.
+- **The list is kept for the session only.** `mount()` and `eject()` clear it. `SAVE` and
+  `RESTORE` do not keep it. A disk that is mounted again, or a track that was never formatted
+  in this session, reads with made-up IDs.
+
+Read Address returns the recorded H when the ID has one (`SectorId::head`), and the side the
+board selected when it does not. In MFM the ID CRC includes the three `A1` sync bytes, as on the
+real part. `fieldCrc` in `src/chips/floppy.h` computes the CRC of a field at either density.
+
+### A track that changes size moves the tail
+
+The image is the tracks end to end: `rebuild()` sets each track's offset to the sum of the
+tracks before it. A Write Track that makes a track larger or smaller therefore moves the start of
+every track after it. `setTrackFormat` moves those bytes by the same distance and resizes the
+medium to match (`DiskImage::moveTail`), so every other track keeps its data in any write order:
+a whole-disk FORMAT, Jade's FORMAT `*` (tracks 0–1 only), or one reformatted track. A whole-disk
+reformat to a smaller layout (DD → SD) ends at the smaller layout's size, which is what the next
+mount reads the layout from. A blank disk has no tail, so nothing moves. Only a medium with
+`extendsOnWrite` on moves, and one that cannot `resize()` keeps its bytes where they are.
+
+This replaced an earlier rule, that FORMAT writes tracks 0→N in order. That rule held for a blank
+disk and for a reformat to a larger layout. It failed for a reformat to a smaller layout: the
+file kept its old size, and the next mount read the old layout (`Bad Sector` on the Jade Double D).
 
 ### Growth: `setExtendsOnWrite` and the dynamic cap
 
 `DiskImage::setExtendsOnWrite(true)` lets the backing file grow as sectors are written, capped
 at `geometryBytes_`. For a soft-sector card that cap is **dynamic** — it rises as each track is
 formatted (`setTrackFormat` → `rebuild`). A recognized full disk never grows (its writes stay
-in bounds); a blank one grows track by track as it formats. The board turns it on at mount.
+in bounds); a blank one grows track by track as it formats, and a track that changes size moves
+the tail (above). The board turns it on at mount.
 
 ## The density model
 
@@ -235,6 +385,41 @@ streams-until-INTRQ the same way for each DD track (~10114 structured bytes, com
 tracks from one mechanism, and the VersaFloppy's 5.25″ formats get 6250/12500 from the same one.
 Validate this number against the format program's gap tables, not by "it booted."
 
+## Read Track: one revolution from the ID list
+
+`Read Track` (`E4`) returns one revolution of the track under the head. The chip calls
+`drive->readTrackImage(buf, dataRateBits)` and streams the bytes to the guest. The drive builds
+the revolution from the ID fields that `sectorIdAt` gives, the payloads in the image, and the
+IBM standard gaps:
+
+| Field | FM (single density) | MFM (double density) |
+|---|---|---|
+| gap 4a | 40 × `FF` | 80 × `4E` |
+| index mark | 6 × `00`, `FC` | 12 × `00`, `C2 C2 C2 FC` |
+| gap 1 | 26 × `FF` | 50 × `4E` |
+| ID field, each sector | 6 × `00`, `FE C H R N`, CRC | 12 × `00`, `A1 A1 A1 FE C H R N`, CRC |
+| gap 2 | 11 × `FF` | 22 × `4E` |
+| data field | 6 × `00`, `FB` or `F8`, data, CRC | 12 × `00`, `A1 A1 A1`, `FB` or `F8`, data, CRC |
+| gap 3 | 27 × `FF` | 54 × `4E` |
+| gap 4b | `FF` to the index | `4E` to the index |
+
+- **The length is one revolution**, `revolutionBytes(rate, revsPerSec_)`: 5208 bytes for 8″
+  FM and 10416 for 8″ MFM. Gap 3 gets shorter when the sectors do not fit at the standard
+  length, and gap 4b takes the bytes that are left. A track that does not fit with no gap 3 is
+  cut at the index pulse, because the command ends there.
+- **H is the recorded H**, or the selected side for a made-up ID.
+- **The gap lengths are the only bytes that are made up.** A guest that formatted with its own
+  gap lengths gets the standard lengths back. The ID bytes, the marks and the data are what the
+  guest wrote. Both CRCs are computed with `fieldCrc`, so they always check.
+- **Read Track does not need `setFormatting`.** A board that cannot format still reads a track.
+- **No track, no bytes.** With no disk, or no format for the track, `readTrackImage` returns
+  `false`. With the density check on (`setDensityChecked`), a track recorded at the other
+  density also gives no bytes. The status of Read Track has no error bits, so the chip writes
+  the reason to its log and ends the command.
+
+`tests/trackdecode.h` decodes a track from the IBM layout and not from the drive's code. The
+`floppydrive` and `versafloppy` suites use it to check the bytes.
+
 ## The other chip: the µPD765A
 
 The CompuPro Disk 1 and Disk 1A do not use a WD part. The two boards share one class,
@@ -274,12 +459,12 @@ container that carries its own sector map would fix this — and is explicitly n
 
 ## Deferred
 
-- **Shift-tail resize** — on a `Write Track` that changes a *populated* track's total size,
-  `memmove` the following data by the size delta before `setTrackFormat`, so a partial /
-  out-of-order / cross-density reformat stays correct. Not needed for blank format or a
-  whole-disk ascending reformat.
-- **Read-side density gate** (above): reads validate geometry, not density. Deferred until a
-  workload needs it.
+- **The ID list in the machine state.** `SAVE` and `RESTORE` do not keep the ID list, so a
+  restored machine reads made-up IDs until the guest formats the track again.
+- **The ID map of a mounted `.IMD`.** The conversion to a raw image keeps the payloads and loses
+  the sector order and the deleted marks. Such a disk reads with made-up IDs.
+- **The guest's own gap lengths.** `Write Track` does not keep them, so `Read Track` returns the
+  IBM standard lengths.
 - **A real-CP/M FORMAT/DFORMAT acceptance test.** *Both* densities are now covered end-to-end at
   the **board level** in `tests/test_tarbell.cpp` — the real `FC`/`FB` port discipline, all 77
   tracks, the file growing (256,256 SSSD on the #1011; **499,456 mixed** on the #2022, SD track 0
@@ -321,7 +506,7 @@ container that carries its own sector map would fix this — and is explicitly n
       resolves it by *order* — the format table lists `8dd256` first, so an unforced probe of
       512,512 lands on the SDOS master; `media=8sd-ds` forces the other. When two formats share a
       byte count, list the default first and require `media=` for the other.
-    - **Double-sided blank-grow rides the ascending-slot-order invariant.** A blank double-sided
+    - **Double-sided blank-grow rides the format order.** A blank double-sided
       disk grows contiguously only if the guest's format order matches the image's slot layout, so
       `setExtendsOnWrite` never has to fill a gap. The VersaFloppy lays disks **cylinder-major**
       (interleaved: `T0H0, T0H1, T1H0, …`, per the vf.z80 dumps), and the DDBIOS `FMAT` records

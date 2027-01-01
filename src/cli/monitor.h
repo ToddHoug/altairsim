@@ -9,6 +9,9 @@
 
 #include "core/machine.h"
 
+#include <atomic>
+#include <chrono>
+#include <cstdint>
 #include <fstream>
 #include <functional>
 #include <iosfwd>
@@ -20,6 +23,7 @@ namespace altair {
 
 class Display;      // host/display.h -- the run loop only asks it a question
 class Joystick;     // host/joystick.h -- the host game controllers, for SHOW JOYSTICKS
+class ScriptedStream;  // host/stream.h -- the line a unit is on under --mcp
 class LineEditor;   // cli/lineedit.h -- an interactive command reads follow-up lines through it
 struct Completions; // cli/lineedit.h -- what complete() hands the editor for Tab
 
@@ -31,9 +35,14 @@ bool wiredToConsole(Board& b, const std::string& unit);
 
 // Take the console for keep:keepUnit: disconnect every other serial unit `holds` names, and
 // return one "console taken from <id>:<unit>" line for each. The one routine for the rule --
-// CONNECT ... console calls it, and so does the --mcp console binding (issue #779).
+// CONNECT, SET ... connect= and BOARDS ADD call it, and so does the --mcp console binding
+// (issues #779, #1100).
 std::vector<std::string> takeConsole(Machine& m, const Board* keep, const std::string& keepUnit,
                                      const ConsoleHolds& holds);
+
+// The serial unit that a SET of `key` wires: `unit` itself, or, for a setting of the BOARD
+// (`unit` empty), the one serial line that the board has. Empty when `key` is not `connect`.
+std::string unitWiredBy(Board& b, const std::string& unit, const std::string& key);
 
 class Monitor {
 public:
@@ -62,16 +71,24 @@ public:
     bool failed() const { return failed_; }
     int exitCode() const { return failed_ ? 1 : 0; }
 
+    // How many idle naps this monitor's run loop has taken (#948). A test reads it, from
+    // another thread while RUN runs, to check the nap decision without timing the guest.
+    uint64_t idleNaps() const { return idleNaps_.load(); }
+
     // MCP mode: the server is single-threaded, so a command that enters the unbounded run
     // loop would hang the whole connection. When set, RUN sets PC and returns instead of
     // blocking -- the client advances with the non-blocking `run` tool (mcp/server.h).
     void setMcpMode(bool b) { mcpMode_ = b; }
 
-    // Who holds the console, for SHOW CONSOLE and CONNECT, and how CONNECT ... console takes
-    // it. The defaults are wiredToConsole() and takeConsole() with it. --mcp sets both, to
+    // Who holds the console, for SHOW CONSOLE and CONNECT, and how CONNECT ... console (or a
+    // SET ... connect=console) takes it. The defaults are wiredToConsole() and takeConsole() with it. --mcp sets both, to
     // find the unit on the session's scripted line too, so SHOW CONSOLE names it and CONNECT
     // takes it during the command (issue #779).
-    using ConsoleTaker = std::function<std::vector<std::string>(Board* b, const std::string& unit)>;
+    // CONNECT takes the console after the unit is connected, so a tap that will not open
+    // costs the holder nothing. `had` is the scripted line that the unit was on before, or
+    // null: a unit that connects to the console again keeps the --mcp line that it holds.
+    using ConsoleTaker = std::function<std::vector<std::string>(
+        Board* b, const std::string& unit, const ScriptedStream* had)>;
     void setConsoleHolds(ConsoleHolds h) { consoleHolds_ = std::move(h); }
     void setConsoleTaker(ConsoleTaker t) { consoleTaker_ = std::move(t); }
 
@@ -98,6 +115,9 @@ public:
     // test, an -c script -- and the run loop then never asks.
     static void setDisplay(Display* d);
     static void setJoystick(Joystick* j);
+    // The injected display, for the other front end that drives a Machine: the --mcp server
+    // (mcp/server.cpp) services the window between its requests. Null where it is null above.
+    static Display* display();
 
 private:
     // ---- NUMBER BASE (Patrick, 2026-07-11; was open finding F3) ----
@@ -129,6 +149,10 @@ private:
     // addr(), but a loaded symbol's name resolves to its value first. ONLY for a
     // true address -- never a port or a byte, which addr() also parses (core/symbols.h).
     bool addrSym(const std::string& t, uint32_t& out, std::ostream& err);
+    // addrSym(), and the address must fit in 16 bits: an 8080 has no 10000.
+    bool addrSym16(const std::string& t, uint32_t& out, std::ostream& err);
+    // addr(), and the value must fit in one byte -- a data byte or a port.
+    bool byteVal(const std::string& t, uint32_t& out, std::ostream& err);
     bool count(const std::string& t, uint32_t& out, std::ostream& err);
     bool range(const std::string& t, uint32_t& lo, uint32_t& hi, std::ostream& err);
 
@@ -224,12 +248,10 @@ private:
     std::string renderInsn(const Debugger::InsnRec& rec);
 
     void showBoard(Board* b, std::ostream& out);
+    void showUnit(Board* b, const UnitDef& u, std::ostream& out);  // SHOW <id>:<unit>
     void showBoards(std::ostream& out, const Machine& m);  // the backplane: BOARDS
     void showProps(const std::vector<Property>& ps, std::ostream& out);
 
-    // A sub-unit table's KEYS -- no value column, because the thing they describe does
-    // not exist yet. (Board::subUnitProperties.)
-    void showSchema(const std::vector<Property>& ps, std::ostream& out);
     void showBus(const std::vector<std::string>& args, std::ostream& out);
 
     // SHOW BUS IRQ -- the eight VI lines, who is strapped to them, who is pulling
@@ -243,7 +265,19 @@ private:
     // `stepOver` is NEXT's quiet mode: no preamble banner, no instruction tally,
     // and a clean step-over completion (StopReason::StepTarget) is silent -- only a
     // real stop (ATTN, ^C, HLT, a user breakpoint in the callee) is reported.
-    void runMachine(std::ostream& out, bool stepOver = false);
+    //
+    // `lim` is RUN's UNTIL and TIMEOUT (#1041). `until` stops the run once the guest has
+    // printed that text to the host console AND then waits for a key; `timeoutSec` stops
+    // it after that many wall-clock seconds and sets failed_. Zero values ask for neither.
+    struct RunLimits {
+        std::string until;       // the bytes to match, escapes decoded
+        std::string untilShown;  // the same text as the operator wrote it, for the stop line
+        uint32_t    timeoutSec = 0;
+    };
+    void runMachine(std::ostream& out, bool stepOver, const RunLimits& lim);
+    void runMachine(std::ostream& out, bool stepOver = false) {
+        runMachine(out, stepOver, RunLimits{});
+    }
     void showConsole(std::ostream& out);
     // SET CONSOLE k=v, and CONSOLE k=v, which is the same command spelled short:
     // one key, DEBUG= included. False (and failed_) on a bad key or value.
@@ -255,15 +289,23 @@ private:
     void showDebug(std::ostream& out);  // the diagnostic channels, their flags, the sink
     void showRoms(std::ostream& out);
     void showMounts(std::ostream& out);  // every mountable unit, across every board
+    // FAULT's table: every drive's faults, or one drive's (`only`), with HITS and LEFT.
+    void showFaults(std::ostream& out, Board* only, const std::string& unit);
     void showPaths(std::ostream& out);   // what a path resolves against -- 3 answers
     void showVersion(std::ostream& out); // which build this is, and which commit
     void showClock(std::ostream& out);   // emulated time: T-states since POWER, in seconds
     void showSymbols(const std::vector<std::string>& args, std::ostream& out);
     void flush(std::ostream& out);  // print anything the bus or a board said
 
+    // b:unit was just wired to an endpoint. If that is the console, take it from the unit that
+    // holds it, and say so. `had` is as for ConsoleTaker.
+    void takeConsoleFor(Board& b, const std::string& unit, const ScriptedStream* had,
+                        std::ostream& out);
+
     Machine& m_;
     bool failed_ = false;
     bool quit_ = false;
+    std::atomic<uint64_t> idleNaps_{0};  // see idleNaps()
     bool mcpMode_ = false;  // RUN parks instead of blocking -- see setMcpMode()
     ConsoleHolds consoleHolds_;  // empty = wiredToConsole
     ConsoleTaker consoleTaker_;  // empty = takeConsole() with consoleHolds_
@@ -368,7 +410,7 @@ struct SliceWork {
     uint64_t steps    = 0;  // instructions retired
     uint64_t wrote    = 0;  // bytes the guest SAID -- on any line
     uint64_t received = 0;  // bytes that ARRIVED for it -- on any line
-    uint64_t hungry   = 0;  // times it went looking for a byte and found none
+    uint64_t hungry   = 0;  // status reads that found no byte -- on any line (Board::emptyPolls)
 };
 
 // IS THE GUEST WAITING FOR A HUMAN, or is it working?
@@ -396,11 +438,77 @@ bool unitHoldsDevice(const std::string& state, const std::string& device);
 
 // MAY THE RUN LOOP NAP at an idle prompt this run?
 //
-// Only when the CPU card allows it (`idle`), only on an interactive console, and only when
-// the throttle is NOT pacing. A paced run already sleeps for most of every slice, so a nap
-// saves nothing there -- and a nap taken IN PLACE of the throttle leaves the slice before it
-// unpaced: at 2 MHz a 2,000-instruction slice is about 8 ms of guest time and it got a 4 ms
-// nap, so a guest at a prompt ran 1.3 times its crystal (#606).
-bool mayNap(bool idle, bool anyConsole, bool tty, bool paced);
+// Only when the CPU card allows it (`idle`) and only when the throttle is NOT pacing. A paced
+// run already sleeps for most of every slice, so a nap saves nothing there -- and a nap taken
+// IN PLACE of the throttle leaves the slice before it unpaced: at 2 MHz a 2,000-instruction
+// slice is about 8 ms of guest time and it got a 4 ms nap, so a guest at a prompt ran 1.3
+// times its crystal (#606).
+//
+// WHERE THE CONSOLE IS DOES NOT MATTER (#948). A console on a serial port, a socket or a
+// terminal window waits at a prompt as a console on the host terminal does, and guestIsWaiting
+// reads every line. The one exception: the host console wired to a stdin that is NOT a
+// terminal. That is a script. It has a byte ready or it is at its end, and it never naps.
+bool mayNap(bool idle, bool stdioConsole, bool tty, bool paced);
+
+// THE ACHIEVED CRYSTAL: T-states per real second, published to the CPU card for SHOW
+// (`achieved_hz`). Every loop that runs the guest keeps one -- the monitor's RUN, the MCP
+// `run` tool and the MCP free run (#903: the two MCP loops kept none, and SHOW read 0).
+//
+// The caller passes its own T-state count, so a loop that counts its own (the free run, which
+// a CONFIG LOAD between two slices can give a new machine clock) is not thrown off. The window
+// counts ALL real time -- naps and pacing sleeps too: a machine that naps through a prompt
+// really is retiring few T-states a second, and that is the honest reading. It is sampled long
+// enough (kWindow) that the divide is not noise, short enough that SHOW reflects what the
+// machine is doing now rather than an average over the whole run. A null card is a no-op.
+class AchievedHzMeter {
+public:
+    using clk = std::chrono::steady_clock;
+    static constexpr double kWindow = 0.25;  // seconds; ~4 updates/sec while running
+    static constexpr double kFloor  = 0.02;  // shortest run worth a reading at all
+
+    void start(uint64_t t, clk::time_point now) { t_ = t; w_ = now; }
+
+    // Report and start the next window once this one has kWindow of real time behind it.
+    // True when it did, so a caller can hang other once-a-window work on it.
+    bool sample(CpuCard* card, uint64_t t, clk::time_point now);
+
+    // The tail, when the run stops: a run shorter than one window (a CPU test, a GO to a
+    // HLT) still leaves a reading. Below kFloor the divide is noise, so the last good
+    // sample stands.
+    void finish(CpuCard* card, uint64_t t, clk::time_point now);
+
+private:
+    uint64_t        t_ = 0;
+    clk::time_point w_{};
+};
+
+// THE THROTTLE: how long a run loop sleeps so wall time keeps up with the crystal. The
+// monitor's RUN and the MCP `run` tool use it. (The MCP free run paces between requests,
+// not inside one call, and keeps its own count -- FreeRun in mcp/server.cpp.)
+//
+// The baseline is the T-state and the wall time at which the CURRENT rate began. A new rate
+// starts a new baseline, because the T-states run at the old rate say nothing about the new
+// one. The rate CAN change while a run is under way: SIMCLK asks the Host Bridge for it from
+// inside the guest (#918). A baseline kept from the start of the run counted a whole flat-out
+// build at the new 2 MHz, and the loop then slept for as long as that build "should" have
+// taken at 2 MHz -- tens of seconds of a stopped guest.
+//
+// `hz` is 0 for flat out (Clock::free()), the crystal otherwise. The caller passes its own
+// T-state count and wall time, so a test can drive it with no clock at all.
+class CrystalPacer {
+public:
+    using clk = std::chrono::steady_clock;
+
+    void start(uint64_t t, long long hz, clk::time_point now) { t_ = t; hz_ = hz; w_ = now; }
+
+    // Seconds to sleep now. 0 when flat out, at a new rate (the new baseline starts here), or
+    // when the guest is behind wall time.
+    double sleepFor(uint64_t t, long long hz, clk::time_point now);
+
+private:
+    uint64_t        t_  = 0;
+    long long       hz_ = 0;
+    clk::time_point w_{};
+};
 
 } // namespace altair

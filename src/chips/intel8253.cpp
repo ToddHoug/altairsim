@@ -139,7 +139,17 @@ uint32_t Intel8253::liveCount(const Counter& c, uint64_t now) const {
         uint32_t p = (uint32_t)(e % N);
         return N - p;
     }
-    // Modes 0/1/3/4/5 read back as a plain down-counter that wraps through 0.
+    if (c.mode == 3) {
+        // Square wave: the count steps by 2 and reloads N at each half period, so it never
+        // reads above N or reads 0 (measured on a real SS-1, #908). An odd N reads N, then
+        // N-1 down to 2 in the high half; N again, then N-3 down to 2 in the low half.
+        uint32_t p  = (uint32_t)(e % N);
+        uint32_t hi = (N + 1) / 2;  // the same half periods as outOf()
+        if (p < hi) return p == 0 ? N : N + (N & 1) - 2 * p;
+        uint32_t q = p - hi;
+        return q == 0 ? N : N - (N & 1) - 2 * q;
+    }
+    // Modes 0/1/4/5 read back as a plain down-counter that wraps through 0.
     uint32_t p = (uint32_t)(e % M);
     return (N - p + M) % M;
 }
@@ -209,6 +219,28 @@ uint64_t Intel8253::nextEdge(int n, uint64_t now) const {
 
     if (eNext == 0) return 0;
     return (uint64_t)(c.loadTick_ + (int64_t)eNext);
+}
+
+bool Intel8253::roseBetween(int n, uint64_t from, uint64_t to) const {
+    const Counter& c = c_[n];
+    if (!c.armed || to <= from) return false;
+
+    // In ticks since the load: a rise at elapsed tick r counts when ef < r <= et. A sample
+    // from before the load reads 0, and no mode rises at the load itself.
+    uint32_t N  = effectiveN(c);
+    uint64_t ef = elapsed(c, from), et = elapsed(c, to);
+    switch (c.mode) {
+    case 0:  // the one rise, at terminal count
+        return ef < N && N <= et;
+    case 4:  // the strobe is low for tick N, and OUT rises at N + 1
+        return ef < (uint64_t)N + 1 && (uint64_t)N + 1 <= et;
+    case 2:  // OUT rises at each reload, at every multiple of N
+    case 3:
+        // N = 1 has no low tick: mode 3 stays high, and mode 2 (not a legal count) low.
+        return N >= 2 && et / N > ef / N;
+    default:  // modes 1, 5: no self-driven edge (see outOf)
+        return false;
+    }
 }
 
 uint16_t Intel8253::toBcd(uint32_t v) {

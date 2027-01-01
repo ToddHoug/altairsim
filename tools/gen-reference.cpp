@@ -29,6 +29,7 @@
 //   gen-reference <manual-ref-dir> <monitor-ref-dir>
 
 #include "boards/registry.h"
+#include "boards/s100-memory.h"
 #include "cli/commands.h"
 #include "core/board.h"
 #include "core/machines.h"
@@ -84,7 +85,9 @@ std::string legal(const Property& p) {
         for (char c : p.values) { if (c == '|') o += "\\|"; else o += c; }
         return o;
     }
-    if (p.kind == Kind::Bool) return "`on` \\| `off`";
+    // true | false, as SHOW BOARD prints it (monitor.cpp legalValues): the spelling the
+    // default column, CONFIG SAVE and TOML all use.
+    if (p.kind == Kind::Bool) return "`true` \\| `false`";
     if (p.kind == Kind::Enum) {
         std::string o;
         for (size_t i = 0; i < p.choices.size(); i++) {
@@ -148,7 +151,7 @@ void propTable(std::ostream& o, std::vector<Property>& props) {
         std::string def = readOnly(p) ? "—" : (p.get ? p.get().text(p.radix) : "");
         if (!def.empty() && def != "—") def = "`" + def + "`";
         std::string meaning = cell(p.help);
-        if (readOnly(p)) meaning += " **(read-only — not a key you may set)**";
+        if (readOnly(p)) meaning += " **(show-only — not a key you may set)**";
         if (p.irqJumper) meaning += " *(interrupt strap)*";
         meaning += alsoSpelled(p);
         o << "| `" << p.name << "` | " << kindName(p.kind) << " | " << def << " | "
@@ -162,7 +165,7 @@ void propTable(std::ostream& o, std::vector<Property>& props) {
 // and it is built (Board::subUnitProperties). So there is no Default column: there is
 // nothing to read a default off. And crucially there is NO read-only mark -- propTable
 // stamps that on `!p.set`, and one of these has no setter EITHER, which would print every
-// one of them "(read-only -- not a key you may set)" when in a machine file they are
+// one of them "(show-only -- not a key you may set)" when in a machine file they are
 // nothing BUT settable. The monitor drew exactly this line, showSchema() beside showProps()
 // (src/cli/monitor.cpp); this is the same split, one consumer over.
 void schemaTable(std::ostream& o, std::vector<Property>& props) {
@@ -196,21 +199,26 @@ void schemaTable(std::ostream& o, std::vector<Property>& props) {
 
 // A board's functional group. Every board type must name one (see die()).
 const char* boardCategory(const std::string& n) {
-    if (n == "8080" || n == "z80" || n == "8085" || n == "6800") return "CPU";
+    if (n == "8080" || n == "z80" || n == "8085" || n == "6800" || n == "vgzcb" ||
+        n == "polycpu") return "CPU";
     if (n == "memory" || n == "bankmem" || n == "v2z80rom") return "Memory";
     if (n == "dcdd" || n == "mds" || n == "fdcplus" || n == "hdsk" || n == "versafloppy" ||
-        n == "tarbell" || n == "tarbelldd" || n == "disk1" || n == "disk1a" || n == "16fdc" ||
-        n == "64fdc" || n == "icom" || n == "dualsd" || n == "dualide" || n == "mdsa" || n == "mdsad") return "Disk";
+        n == "tarbell" || n == "tarbelldd" || n == "jadedd" || n == "disk1" || n == "disk1a" || n == "mdriveh" || n == "16fdc" ||
+        n == "64fdc" || n == "icom" || n == "dualsd" || n == "dualide" || n == "mdsa" || n == "mdsad" || n == "vgdmdc" || n == "vgmdc" ||
+        n == "polysd" || n == "polydd") return "Disk";
     if (n == "2sio" || n == "sio" || n == "sbc" || n == "pmmi" ||
-        n == "turnkey" || n == "gsio" || n == "io4" || n == "propio") return "Serial";
+        n == "turnkey" || n == "gsio" || n == "io4" || n == "interfacer1" || n == "propio" || n == "vgbsii" || n == "vgbs") return "Serial";
     if (n == "acr" || n == "uio") return "Tape";
     if (n == "pio" || n == "4pio" || n == "d7a" || n == "music6" || n == "c700" ||
         n == "lpc")
         return "Parallel and printer";
-    if (n == "vdm1" || n == "dazzler" || n == "dazzler2" || n == "vdb8024" || n == "cadzilla") return "Video";
+    if (n == "vdm1" || n == "dazzler" || n == "dazzler2" || n == "vdb8024" || n == "vgfwii" ||
+        n == "polyvti" || n == "cadzilla" || n == "edacvs")
+        return "Video";
     if (n == "sol") return "Systems";  // a whole machine's I/O on one card -- more will come
     if (n == "pb1") return "PROM programmer";
-    if (n == "fp" || n == "virtc" || n == "hostbridge" || n == "ss1" || n == "rtc100")
+    if (n == "fp" || n == "virtc" || n == "hostbridge" || n == "ss1" || n == "rtc100" ||
+        n == "ss100" || n == "fpb" || n == "fujinet")
         return "Other";
     return nullptr;
 }
@@ -231,9 +239,9 @@ const char* commandGroup(const std::string& n) {
     if (n == "BREAK" || n == "NOBREAK" || n == "TRACE" || n == "HISTORY" ||
         n == "DISASM" || n == "SYMBOLS" || n == "WHO") return "Debugging and tracing";
     if (n == "BOARDS" || n == "REGION" || n == "SET" || n == "SHOW" || n == "CONFIG" ||
-        n == "CONSOLE" || n == "MOUNT" || n == "UNMOUNT" || n == "CONNECT" ||
+        n == "CONSOLE" || n == "MOUNT" || n == "UNMOUNT" || n == "FAULT" || n == "CONNECT" ||
         n == "DISCONNECT" || n == "SNAPSHOT" || n == "RESTORE" || n == "MACHINE" ||
-        n == "STARTUP" || n == "DO")
+        n == "STARTUP" || n == "DO" || n == "DISPLAY")
         return "Configuring the machine";
     if (n == "HELP" || n == "QUIT") return "Getting help and leaving";
     return nullptr;
@@ -256,6 +264,7 @@ const char* commandSummary(const std::string& n) {
     if (n == "CONFIG") return "Load or save the whole machine as a TOML file.";
     if (n == "MACHINE") return "Load a built-in machine by name (MACHINE none empties the backplane).";
     if (n == "STARTUP") return "Edit the machine's boot list (the commands CONFIG SAVE saves as startup = [...]).";
+    if (n == "DISPLAY") return "Close every video window until the guest runs again.";
     if (n == "DO") return "Run a file of monitor commands, one per line, as if typed.";
     if (n == "SET") return "Change a property of a board, the console, display, a register, the bus, or the machine.";
     if (n == "SHOW") return "Display the state of a board, the bus, or the machine.";
@@ -276,6 +285,7 @@ const char* commandSummary(const std::string& n) {
     if (n == "DISASM") return "Disassemble memory into instructions.";
     if (n == "SYMBOLS") return "Load or clear a symbol table for disassembly.";
     if (n == "UNMOUNT") return "Take a disk or tape out of a drive.";
+    if (n == "FAULT") return "Make a sector of a mounted disk bad, to test the retry code of a guest.";
     if (n == "DISCONNECT") return "Shortcut for CONNECT <id>:<u> null: unplug the endpoint.";
     if (n == "CONSOLE") return "Shortcut for SHOW CONSOLE and SET CONSOLE.";
     if (n == "CONNECT") return "Attach a serial unit to an endpoint (console, socket, file, ...).";
@@ -412,7 +422,9 @@ void detailBlock(std::ostream& o, const char* detail) {
     // full, platform-independent list -- see endpointHelp() -- so this file stays byte-
     // identical across builds and the docs-reference check cannot break on the printer flag.
     // {topic:...} too: a shortcut (CONSOLE) prints its primary's text (SET CONSOLE).
-    std::string text = expandHelp(detail, endpointHelp(true));
+    // {region-keys} is the [[board.region]] key list, from the memory board's schema.
+    std::string text =
+        expandHelp(detail, endpointHelp(true), keyListHelp(MemoryBoard::regionKeys()));
 
     std::istringstream in(text);
     std::string line;
@@ -583,6 +595,7 @@ void cheatsheet(const std::string& dir) {
          "  -s, --script <f>   run a command script, then exit with its status. Paths in\n"
          "                     it are relative to the script's folder.\n"
          "  -x, --exec <cmd>   run one monitor command (repeatable), then exit.\n"
+         "                     -x and -s stop at the first command that fails.\n"
          "  -i, --interactive  after --script/--exec, stay in the monitor.\n"
          "      --set <text>   change a setting for this run, before the machine's startup\n"
          "                     commands (repeatable). The text is what follows SET at the\n"
@@ -591,10 +604,15 @@ void cheatsheet(const std::string& dir) {
          "      --mcp          MCP server on stdio.\n"
          "      --mirror <sink>  with --mcp: mirror the console so a person can watch and\n"
          "                     take over. socket:PORT (telnet in), or on macOS and Linux\n"
-         "                     pty or pty:LINK (open the link with a terminal program).\n"
-         "                     Add ?ro for watch-only.\n"
+         "                     pty or pty:LINK (open the link with a terminal program), or\n"
+         "                     serial:DEVICE[?baud=N] (a terminal on a real port, 9600 baud\n"
+         "                     8N1 by default). Add ?ro for watch-only.\n"
          "      --log <file>   with --mcp: write what the guest prints to a text file, as\n"
          "                     it prints it. An ordinary file; starts empty each run.\n"
+         "      --tool-log <sink>  with --mcp: show each tool call and its result, so a\n"
+         "                     person can see what the assistant does. A file (starts\n"
+         "                     empty each run), or pty, pty:LINK, socket:PORT or\n"
+         "                     serial:DEVICE as for --mirror. Watch-only.\n"
          "  -v, --version      print the version and exit.\n"
          "  -h, --help         print this help and exit.\n"
          "```\n\n";
@@ -679,10 +697,11 @@ void cheatsheet(const std::string& dir) {
          "\n"
          "[console]                  # the window you started altairsim in -- not a board\n"
          "strip7out = true\n"
-         "base      = octal          # read/print the wire class in split octal (MITS style)\n"
+         "base      = \"octal\"        # read/print the wire class in split octal (MITS style)\n"
          "```\n\n"
          "**Paths:** a path *inside* a machine file is relative to **that file**. A path you\n"
-         "*type* is relative to **your shell**.\n\n";
+         "*type* at the prompt is relative to the folder of **the machine file** that you loaded, or for\n"
+         "a built-in machine, to the folder that you started altairsim in. `SHOW PATHS` prints it.\n\n";
 
     o << "## Endpoints — `CONNECT <id>:<unit> <endpoint>`\n\n"
          "| Endpoint | Is |\n|---|---|\n"

@@ -16,10 +16,10 @@
 // A TelnetStream WRAPS a TcpStream (the same decorator shape as TeeStream and
 // MirrorStream) and runs a TelnetCodec (host/telnet_codec.h) over the bytes that
 // cross it: on each new session it offers the terminal-server options, strips
-// inbound IAC, doubles a data 0xFF, and folds the client's CR LF / CR NUL to a bare
-// CR. The codec is shared with the PMMI modem's answer/dial line, so a person
-// telnetting in behaves whether the far end is a `telnet:` port or a `dial=`/`answer=`
-// modem.
+// inbound IAC, doubles a data 0xFF, folds the client's CR LF / CR NUL to a bare CR,
+// and sends a guest CR that is not followed by LF as CR NUL. The codec is shared with
+// the PMMI modem's answer/dial line, so a person telnetting in behaves whether the far
+// end is a `telnet:` port or a `dial=`/`answer=` modem.
 //
 // Everything else -- carrier, CTS backpressure, DTR-hangup, the line rate, SHOW --
 // is the wrapped TcpStream's, forwarded verbatim. describe() echoes `telnet:...`,
@@ -44,10 +44,10 @@ public:
     // the client, so we ask the far end to echo).
     TelnetStream(std::unique_ptr<TcpStream> inner, std::string spec, bool server);
 
-    std::string describe() const override { return spec_; }
+    std::string doDescribe() const override { return spec_; }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     // Readability is about DECODED data, not raw bytes: the far end may have sent
     // nothing but a negotiation, which the codec eats whole in pump().
@@ -55,6 +55,10 @@ public:
     bool writable() const override { return inner_->writable(); }
     bool pacesItself() const override { return inner_->pacesItself(); }
     bool pacedReceive() const override { return inner_->pacedReceive(); }
+    bool realWire() const override { return inner_->realWire(); }
+    // Decoded bytes the guest has not read, plus raw ones the codec has not reached yet.
+    size_t rxPending() const override { return rxClean_.size() + inner_->rxPending(); }
+    size_t txPending() const override { return inner_->txPending(); }
 
     void flush() override { inner_->flush(); }
     void pump() override;

@@ -85,7 +85,7 @@ public:
 
     // ---- serial units: the SIO's `tty`, delegated to the section ----
     std::vector<UnitDef>  units() const override { return sio_.units(); }
-    std::vector<Property> unitProperties(const std::string& unit) override {
+    std::vector<Property> boardUnitProperties(const std::string& unit) override {
         return sio_.unitProperties(unit);
     }
     bool connect(const std::string& unit, const std::string& endpoint, std::string& err) override;
@@ -94,6 +94,8 @@ public:
     }
     ByteStream* unitStream(const std::string& unit) override { return sio_.unitStream(unit); }
     uint64_t    rxBytes() const override { return sio_.rxBytes(); }
+    // The guest found no byte on a status read (Board::emptyPolls, #948).
+    uint64_t emptyPolls() const override { return sio_.emptyPolls(); }
     std::vector<std::string> drainLog() override;
 
     // ---- PROM sockets: `[[board.socket]]` ----

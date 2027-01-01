@@ -28,18 +28,23 @@ public:
     explicit HostSerialStream(std::unique_ptr<platform::SerialPort> port, std::string spec)
         : port_(std::move(port)), spec_(std::move(spec)) {}
 
-    std::string describe() const override { return spec_; }
+    std::string doDescribe() const override { return spec_; }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     bool readable() const override { return !rx_.empty(); }
     bool writable() const override { return tx_.size() < kTxCap; }
+    size_t rxPending() const override { return rx_.size(); }
+    size_t txPending() const override { return tx_.size(); }
 
     // A real serial port clocks its own wire: the OS delivers bytes at the line's true rate,
     // so there is no emulated receive gap to add. rate=full's instant receive is the point,
     // and an overrun here is a genuine hardware event. (Base ByteStream defaults to true.)
     bool pacedReceive() const override { return false; }
+
+    // A real port: a byte that reaches a receiver held in reset is lost (stream.h).
+    bool realWire() const override { return true; }
 
     void flush() override;
     void pump() override;

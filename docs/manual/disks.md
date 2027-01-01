@@ -395,8 +395,270 @@ continues to try. When the server comes back, the program says so, and saves the
 quit before that, the changes are lost.
 
 TNFS carries only **single-file images**: a floppy, a minidisk, an 8 MB `fdc8mb` disk and a
-cassette tape. The card images of the CompactFlash and SD boards have a second file (`.img` with
-`.geo`), and you cannot mount them over TNFS.
+cassette tape. The name can end in `.img` or in any other extension. A card image of the
+CompactFlash and SD boards has a second file, the `.geo`, and you cannot mount it over TNFS.
+
+A guest can also select images on a TNFS server itself, with FujiNet's own menu. This needs the `fujinet`
+board, which the boards chapter describes.
+
+## Simulate a bad sector: `FAULT`
+
+`FAULT` makes a sector of a mounted disk bad. Use it to test the retry code and the error
+messages of a guest. The disk image does not change. The faults are in the drive, beside the
+image.
+
+These controllers take faults: `tarbell`, `tarbelldd`, `16fdc`, `64fdc`, `versafloppy`,
+`jadedd`, `disk1`, `disk1a`, `dcdd`, `mds`, `mdsa`, `mdsad`, `vgmdc`, `vgdmdc`, `polysd`, `hdsk`, and
+`fdcplus` at drive type 5. Another controller refuses the command:
+
+```
+altairsim> FAULT icom0:drive0 ADD 2/0/1 data
+icom0:drive0: the icom board does not take faults on its disk
+```
+
+### Give a fault
+
+A fault is a sector address, a kind and an optional count:
+
+```
+<track>/<head>/<sector> <kind> [count=N]
+```
+
+- The track, the head and the sector are decimal numbers. Use `*` for all tracks, all heads or
+  all sectors.
+- The sector is the number that the guest asks for. On most soft-sector controllers, the first
+  sector of a track is 1. On the `dcdd` and the `mds`, the sector is the number that the guest
+  reads from the sector position port: 0 to 31 on an 8-inch disk, 0 to 15 on a minidisk. The
+  head is always 0.
+- With no count, the fault is **hard**. The sector fails each time.
+- With `count=N`, the sector fails N times. After that, the sector is good. A test with a count
+  shows that a retry gets past the error.
+
+| Kind | What the controller sees |
+|---|---|
+| `data` | The data field has a CRC error. The guest still gets the data. |
+| `id` | The ID field has a CRC error. The controller does not find the sector. |
+| `missing` | The sector has no ID field. The controller does not find the sector. |
+| `write` | The drive does not write the sector. The controller reports a write fault. |
+
+The controller reports each fault with the status bits of its chip. The `disk1` and `disk1a` have
+a µPD765. The other controllers have a WD17xx.
+
+| Kind | WD17xx status | µPD765 result |
+|---|---|---|
+| `data` | CRC Error (bit 3) | ST0 AT, ST1 DE, ST2 DD |
+| `id` | Record Not Found and CRC Error (bits 4 and 3) | ST0 AT, ST1 DE |
+| `missing` | Record Not Found (bit 4) | ST0 AT, ST1 ND |
+| `write` | Write Fault (bit 5) | ST0 AT and EC |
+
+The `dcdd` and the `mds` have no error bit. The guest reads each sector as 137 raw bytes, and it
+finds an error with its own checks, such as a checksum. A fault on these controllers changes the
+bytes that the guest reads:
+
+| Kind | What the guest reads on a `dcdd` or an `mds` |
+|---|---|
+| `data` | Byte 64 of the sector is wrong, so the checksum of the sector fails. |
+| `id` | Byte 0 gives the wrong track number. |
+| `missing` | Each byte of the sector is 0, as on a sector that was never written. |
+| `write` | The drive does not write the sector. The old bytes stay on the disk. |
+
+On these controllers, a fault occurs when the guest reads the bad byte. A sector that turns
+under the head while the guest does not read it does not use the fault. For example, the CP/M
+BIOS of the 88-DCDD reads a bad sector 12 times. Sector 0 of track 2 holds directory entries. A
+hard fault on that sector gives 12 hits and then the BDOS error:
+
+```
+A>DIR
+Bdos Err On A: Bad Sector
+```
+
+```
+altairsim> FAULT
+  UNIT         FAULT        HITS   LEFT
+  dsk0:drive0  2/0/0 data     12      -
+```
+
+The `fdcplus` takes faults at drive type 5, the 1.5 MB floppy, on `drive0` to `drive3`. Its
+`line` unit refuses faults, because the drive server holds those disks. A track of the 1.5 MB
+floppy is one sector of 10,240 bytes, so the address is `<cylinder>/<side>/0`. The bottom side
+is 0 and the top side is 1. CP/M track t, from 0 to 143, is on cylinder t/2 (rounded down),
+side t mod 2. CP/M tracks 144 to 148 are on side 0 of cylinders 72 to 76.
+
+| Kind | What the `fdcplus` reports at drive type 5 |
+|---|---|
+| `data` | Byte 64 of the track is wrong. The I/O status has Checksum Error (bit 0). |
+| `id` | The I/O status has Track Error (bit 1). The guest still gets the data. |
+| `missing` | The I/O status has End of Sector Too Soon (bit 2), at the next index hole. |
+| `write` | The drive does not write the track. The board reports that the write is done. |
+
+The CP/M BIOS for the 1.5 MB floppy reads a bad track 12 times. The directory is on CP/M track
+1, which is `0/1/0`. A hard `data` fault there gives 12 hits and then
+`Bdos Err On A: Bad Sector`.
+
+The North Star `mdsa` and `mdsad` have no error bit. The guest computes the check character
+after the data of a sector and compares it with the one that it reads. A North Star sector has
+no ID field, so these boards refuse an `id` fault. The address is `<track>/<side>/<sector>`. The
+side is 0, or 1 on a two-sided diskette. The sector is 0 to 9, the number of the hole.
+
+| Kind | What the guest reads on an `mdsa` or an `mdsad` |
+|---|---|
+| `data` | The data, then a wrong check character |
+| `id` | Refused: `a North Star sector has no ID field` |
+| `missing` | No sync character, so the data of the sector never comes |
+| `write` | The drive does not write the sector, and the board does not tell the guest. The old bytes stay on the disk. |
+
+A `data` fault occurs when the guest reads the check character. A `missing` fault occurs one time
+in each turn of the disk in which the guest waits for the data. The CP/M BIOS reads the same
+status byte to wait for the next sector. Because of this, the number of hits on a
+`missing` fault can be one more than the number of tries of the guest. The CP/M 2.23 BIOS of
+`CPM223DQ-48K-SSDD.NSI` reads a bad sector 10 times. Its directory is at `2/0/0`. A hard `data`
+fault there gives 10 hits and then `Bdos Err On A: Bad Sector`.
+
+The Vector Graphic `vgmdc` (Micropolis) and `vgdmdc` (Dual-Mode) have no error bit. A sector is
+a slot of 275 bytes, with a sync byte, a header with the track, the data and a checksum. The
+guest checks each of them. The address is `<track>/<side>/<sector>`. The side is 0, or 1 on a
+two-sided disk. The sector is 0 to 15, the number of the hole.
+
+| Kind | What the guest reads on a `vgmdc` or a `vgdmdc` |
+|---|---|
+| `data` | The data, then a wrong checksum |
+| `id` | A wrong track number in the header |
+| `missing` | No sync byte. The `vgmdc` never starts the read. The `vgdmdc` stores nothing, and its RAM keeps the sector that it read before. |
+| `write` | The drive does not write the sector, and the board does not tell the guest. The old bytes stay on the disk. |
+
+On the `vgmdc`, a `data` or `id` fault occurs when the guest reads the bad byte. A `missing`
+fault occurs one time in each turn of the disk. It occurs when the guest reads the status
+register while the bad sector is under the head. The CP/M BIOS also reads the status register
+one time when it selects the drive. Because of this, the number of hits on a `missing` fault can
+be one more than the number of tries of the guest. On the `vgdmdc`, a fault occurs each time
+that the guest starts a read or a write of the sector. Each CP/M BIOS tries a bad sector more than one time:
+
+| Board | CP/M disk | Directory | Tries before `Bdos Err On A: Bad Sector` |
+|---|---|---|---|
+| `vgmdc` | 56K CP/M 2.20B (VG08) | `2/0/0` | 100 |
+| `vgdmdc` | 56K CP/M 2.22 H | `4/0/0` | 72 |
+
+The PolyMorphic `polysd` has no error bit. The guest checks the sync, the header and the checksum of
+each sector. The address is `<track>/0/<sector>`. The sector is 0 to 9.
+
+| Kind | What the guest reads on a `polysd` |
+|---|---|
+| `data` | The data, then a wrong checksum |
+| `id` | A wrong track number in the header |
+| `missing` | No sync characters, so the sector never comes |
+| `write` | The drive does not write the sector, and the board does not tell the guest. The old bytes stay on the disk. |
+
+The directory of a System 88 disk starts at `0/0/0`. With a hard fault there before the boot, the disk
+ROM reads the sector 20 times. The screen then shows `(Error 0303)` for `data`, and `(Error 0302)` for
+`id` and `missing`. Exec keeps the directory in memory, so a fault that you add later on that sector has
+no effect on `LIST`.
+
+The MITS `hdsk` has its own error byte, CSTAT. A fault sets the bit that the controller sets
+for that error. The address is `<cylinder>/<side>/<sector>`. The cylinder is 0 to 405, the side
+of the platter is 0 or 1, and the sector is 0 to 23. Each drive is one platter.
+
+| Kind | What the `hdsk` reports |
+|---|---|
+| `data` | A read gets the data and CSTAT bit 2, a data CRC error. A write does not use the fault. |
+| `id` | CSTAT bit 3, a header CRC error. The controller does not read or write the sector. |
+| `missing` | CSTAT bit 4, the header has the wrong sector. The controller does not read or write the sector. |
+| `write` | The drive does not write the sector, and the board does not tell the guest. The old bytes stay on the disk. |
+
+A fault occurs each time that the guest gives a Read Sector or a Write Sector command for the
+sector. The HDBL boot PROM and the CP/M BIOS try a bad sector one time:
+
+| Guest | Sector | After a bad read |
+|---|---|---|
+| HDBL boot PROM | `0/0/0` | `LOAD ERR`, and HDBL stops. Start it again for a new boot. |
+| 48K CP/M 2.2b v1.6 | `1/0/0`, the directory | `Bdos Err On A: Bad Sector` |
+
+These steps test a retry on a soft-sector controller, `fdc0`:
+
+1. Mount the disk.
+2. Add the fault. This one gives two CRC errors on track 2, head 0, sector 1:
+
+   ```
+   altairsim> FAULT fdc0:drive0 ADD 2/0/1 data count=2
+   fdc0:drive0: fault 2/0/1 data count=2
+   ```
+
+3. Run the guest.
+4. Type `FAULT` to see the faults of all the drives:
+
+   ```
+   altairsim> FAULT
+     UNIT         FAULT                HITS   LEFT
+     fdc0:drive0  2/0/1 data count=2      2      0
+   ```
+
+`HITS` is the number of times that the fault occurred. `LEFT` is the number of failures before
+the sector is good. `LEFT` is `-` for a hard fault. On this disk, CP/M reads the sector at its
+first `A>` prompt. The BIOS got two CRC errors, read the sector a third time, and continued.
+
+A second `ADD` with the same address and kind replaces the fault, and sets its counts again.
+`SHOW MOUNTS` shows the number of faults beside each disk:
+
+```
+altairsim> SHOW MOUNTS
+  UNIT         KIND  HOLDS
+  fdc0:drive0  disk  cpm22.dsk  (1 fault)
+  fdc0:drive1  disk  (empty)
+  fdc0:drive2  disk  (empty)
+  fdc0:drive3  disk  (empty)
+
+  Paths are AS WRITTEN.  SHOW PATHS says what they are relative to.
+```
+
+### Remove a fault
+
+| Command | What it removes |
+|---|---|
+| `FAULT fdc0:drive0 CLEAR 2/0/1` | each fault at that address |
+| `FAULT fdc0:drive0 CLEAR 2/0/1 data` | the `data` fault at that address |
+| `FAULT fdc0:drive0 CLEAR ALL` | each fault of the drive |
+
+`CLEAR` matches the address as you wrote it. `CLEAR 10/*/*` removes the fault `10/*/*`. It does
+not remove a fault on one sector of track 10.
+
+`MOUNT` and `UNMOUNT` remove the faults of the drive, because the faults are for the disk in it.
+
+### See each fault as it occurs
+
+Turn on the `fault` debug flag of the controller:
+
+```
+altairsim> SET fdc0 DEBUG=fault
+```
+
+The controller then writes a line each time that a fault occurs. The line starts with the
+address of the instruction that the processor ran:
+
+```
+AEC8  fdc0: fault drive0 2/0/1 data hit 1, 1 left
+AEC8  fdc0: fault drive0 2/0/1 data hit 2, 0 left
+```
+
+The flag writes nothing until you turn it on. `SET fdc0 NODEBUG=fault` turns it off. The flag
+changes only the lines. The faults occur and count in the same way with the flag off.
+
+### Faults in the machine file
+
+The `faults` key of a drive gives its faults. Put a `;` between two faults:
+
+```toml
+[[board]]
+type = "tarbell"
+id   = "fdc0"
+
+  [[board.drive]]
+  unit   = 0
+  mount  = "cpm22.dsk"
+  faults = "2/0/1 data count=2; 10/*/* write"
+```
+
+The machine starts with the faults on the disk. `CONFIG SAVE` writes the `faults` key of each
+drive that has faults. A snapshot keeps the faults and their counts, and `RESTORE` gives them
+back.
 
 ## Look at what is in the machine
 

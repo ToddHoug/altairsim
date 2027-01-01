@@ -1,13 +1,20 @@
 #include "test.h"
 
 #include "boards/mits-2sio.h"
+#include "boards/registry.h"
+#include "core/machine.h"
 #include "core/clock.h"
+#include "core/statefile.h"
 #include "host/endpoint.h"
+#include "host/file.h"
+#include "host/filter.h"
 #include "host/stream.h"
 #include "host/tcp.h"
 #include "platform/socket.h"
 
+#include <algorithm>
 #include <chrono>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <thread>
@@ -25,7 +32,7 @@ namespace {
 // ---------------------------------------------------------------------------
 class PinStream : public ByteStream {
 public:
-    std::string describe() const override { return "pins"; }
+    std::string doDescribe() const override { return "pins"; }
 
     size_t read(uint8_t* buf, size_t n) override {
         size_t k = in_.size() < n ? in_.size() : n;
@@ -33,7 +40,7 @@ public:
         in_.erase(0, k);
         return k;
     }
-    size_t write(const uint8_t* buf, size_t n) override {
+    size_t doWrite(const uint8_t* buf, size_t n) override {
         out_.append((const char*)buf, n);
         return n;
     }
@@ -54,6 +61,10 @@ public:
 
     void feed(const std::string& s) { in_ += s; }
 
+    // A real serial port, or a host buffer (the default). See ByteStream::realWire().
+    bool realWire() const override { return wire_; }
+    bool wire_ = false;
+
     LineStatus  st_;
     LineControl ctl_;
     LineParams  params_;
@@ -71,12 +82,23 @@ struct Chip {
     Mc6850     u{"a"};
     PinStream* line = nullptr;
 
-    Chip() {
+    // `init = false` leaves the chip as it powers up: held in its internal power-on
+    // reset, with no OUT from the guest yet.
+    explicit Chip(bool init = true) {
         auto s = std::make_unique<PinStream>();
         line   = s.get();
         u.connect(std::move(s));
         u.powerOn(clk);  // power-on-clear, NOT the guest's master reset. See mc6850.h.
+
+        // ...and the guest's first OUT, which every driver does. The chip comes up held
+        // in its internal power-on reset, and only a master reset releases it (issue
+        // #938). Each test's own control() is then the second OUT of the pair.
+        if (init) u.writeControl(0x03, clk);
     }
+
+    // One character at the word format the chip powers up with (7E2: 11 bits) at the
+    // default 9600 baud.
+    uint64_t charT() const { return (uint64_t)(clk.hz() * 11 / 9600); }
 
     // The control register, written the way a guest writes it. 8N1, and the transmit
     // and receive interrupt bits per the caller.
@@ -143,6 +165,111 @@ void test_lines() {
         lb.setControl(c);
         CHECK(lb.status().carrier, "raise DTR and DCD comes back");
         CHECK(lb.status().dsr, "...and DSR, which is soldered to the same pin");
+    }
+
+    SECTION("Every line counts the bytes the guest sent (#948)");
+    {
+        // A byte sent is the guest working. Only the guest's write sends one, so the line
+        // can count it. (The guest WAITING is counted at the chip, on its status read --
+        // Board::emptyPolls -- because a chip also checks its line for its own reasons.)
+        ScriptedStream s;
+        CHECK(s.txBytes() == 0, "a new line has counted nothing");
+        const uint8_t out[3] = {'x', 'y', 'z'};
+        CHECK(s.write(out, 3) == 3, "the line takes three bytes");
+        s.writeByte('!');
+        CHECK(s.txBytes() == 4, "write() and writeByte() both count");
+
+        // A decorator forwards to the line it wraps, so both levels count. The run loop
+        // reads only the outermost one, the stream the unit holds, so nothing counts twice.
+        auto  inner = std::make_unique<ScriptedStream>();
+        auto* raw   = inner.get();
+        FilterStream f(std::move(inner));
+        f.write(out, 2);
+        CHECK(f.txBytes() == 2 && raw->txBytes() == 2, "both levels counted the bytes");
+
+        // NullStream: nothing plugged in. A guest that writes to it is working, even though
+        // nobody hears it.
+        NullStream n;
+        n.writeByte('q');
+        CHECK(n.txBytes() == 1, "a null line counts too");
+    }
+
+    // EVERY BOARD WITH A SERIAL LINE REPORTS THE GUEST WAITING (#948). The run loop sums
+    // Board::emptyPolls over the backplane; a board that forgets to count makes a guest
+    // polling its line look busy, so the machine never naps. Read every I/O port the board
+    // decodes, with nothing on any line: at least one of those reads is a status read that
+    // finds no byte. This walks the registry, so a new board is checked without a new test.
+    SECTION("Every board with a serial line counts the guest's empty status reads (#948)");
+    {
+        // A line the guest never reads a byte from has nothing to wait for. Each name here
+        // says why; a board is never added to make this test pass.
+        const std::vector<std::string> noReceive = {
+            "c700",     // 88-C700 printer: the line carries only the guest's output
+            "lpc",      // 88-LPC printer: likewise
+            "fdcplus",  // the drive-server link: the board reads it in pump(); the guest
+                        // polls the disk registers, never this line
+        };
+        for (const BoardType& t : boardTypes()) {
+            if (std::find(noReceive.begin(), noReceive.end(), t.name) != noReceive.end()) continue;
+            Machine     m;
+            std::string err;
+            Board*      b = m.add(t.name, "x0", err);
+            if (!b) continue;
+            bool serial = false;
+            for (const auto& u : b->units()) serial = serial || u.kind == UnitKind::Serial;
+            if (!serial) continue;
+            // A guest at a prompt polls for as long as it waits, so the reads go on through
+            // 40 ms of host time: the Flashwriter II counts a wait only after the guest has
+            // polled through two blanking pulses (#976).
+            uint64_t ns = 0;
+            m.bus.busClock().setHostNs([&ns] { return ns; });
+            m.power();
+            for (; ns < 40000000; ns += 250000)
+                for (int port = 0; port < 256; ++port) {
+                    BusCycle c;
+                    c.type = Cycle::IoRead;
+                    c.addr = (uint16_t)port;
+                    if (b->decodes(c)) (void)b->read(c);
+                }
+            CHECK(m.lineActivity().emptyPolls > 0,
+                  (t.name + ": a status read with no byte counts as the guest waiting").c_str());
+        }
+    }
+
+    SECTION("Backlog (#934): what a line holds that the guest has not read");
+    {
+        LoopbackStream lb;
+        CHECK(lb.rxPending() == 0 && lb.txPending() == 0, "a quiet plug holds nothing");
+        const uint8_t abc[] = {'a', 'b', 'c'};
+        lb.write(abc, 3);
+        CHECK(lb.rxPending() == 3, "three bytes looped back, three waiting for the guest");
+        (void)lb.readByte();
+        CHECK(lb.rxPending() == 2, "the guest read one: two left");
+
+        ScriptedStream sc;
+        sc.feed("HELLO");
+        CHECK(sc.rxPending() == 5, "typed five, five waiting");
+        uint8_t b2[2];
+        sc.read(b2, 2);
+        CHECK(sc.rxPending() == 3, "the guest read two: three left");
+        sc.write(abc, 3);
+        CHECK(sc.txPending() == 0, "the guest's output is the test's at once: no tx queue");
+
+        FileStream fs("in:x", std::vector<uint8_t>{'1', '2', '3', '4'}, std::fstream{});
+        CHECK(fs.rxPending() == 4, "a file's unread input counts");
+        (void)fs.readByte();
+        CHECK(fs.rxPending() == 3, "...and goes down as the guest reads it");
+        FileStream punch("out:x", std::nullopt, std::fstream{});
+        CHECK(punch.rxPending() == 0, "a punch with no reader has nothing to receive");
+
+        // A decorator reports the line it wraps -- the filter a unit always has, and the
+        // handle the --mcp console holds.
+        auto        line = std::make_shared<ScriptedStream>();
+        FilterStream f(std::make_unique<SharedStream>(line));
+        line->feed("xyz");
+        CHECK(f.rxPending() == 3, "the filter and the shared handle pass the count through");
+        f.read(b2, 1);
+        CHECK(f.rxPending() == 2, "...and see the read");
     }
 
     SECTION("The strap lives on the CARD (default: grounded)");
@@ -310,8 +437,118 @@ void test_lines() {
         // phone. (It has to be the power-on-clear: a BUS reset cannot touch a 6850 at
         // all -- the chip has no reset pin. See Sio2Board::reset.)
         g.u.powerOn(g.clk);
+        g.control(0x03);  // the guest's master reset, which the power-on hold waits for
         CHECK((g.status() & kDcd) != 0, "still no carrier: a reset cannot fake a pin");
         CHECK(!g.u.irq(g.clk), "...but the pending INTERRUPT is gone, which reset does clear");
+    }
+
+    SECTION("Power-on: the chip is HELD until the guest's master reset (#938)");
+    {
+        // "Internal power-on reset logic detects the power-turn-on transition and holds
+        // the chip in a reset state to prevent erroneous output transitions prior to
+        // initialization; released by the bus-programmed Master Reset." (reference/6850.md)
+        Chip g(false);
+        CHECK((g.status() & kTdre) == 0, "power-on: TDRE is 0");
+        g.tick(5000);
+        CHECK((g.status() & kTdre) == 0, "...and stays 0 however long nobody programs it");
+        CHECK(!g.line->ctl_.rts, "RTS is held negated");
+        CHECK(!g.line->ctl_.brk, "...and there is no break");
+        CHECK(!g.u.irq(g.clk), "...and no interrupt");
+
+        g.u.writeData('X', g.clk);
+        CHECK(g.line->out_.empty(), "a data write sends NOTHING -- the IMDW case");
+
+        // A real divide ratio without a master reset first does not release it: "after
+        // power-on or a power-fail restart, Master Reset must occur first."
+        g.control(k8n1);
+        CHECK((g.status() & kTdre) == 0, "a control word alone does not release the hold");
+        CHECK(!g.line->ctl_.rts, "...RTS is still held");
+        g.u.writeData('X', g.clk);
+        CHECK(g.line->out_.empty(), "...and still nothing is sent");
+
+        g.control(0x03);
+        CHECK((g.status() & kTdre) == 0, "the master reset: held in the reset it started");
+        g.control(k8n1);
+        CHECK((g.status() & kTdre) != 0, "...and the second OUT releases it: TDRE is 1");
+        CHECK(g.line->ctl_.rts, "RTS follows the control register now");
+        g.u.writeData('Y', g.clk);
+        CHECK(g.line->out_ == "Y", "and a data write goes out");
+    }
+
+    SECTION("While held, the receiver is OFF: on a real wire a byte that arrives then is lost");
+    {
+        // The power-on hold, on a real serial port. Eight bytes are on the line from the
+        // start. Two and a half character times pass before the guest's master reset, so
+        // the line delivered two of them to a receiver that was off. Those two are lost and
+        // no more: the bytes are dropped at the line rate, not all at once.
+        Chip g(false);
+        g.line->wire_ = true;
+        g.line->feed("ABCDEFGH");
+        g.tick(g.charT() * 5 / 2);
+        g.control(0x03);
+        g.control(k8n1);
+        CHECK((g.status() & kRdrf) == 0, "nothing was received while held");
+        g.poll();
+        g.tick(5000);
+        CHECK((g.status() & kRdrf) != 0, "after release, the receiver receives");
+        CHECK(g.data() == 'C', "...and A and B were lost while it was off");
+        CHECK(g.u.rxBytes() == 1, "a dropped byte is not counted as received");
+
+        // The guest's own master-reset hold is the same condition.
+        Chip h;
+        h.line->wire_ = true;
+        h.control(k8n1);
+        h.control(0x03);
+        h.line->feed("Q");
+        h.tick(5000);
+        h.poll();
+        CHECK((h.status() & kRdrf) == 0, "held by the guest's master reset: nothing received");
+        h.control(k8n1);
+        h.poll();
+        h.tick(5000);
+        CHECK((h.status() & kRdrf) == 0, "...and the byte that arrived then is gone");
+        h.line->feed("R");
+        h.poll();
+        h.tick(5000);
+        CHECK((h.status() & kRdrf) != 0 && h.data() == 'R', "the next byte is received");
+
+        // A data write during the master-reset hold sends nothing either.
+        h.control(0x03);
+        h.u.writeData('Z', h.clk);
+        CHECK(h.line->out_.empty(), "held by a master reset: a data write sends nothing");
+    }
+
+    SECTION("While held, a host BUFFER keeps its bytes: piped keys wait for the guest");
+    {
+        // The console, a pipe, a file, a socket: not a wire. Keys piped in before the guest
+        // sets the chip up are still there when it does -- a pipe cannot wait for a prompt.
+        Chip g(false);
+        g.line->feed("ABCDEFGH");
+        g.tick(g.charT() * 20);
+        g.poll();
+        CHECK((g.status() & kRdrf) == 0, "held: nothing is received");
+        g.control(0x03);
+        g.control(k8n1);
+        g.poll();
+        g.tick(5000);
+        CHECK((g.status() & kRdrf) != 0 && g.data() == 'A', "after release, the first key is 'A'");
+    }
+
+    SECTION("A snapshot keeps the power-on hold");
+    {
+        Chip g(false);
+        StateWriter w;
+        g.u.serialize(w);
+
+        Chip h;  // master reset already written: not in the power-on hold
+        StateReader r(w.data());
+        h.u.deserialize(r);
+        CHECK(r.ok(), "the state reads back");
+        h.control(k8n1);
+        CHECK((h.status() & kTdre) == 0, "restored: still held, a control word alone does not release it");
+        h.control(0x03);
+        h.control(k8n1);
+        CHECK((h.status() & kTdre) != 0, "...and a master reset does");
     }
 
     SECTION("RTS goes somewhere now, and so does BREAK");
@@ -431,6 +668,50 @@ void test_lines() {
             client->close();
             waitFor([&] { sock.pump(); }, [&] { return !sock.status().carrier; });
             CHECK(!sock.status().carrier, "the client hung up -> CARRIER DROPPED");
+        }
+    }
+
+    SECTION("socket: -- the backlog both ways (#934)");
+    {
+        std::string err;
+        auto listener = listenAnywhere(err);
+        CHECK(listener != nullptr, ("a listening socket: " + err).c_str());
+        if (listener) {
+            uint16_t port = listener->port();
+            TcpListenStream sock(std::move(listener), "socket:test");
+            auto client = platform::connectTcp("127.0.0.1", port, err);
+            // BOTH ENDS (#945). Carrier is the listener's side. The client is a non-blocking
+            // connect that poll() marks established only when it sees the socket writable,
+            // and until then its write() takes nothing. The handshake can finish between the
+            // client's poll() and the listener's pump(), so carrier alone can end the wait
+            // with the client still connecting.
+            waitFor([&] { if (client) client->poll(); sock.pump(); },
+                    [&] { return sock.status().carrier && client && client->established(); });
+            CHECK(sock.status().carrier && client && client->established(),
+                  "connected, on both ends");
+
+            // RECEIVE: the host program's write is over long before the guest reads it.
+            const std::string msg(1000, 'r');
+            CHECK(client && client->write((const uint8_t*)msg.data(), msg.size()) == msg.size(),
+                  "the client sent all 1000 bytes");
+            waitFor([&] { client->poll(); sock.pump(); },
+                    [&] { return sock.rxPending() == msg.size(); });
+            CHECK(sock.rxPending() == 1000, "1000 bytes sent, 1000 waiting for the guest");
+            uint8_t buf[400];
+            sock.read(buf, sizeof buf);
+            CHECK(sock.rxPending() == 600, "the guest read 400: 600 left");
+
+            // TRANSMIT: a client that does not read lets the kernel fill, then tx_.
+            const std::vector<uint8_t> chunk(64 * 1024, 't');
+            for (int i = 0; i < 256 && sock.txPending() == 0; ++i)
+                sock.write(chunk.data(), chunk.size());
+            CHECK(sock.txPending() > 0, "the kernel is full: the guest's bytes wait in altairsim");
+            std::vector<uint8_t> sink(64 * 1024);
+            waitFor([&] { client->poll(); while (client->read(sink.data(), sink.size()) > 0) {}
+                          sock.pump(); },
+                    [&] { return sock.txPending() == 0; });
+            CHECK(sock.txPending() == 0, "the client read it all: nothing left in altairsim");
+            client->close();
         }
     }
 

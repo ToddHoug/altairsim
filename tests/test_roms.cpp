@@ -110,6 +110,34 @@ void test_roms() {
         // sdmonv21 is the SD (VDB-8024 video console, ports 00/01) sibling of msmonr21;
         // same E000 window and size, a different console driver -- and a different CRC.
         {"sdmonv21", 0xE000, 0xE7FF, 2048, 0x4B101B4Bu, true},
+        // PolyMorphic monitor 4.0 for the POLY 88, the first of the three 1K sockets.
+        {"polymon40", 0x0000, 0x03FF, 1024, 0x0BAA1A4Cu, true},
+        // Polex 3.11, for the second socket. The last two bytes of the 1K are not programmed.
+        {"polex311", 0x0400, 0x07FD, 1022, 0x85E5F9C5u, true},
+        // The Helper Monitor 1.2, for the same socket. The last six bytes are not programmed.
+        {"helprmon", 0x0400, 0x07F9, 1018, 0x6F6DE9F7u, true},
+        // Bootmod 1.2, for the third socket. deramp's HEX has the addresses F000-F3F2, where the
+        // code runs after it copies itself. Ours has the socket's address, with the same bytes.
+        {"bootmod", 0x0800, 0x0BF2, 1011, 0x19E0D262u, true},
+        // The PolyMorphic disk ROMs, version 7.5, for the second and third sockets. deramp's one HEX,
+        // cut at 0800.
+        {"polydisk75-2", 0x0400, 0x07FF, 1024, 0x7011F3A3u, true},
+        {"polydisk75-1", 0x0800, 0x0BFF, 1024, 0x9F7570E2u, true},
+        // The PolyMorphic ROMs 8.1, for all three sockets. Made here from deramp's BIN images.
+        {"polymon81", 0x0000, 0x03FF, 1024, 0xF32B2C00u, true},
+        {"polydisk81-2", 0x0400, 0x07FF, 1024, 0x60C4C0FAu, true},
+        {"polydisk81-1", 0x0800, 0x0BFF, 1024, 0x797EF415u, true},
+        // Vector Graphic Monitor 4.3, a binary image with no listing. A .BIN has no address of
+        // its own, so the range starts at 0000; the machine file mounts it at E000.
+        {"vgmon43", 0x0000, 0x0FFF, 4096, 0x29A0FCEEu, true},
+        // Monitors 4.0 and 4.0c, the same: mounted at E000. 4.0c is the 1616 bytes that assemble,
+        // and the sum 78 on Vector's sheet is the sum of those bytes.
+        {"vgmon40",  0x0000, 0x07FF, 2048, 0x95D8858Fu, true},
+        {"vgmon40c", 0x0000, 0x064F, 1616, 0x6662335Cu, true},
+        // Monitor 2.0C, mounted at C000 on vgmz. deramp's HEX with B set to D800.
+        {"vgmon20c", 0x0000, 0x03D5, 982, 0xF1103B3Du, true},
+        // Monitor 4.1, assembled from the listing. Sum 17 where Vector's sheet says 16.
+        {"vgmon41", 0x0000, 0x07FF, 2048, 0x80011EC9u, true},
         // The Tarbell floppy boot PROM: 32 bytes at 0000, shared by the single- and
         // double-density cards. Reads track 0 sector 1 into 0000 and jumps into it (07D).
         {"tarbell-sd", 0x0000, 0x001F, 32, 0x55E3446Du, true},
@@ -134,6 +162,15 @@ void test_roms() {
         {"icom-fd3712-cpm",  0xF000, 0xF3FF, 1024, 0x82361A3Bu, true},
         {"icom-fd3712-fdos", 0xC000, 0xC3FF, 1024, 0x47140DCCu, true},
         {"icom-fd3812-cpm",  0xF000, 0xF3F1, 1010, 0x7FCFCA76u, true},
+        // The Jade Double D host boot PROM (DDBOOT, CP/M 2.2 Release 2): 590 bytes at F000,
+        // assembled by DRI ASM from Jade's own source on the master disk. It starts the board
+        // Z80 and is the console for Jade's BIOS, so it stays mapped while CP/M runs. An ORG
+        // puts the injection module's NMI handler at its offset 0066h, which leaves F1E3-F1EB
+        // unprogrammed (read as FF).
+        {"ddboot",           0xF000, 0xF24D,  590, 0x631C3AD5u, false},
+        // The same PROM patched at Jade's patch points for an 88-2SIO console at 10/11 (INIT
+        // resets the 6850; status bits RDRF/TDRE). Every address, the gap included, is unmoved.
+        {"ddboot-2sio",      0xF000, 0xF24D,  590, 0xA017E174u, false},
         // S100Computers MASTER V6.6, the V2 Z80 CPU board's onboard 28C64 monitor EEPROM
         // (docs/roms.md). Two 4K "pages" both assembled ORG F000, selected by OUT D3H bit 1:
         // master0 = the low page (everyday menu), master1 = the high page (XModem + the SD/CF
@@ -164,6 +201,10 @@ void test_roms() {
         // The CompuPro Disk 1's 2716, a factory dump: eight 256-byte routines, 0-3 for the 8086
         // and 4-7 for the 8080/Z80. The board shows one at 0000 (`routine`).
         {"disk1", 0x0000, 0x07FF, 2048, 0xEBA8EE41u, true},
+        // The three images of the FujiNet S-100 board. The board places them, not a region.
+        {"fuji-bootpage", 0x0000, 0x00FF, 256, 0xB5481F0Du, true},
+        {"fuji-config", 0x0000, 0x4CCB, 19660, 0x096D0F6Au, true},
+        {"fuji-loader", 0x0000, 0x0201, 514, 0x26F678C2u, true},
     };
     for (const auto& c : cases) {
         std::string tag = std::string("builtin:") + c.name;

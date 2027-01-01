@@ -198,9 +198,9 @@ std::vector<UnitDef> UioBoard::units() const {
     return u;
 }
 
-std::vector<Property> UioBoard::unitProperties(const std::string& unit) {
+std::vector<Property> UioBoard::boardUnitProperties(const std::string& unit) {
     if (isSerial(unit)) return serial_.unitProperties(lowerAscii(unit));
-    return CassetteBoardBase::unitProperties(unit);  // the tape's `mode`/`format`/leader/...
+    return CassetteBoardBase::boardUnitProperties(unit);  // the tape's `mode`/`format`/leader/...
 }
 
 bool UioBoard::connect(const std::string& unit, const std::string& endpoint, std::string& err) {
@@ -208,11 +208,7 @@ bool UioBoard::connect(const std::string& unit, const std::string& endpoint, std
         // The Sio2Port has no config dir; the board is the only thing that knows one, so a
         // machine-file in:/out: PATH is rebased here before the resolver opens it.
         std::vector<std::string> paths;
-        std::string              spec = rebaseEndpointPaths(endpoint, [&](const std::string& p) {
-            paths.push_back(p);
-            return resolvePath(p);
-        });
-        if (!serial_.connect(lowerAscii(unit), spec, err)) {
+        if (!serial_.connect(lowerAscii(unit), endpoint, err, &paths)) {
             for (const std::string& p : paths) err += pathNote(p);
             return false;
         }
@@ -236,6 +232,9 @@ ByteStream* UioBoard::unitStream(const std::string& unit) {
 }
 
 uint64_t UioBoard::rxBytes() const { return SerialBoardBase::rxBytes() + serial_.rxBytes(); }
+uint64_t UioBoard::emptyPolls() const {
+    return SerialBoardBase::emptyPolls() + serial_.emptyPolls();
+}
 
 std::vector<std::string> UioBoard::drainLog() {
     std::vector<std::string> out = CassetteBoardBase::drainLog();  // tape codec + cassette UART

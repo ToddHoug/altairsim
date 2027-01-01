@@ -1,5 +1,7 @@
 #include "host/endpoint.h"
 
+#include "core/board.h"  // findProperty
+#include "core/paths.h"
 #include "core/value.h"
 #include "host/console.h"
 #include "host/file.h"
@@ -179,6 +181,18 @@ bool isMirrorSink(const std::string& path) {
     return false;
 }
 
+bool endpointDialsOut(const std::string& spec) {
+    if (spec.find('|') != std::string::npos) return false;
+    const std::string s = canonicalEndpoint(spec);
+    if (!hasScheme(s, "socket:") && !hasScheme(s, "telnet:")) return false;
+    // Past the scheme's own colon, a second one is what makes it HOST:PORT.
+    return s.substr(0, s.find('?')).find(':', 7) != std::string::npos;
+}
+
+bool endpointIsConsole(const std::string& spec) {
+    return isScheme(canonicalEndpoint(spec.substr(0, spec.find('|'))), "console");
+}
+
 std::string canonicalEndpoint(const std::string& spec) {
     // The line (left of the first `|`) may be any endpoint. A sink right of a `|` is a
     // mirror (socket:, pty, serial:) or a log FILE -- and a file's name is never folded.
@@ -285,13 +299,42 @@ std::string rebaseEndpointPaths(const std::string&                              
     return rebaseCanonical(canonicalEndpoint(spec), rebase);
 }
 
+std::string expandTyped(const std::vector<Property>& props, const std::string& key,
+                        const std::string& text) {
+    const Property* p = findProperty(props, key);
+    if (!p) return text;
+    if (p->path) return expandUser(text);
+    if (p->name == "connect") return rebaseEndpointPaths(text, expandUser);
+    return text;
+}
+
+std::unique_ptr<ByteStream> openEndpoint(
+    const std::function<std::unique_ptr<ByteStream>(const std::string&, std::string&)>& open,
+    const std::string& ep, const std::function<std::string(const std::string&)>& rebase,
+    std::string& err, std::vector<std::string>* paths) {
+    if (!open) {
+        err = "no endpoint resolver installed";
+        return nullptr;
+    }
+    const std::string typed = canonicalEndpoint(ep);
+    const std::string spec  = !rebase ? typed : rebaseCanonical(typed, [&](const std::string& p) {
+        if (paths) paths->push_back(p);
+        return rebase(p);
+    });
+    auto s = open(spec, err);
+    // Only when a PATH moved. A spec with no PATH, or none that moved, is opened as typed and
+    // the stream already describes it so.
+    if (s && spec != typed) s->showAs(typed);
+    return s;
+}
+
 std::function<std::unique_ptr<ByteStream>(const std::string&, std::string&)> rebasingResolver(
     std::function<std::unique_ptr<ByteStream>(const std::string&, std::string&)> base,
     std::function<std::string(const std::string&)>                              rebase) {
     if (!rebase) return base;
     return [baseFn = std::move(base), rebaseFn = std::move(rebase)](const std::string& spec,
                                                                     std::string&       err) {
-        return baseFn(rebaseEndpointPaths(spec, rebaseFn), err);
+        return openEndpoint(baseFn, spec, rebaseFn, err);
     };
 }
 

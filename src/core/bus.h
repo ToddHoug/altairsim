@@ -21,6 +21,7 @@ namespace altair {
 
 class Board;
 class Bus;
+class Clock;
 
 enum class Cycle { MemRead, MemWrite, IoRead, IoWrite, IntAck };
 
@@ -90,6 +91,28 @@ struct BusCycle {
 // is confined to the bus<->debugger seam and caught one frame up in Debugger::run.
 struct CycleBreakBefore {};
 
+// A recorded cycle, for HISTORY and for formatting a trace line. Small by design -- a
+// ring of these is cheap enough to keep always, so the flight recorder has already
+// caught what led up to a stop before you ask.
+struct CycleRec {
+    uint64_t t = 0;  // clock T-state at the cycle
+    Cycle type = Cycle::MemRead;
+    uint16_t addr = 0;
+    // WHO drove it and WHO answered, as HANDLES -- indices into Bus::boardHandles(), NOT
+    // pointers and NOT strings. A pointer would dangle once a board left the backplane; a
+    // string would allocate on every record. -1 is "nobody" -- the floating bus for
+    // `responder`, and the processor itself for `master` (a normal cycle originates at the
+    // CPU; only a DMA grant names a board here).
+    int16_t master = -1;     // who ORIGINATED the cycle: -1 = the CPU, else a DMA board
+    int16_t responder = -1;  // who ANSWERED it: -1 = nobody drove (floating bus)
+    uint8_t data = 0;
+    // With type, addr and data, the whole BusCycle: Bus::endRun() shows the last one again.
+    uint8_t status = 0;
+    bool phantom = false;
+    bool dma = false;
+    bool contended = false;
+};
+
 // NOTE there is deliberately NO `origin` field (Cpu/Monitor/Dma). A real
 // backplane cycle carries no such tag -- which is exactly WHY a front-panel
 // DEPOSIT is indistinguishable from a CPU write, and why a real ROM ignores
@@ -149,10 +172,18 @@ struct MapEntry {
     uint32_t lo = 0, hi = 0;  // inclusive
     std::string what;         // "ram", "rom", "read/write"
     std::string note;         // "bank 3", "phantom:all", "empty socket"
+    // The board uses the whole range, but does not drive every address in it: some of them
+    // it only watches. SHOW BUS MAP then prints the range in one row while the board answers
+    // at any address in it. Without this, each run of addresses that answers gets a row.
+    bool whole = false;
 };
 
 class Bus {
 public:
+    Bus() = default;
+    Bus(const Bus&) = delete;  // it points into its own tables, and the boards point at it
+    Bus& operator=(const Bus&) = delete;
+
     void attach(Board* b);
     void detach(Board* b);
     const std::vector<Board*>& boards() const { return boards_; }
@@ -180,12 +211,18 @@ public:
     // left to trust: setVerify(true) re-derives the decode the slow way on
     // every single cycle and screams if it disagrees with the table. The test
     // suite and the CPU validation gate both run with it on.
-    void invalidateDecode() { dirty_ = true; }
+    void invalidateDecode() {
+        dirty_ = true;
+        refreshFast();
+    }
 
     // Paranoid mode: re-derive the decode AND the interrupt wire the slow way, and
     // check them against what we cached -- on every cycle and every instruction.
     // Slower than the original code. That is fine: it is a proof, not a path.
-    void setVerify(bool on) { verify_ = on; }
+    void setVerify(bool on) {
+        verify_ = on;
+        refreshFast();
+    }
     bool verify() const { return verify_; }
 
     // The four cycles. Each is a two-pass affair:
@@ -202,8 +239,27 @@ public:
     // statusFor() -- exactly the behavior before this
     // existed. 0 is safe as "unset" because a real memory-write's word is also 0x00
     // and the fallback reproduces it.
-    uint8_t memRead(uint16_t addr, uint8_t status = 0);
-    void memWrite(uint16_t addr, uint8_t data, uint8_t status = 0);
+    //
+    // THE FAST PATH (DESIGN.md 4.7). Most cycles go to plain RAM or ROM that one board
+    // answers alone, and nobody is watching. Then the cycle is a byte in that board's store
+    // (Board::flatStore) and a HISTORY record, and it is done here, inline. The ONE test
+    // covers every reason not to: refreshFast() takes the table away when there is one.
+    // memReadSlow() and memWriteSlow() are the full cycle, and they define what it does.
+    uint8_t memRead(uint16_t addr, uint8_t status = 0) {
+        const Slot& s = fastRead_[addr >> 8];
+        if (!s.mem) return memReadSlow(addr, status);
+        const uint8_t v = s.mem[addr];
+        record(Cycle::MemRead, addr, v, (uint8_t)(status | statusFor(Cycle::MemRead)), s.phantom,
+               s.handle, false);
+        return v;
+    }
+    void memWrite(uint16_t addr, uint8_t data, uint8_t status = 0) {
+        const Slot& s = fastWrite_[addr >> 8];
+        if (!s.mem) return memWriteSlow(addr, data, status);
+        s.mem[addr] = data;
+        record(Cycle::MemWrite, addr, data, (uint8_t)(status | statusFor(Cycle::MemWrite)),
+               s.phantom, s.handle, false);
+    }
     uint8_t ioRead(uint8_t port, uint8_t status = 0);
     void ioWrite(uint8_t port, uint8_t data, uint8_t status = 0);
 
@@ -235,10 +291,26 @@ public:
     // bus floats to 0xFF and the 8080 executes RST 7. That is not a fallback hack;
     // it is what the metal does, and it is why the PMMI's factory jumper straight
     // to pin 73 yields RST 7 with no vector logic anywhere.
-    bool intPending() const;
+    bool intPending() const {
+        if (verify_) verifyInt();
+        return intCount_ > 0;
+    }
 
     // A board's pin moved. Called by Board::intChanged(), and by nothing else.
     void intWireChanged(bool pulling) { intCount_ += pulling ? 1 : -1; }
+
+    // ---- NMI* -- A WIRE, EXACTLY LIKE pin 73 ----
+    //
+    // Is any enabled board pulling NMI* right now? A level, read once per instruction
+    // by a core that has the pin (the Z80); the 8080 and 8085 cores never read it.
+    // Under setVerify(true) the wire is re-derived the slow way, as for pINT.
+    bool nmiAsserted() const {
+        if (verify_) verifyNmi();
+        return nmiCount_ > 0;
+    }
+
+    // A board's NMI* moved. Called by Board::nmiChanged(), and by nothing else.
+    void nmiWireChanged(bool pulling) { nmiCount_ += pulling ? 1 : -1; }
 
     // ---- pHOLD (pin 74) -- A WIRE, EXACTLY LIKE pin 73 ----
     //
@@ -254,10 +326,24 @@ public:
     // Read every instruction by the run loop's serviceDma(), so -- exactly like
     // intPending()/verifyInt() -- it is where setVerify(true) re-derives the wire the
     // slow way and aborts if a board changed its pHOLD and forgot to say so.
-    bool holdPending() const;
+    bool holdPending() const {
+        if (verify_) verifyHold();
+        return holdCount_ > 0;
+    }
 
     // A board's pHOLD moved. Called by Board::holdChanged(), and by nothing else.
     void holdWireChanged(bool pulling) { holdCount_ += pulling ? 1 : -1; }
+
+    // pHLDA (pin 26): HIGH while a board pulling pHOLD has been granted the bus. It is a
+    // wire every card can see, not a tag on the cycle -- BusCycle still carries no origin.
+    // A card that watches the bus reads it in snoop() to tell a DMA cycle from the CPU's:
+    // the North Star FPB-A takes no operand byte from a cycle with pHLDA high.
+    //
+    // Driven by the run loop's grant (Debugger::serviceDma()), and by nothing else.
+    // `master` is the board that has the bus. It is not a signal: only HISTORY and TRACE
+    // read it, to name who drove a DMA cycle.
+    bool hlda() const { return hlda_; }
+    void setHlda(bool granted, const Board* master = nullptr);
 
     // ---- PRDY/XRDY (pins 72/3) -- READY, AND THE WAIT STATES IT COSTS ----
     //
@@ -306,7 +392,8 @@ public:
     //
     // Every board already sees every cycle -- that is what a backplane IS. An
     // observer watches the SAME stream from outside the backplane, and that is
-    // the whole implementation of BREAK IO, BREAK MEM, TRACE and HISTORY.
+    // the whole implementation of BREAK IO, BREAK MEM and TRACE. HISTORY takes the
+    // same stream at the same point, but the bus writes it (see beginRun below).
     //
     // So those are NOT CPU features and must never live in a core: they are
     // questions about bus cycles, they are answered here, and an 8085 or a Z80
@@ -314,6 +401,32 @@ public:
     using Observer = std::function<void(const BusCycle&)>;
     int observe(Observer fn);   // returns a handle
     void unobserve(int handle);
+
+    // ---- A run, and HISTORY's recorder ----
+    //
+    // The run loop brackets every slice with these two. Between them:
+    //
+    //   - every cycle goes into HISTORY: a fixed ring, overwrite-oldest, written in
+    //     settle() itself. It is on for every run, so it must cost less than an Observer
+    //     does: no std::function, no lookup, one record stored. The monitor's own DUMP and
+    //     DEPOSIT are outside a run and record nothing. The clock gives a record its time.
+    //   - a board that needs only the last cycle (Board::snoopsLastCycleOnly) is not shown
+    //     each one. endRun() shows it the last cycle of the slice, from that ring.
+    void beginRun(const Clock& clock);
+    void endRun();
+    void clearHistory() { histCount_ = runStart_ = 0; }
+
+    // The last `n` cycles, OLDEST FIRST. n past what is held returns all of it.
+    std::vector<CycleRec> history(size_t n) const;
+
+    // The record of the cycle an Observer is being shown. Valid only inside an observer,
+    // and only while the recorder is on.
+    const CycleRec& lastRecord() const { return hist_[(histCount_ - 1) & (kHistoryCap - 1)]; }
+
+    // The board-name table the CycleRec handles index into. attach() gives each id a slot
+    // and the table only ever GROWS, so a record from an earlier run still resolves after
+    // its board is gone, and the same id gets the same handle when it comes back.
+    const std::vector<std::string>& boardHandles() const { return boardHandles_; }
 
     // ---- The pre-access veto (BREAK IO/MEM stops BEFORE the cycle) ----
     //
@@ -331,8 +444,11 @@ public:
     // wires -- the debugger is the only caller. A machine with no cycle breakpoint
     // never installs it and the four cycle paths pay one null-function test.
     using PreAccessVeto = std::function<bool(const BusCycle&)>;
-    void setPreAccessVeto(PreAccessVeto fn) { preVeto_ = std::move(fn); }
-    void clearPreAccessVeto() { preVeto_ = nullptr; }
+    void setPreAccessVeto(PreAccessVeto fn) {
+        preVeto_ = std::move(fn);
+        refreshFast();
+    }
+    void clearPreAccessVeto() { setPreAccessVeto(nullptr); }
 
     // Look without running a cycle -- for DISASM, TRACE and the debugger's
     // display, none of which are allowed to have side effects. Runs the SAME
@@ -345,7 +461,14 @@ public:
     // bytes n peek()s would return. CPU HISTORY reads the opcode and its operands
     // before every instruction, and three separate trips through peek() were a
     // sixth of the run loop's time.
-    void peekBytes(uint16_t addr, uint8_t* out, int n) const;
+    //
+    // The same table as memRead() while the guest runs, so an instruction inside one page
+    // of plain RAM or ROM costs one test and a copy.
+    void peekBytes(uint16_t addr, uint8_t* out, int n) const {
+        const uint8_t* m = fastRead_[addr >> 8].mem;
+        if (!m || (addr & 0xFF) + n > 0x100) return peekBytesSlow(addr, out, n);
+        for (int i = 0; i < n; ++i) out[i] = m[addr + i];
+    }
 
     // Reverse lookup: who answers here, and why. Backs WHO and the contention
     // detector. Returns every board that ACTUALLY decodes -- so a board that is
@@ -466,6 +589,9 @@ private:
         Board* who = nullptr;   // the single board that drives. null: nobody -> floats 0xFF
         bool phantom = false;   // PHANTOM* as resolved for this page and this cycle class
         bool slow = false;      // more than one driver. Contention: take the exact path.
+        int16_t handle = -1;    // who->busHandle(), for the HISTORY record. -1: nobody
+        // who->flatStore(), for a memory page that is not slow. null: only who can answer.
+        uint8_t* mem = nullptr;
     };
 
     // MEMORY DECODE IS PAGE-GRANULAR (256 bytes), and that is a CONTRACT on
@@ -476,20 +602,52 @@ private:
     Slot memRead_[256], memWrite_[256];
     Slot ioRead_[256], ioWrite_[256];
 
+    // What memRead() and memWrite() look in: the two memory tables above, or kNoStore, in
+    // which no page has a store, so every cycle takes the full path.
+    static const Slot kNoStore[256];
+    const Slot* fastRead_ = kNoStore;
+    const Slot* fastWrite_ = kNoStore;
+
+    // CHOOSE BETWEEN THEM. The real tables need ALL of these. Whatever changes one of them
+    // calls this, and that is what lets the fast path make one test and not seven:
+    //   - a run is in progress (the record needs its clock, and the monitor reads
+    //     lastUnclaimed() after its own cycles, which the fast path does not set);
+    //   - the tables are clean, and nobody asked to have them checked;
+    //   - no cycle breakpoint, no observer, and no board that watches every cycle.
+    void refreshFast() {
+        const bool ok = histClock_ && !dirty_ && !verify_ && !preVeto_ && observers_.empty() &&
+                        snoopers_.empty();
+        fastRead_ = ok ? memRead_ : kNoStore;
+        fastWrite_ = ok ? memWrite_ : kNoStore;
+    }
+
+    void peekBytesSlow(uint16_t addr, uint8_t* out, int n) const;
+    uint8_t memReadSlow(uint16_t addr, uint8_t status);
+    void memWriteSlow(uint16_t addr, uint8_t data, uint8_t status);
+
     Slot resolve(Cycle t, uint16_t addr) const;
     void rebuild();
     void verifySlot(const BusCycle& c, const Slot& s) const;
+    void verifyStore(const BusCycle& c, const Slot& s) const;
     void verifyInt() const;
+    void verifyNmi() const;
     void verifyHold() const;
 
     // pINT as a WIRE-OR: how many enabled boards are pulling it down right now.
     // Maintained by intWireChanged(); never recomputed on the hot path.
     int intCount_ = 0;
 
+    // NMI* as a WIRE-OR, the same way. Maintained by nmiWireChanged().
+    int nmiCount_ = 0;
+
     // pHOLD as a WIRE-OR: how many enabled boards want the bus right now. Maintained
     // by holdWireChanged(); read once per instruction as holdPending(), so a machine
     // with no DMA card in it pays a single integer test and never a per-board poll.
     int holdCount_ = 0;
+
+    // pHLDA, as the grant loop drives it (hlda()).
+    bool hlda_ = false;
+    int16_t masterHandle_ = -1;  // who holds the bus while it is high, for the recorder
 
     // READY wait states pushed by the boards for the cycles of the instruction in
     // flight (addWaitStates()); the run loop drains it at the boundary.
@@ -517,6 +675,7 @@ private:
 
     // The exact path. THIS IS THE DEFINITION OF CORRECTNESS; the tables above are
     // a cache OF it, and the verifier checks them AGAINST it.
+    bool    latchedOnBoard(const BusCycle& c) const;  // Board::latchesWrite, over the snoopers
     uint8_t memReadExact(uint16_t addr, uint8_t status = 0);
     void memWriteExact(uint16_t addr, uint8_t data, uint8_t status = 0);
     uint8_t ioReadExact(uint8_t port, uint8_t status = 0);
@@ -529,6 +688,27 @@ private:
     // does -- so calling snoop() on every card on every cycle was N virtual calls
     // to reach a do-nothing default. They opt in with Board::wantsSnoop().
     std::vector<Board*> snoopers_;
+    // ...and those of them that need only the last cycle of a run (snoopsLastCycleOnly).
+    // A board is in one list or the other.
+    std::vector<Board*> lastCycleSnoopers_;
+
+    // THE FALLBACK status word, derivable from the cycle TYPE alone -- used only when no
+    // master annotated the cycle (a monitor memory poke or a DMA transfer, neither of
+    // which asserts an 8080 status word). The 8080/Z80 CPU is the real GENERATOR: it asserts the
+    // full word (M1, STACK, ...) on the cycle it originates, and this fallback is a subset
+    // of that word, so settle()'s OR (below) never corrupts a master-supplied one. WO* is
+    // active low: set on reads/inputs, clear on writes/outputs. M1/HLTA/STACK are never in
+    // the fallback -- they need CPU knowledge the cycle type discards (see Status8080).
+    static constexpr uint8_t statusFor(Cycle t) {
+        switch (t) {
+            case Cycle::MemRead:  return StMemR | StWo;  // 0x82
+            case Cycle::MemWrite: return 0;              // WO* = 0 on a write
+            case Cycle::IoRead:   return StInp  | StWo;  // 0x42
+            case Cycle::IoWrite:  return StOut;          // 0x10, WO* = 0
+            case Cycle::IntAck:   return StInta | StWo;  // 0x03 (an input-like cycle)
+        }
+        return 0;
+    }
 
     // Third pass, once per cycle: show the completed cycle to every board.
     // The bus is not notifying anyone -- the cycle was on the backplane the whole
@@ -555,6 +735,30 @@ private:
 
     std::vector<std::pair<int, Observer>> observers_;
     int nextObserver_ = 1;
+
+    // HISTORY's ring. histCount_ counts every cycle recorded, so its low bits are the next
+    // slot. The capacity is a power of two for that reason. Allocated by the first run.
+    static constexpr size_t kHistoryCap = 8192;
+    static_assert((kHistoryCap & (kHistoryCap - 1)) == 0);
+    void record(Cycle type, uint16_t addr, uint8_t data, uint8_t status, bool phantom,
+                int16_t responder, bool contended) {
+        CycleRec& r = hist_[histCount_++ & (kHistoryCap - 1)];
+        r.t = histClock_->now();
+        r.type = type;
+        r.addr = addr;
+        r.master = masterHandle_;
+        r.responder = responder;
+        r.data = data;
+        r.status = status;
+        r.phantom = phantom;
+        r.dma = hlda_;
+        r.contended = contended;
+    }
+    std::vector<CycleRec> hist_;
+    uint64_t histCount_ = 0;
+    uint64_t runStart_ = 0;             // histCount_ when the run began
+    const Clock* histClock_ = nullptr;  // null: no run in progress, so not recording
+    std::vector<std::string> boardHandles_;
 
     // The pre-access veto -- null unless the debugger has installed one for a run
     // that carries a cycle breakpoint. See setPreAccessVeto.

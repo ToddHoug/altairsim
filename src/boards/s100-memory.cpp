@@ -3,6 +3,7 @@
 #include "core/roms.h"
 #include "core/statefile.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <cstring>
@@ -18,10 +19,11 @@ std::string Region::describe() const {
     char buf[128];
     if (kind == RegionKind::Rom && size == 0)
         std::snprintf(buf, sizeof buf, "rom  %04X       (empty socket)", at);
-    else if (kind == RegionKind::Rom)
-        std::snprintf(buf, sizeof buf, "rom  %04X-%04X  %s", at,
-                      (unsigned)(at + size - 1), mount.c_str());
-    else if (size >= 1024 && size % 1024 == 0)
+    else if (kind == RegionKind::Rom) {
+        // The mount path has no length limit, so it goes on after the buffer (#905).
+        std::snprintf(buf, sizeof buf, "rom  %04X-%04X  ", at, (unsigned)(at + size - 1));
+        return std::string(buf) + mount;
+    } else if (size >= 1024 && size % 1024 == 0)
         std::snprintf(buf, sizeof buf, "ram  %04X-%04X  %uK", at, (unsigned)(at + size - 1),
                       (unsigned)(size / 1024));
     else
@@ -209,8 +211,8 @@ void MemoryBoard::fillRam() {
 // The store is a flat 64K -- one plane, a bus address is its own offset. This just
 // makes sure it exists before the first region fill; only POWER loses memory.
 void MemoryBoard::growStore() {
-    if (store_.size() == 0x10000) return;
-    store_.resize(0x10000, 0x00);
+    if (store_.size() == kStore) return;
+    store_.resize(kStore, 0x00);
     fillRam();
 }
 
@@ -303,7 +305,7 @@ void MemoryBoard::power() {
     // Real static RAM does not come up zeroed. `fill = random` is the honest
     // default, because software that ASSUMES zeroed memory is buggy software, and
     // a zero-filling simulator will never once catch it.
-    store_.assign(0x10000, 0x00);
+    store_.assign(kStore, 0x00);
     fillRam();
     for (size_t i = 0; i < regions_.size(); ++i) {
         if (regions_[i].kind != RegionKind::Rom) continue;
@@ -321,10 +323,14 @@ void MemoryBoard::serialize(StateWriter& w) const {
 
 void MemoryBoard::deserialize(StateReader& r) {
     Board::deserialize(r);
-    // The store is assigned wholesale -- this is the one board where restore must
+    // The whole store is replaced -- this is the one board where restore must
     // NOT run the power() path, which re-fills RAM and re-reads ROM over exactly
     // these bytes. The regions and page map are config, unchanged and already built.
-    store_ = r.blob();
+    //
+    // COPIED IN, never assigned: the store must not move (flatStore()), and it must keep
+    // its size whatever length the file gives.
+    const std::vector<uint8_t> saved = r.blob();
+    std::copy_n(saved.begin(), std::min(saved.size(), store_.size()), store_.begin());
 }
 
 bool MemoryBoard::blit(const Image& img, std::string& err) {
@@ -479,8 +485,15 @@ std::vector<MapEntry> MemoryBoard::memMap() const {
 // The radix is the property's own and it is the whole of DESIGN.md 10.0.1 in four lines: `at`
 // is an address, the machine sees it, it is HEX; `size` is a count, the machine never sees it,
 // it is DECIMAL -- and takes a K or an M free, from the one number parser.
+//
+// Static, because the keys are the board TYPE's, not one board's: HELP REGION lists them with
+// no memory board in the machine at all.
 std::vector<Property> MemoryBoard::subUnitProperties(const std::string& table) const {
     if (table != "region") return {};
+    return regionKeys();
+}
+
+std::vector<Property> MemoryBoard::regionKeys() {
     std::vector<Property> p;
     {
         Property x;
@@ -515,6 +528,7 @@ std::vector<Property> MemoryBoard::subUnitProperties(const std::string& table) c
         x.name = "mount";
         x.help = "The ROM image. A file (relative to THIS FILE), or builtin:<name>";
         x.kind = Kind::Str;
+        x.path = true;  // REGION ADD takes it typed
         p.push_back(std::move(x));
     }
     {

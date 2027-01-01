@@ -12,69 +12,544 @@ register, the bit or the command that was wrong.
 
 ## Unreleased
 
-**`bankmem card=expandoram2` uses only the low four bits of the page byte.** Before, the board
-took the whole byte written to port `FF` as the page. `OUT FF 13` was refused as page 19, and the
-old page stayed live. The real board latches only D0–D3, so `OUT FF 13` now selects page 3. A
-page that no board carries now leaves its addresses empty, and the common RAM continues to
-answer. Before, such a page left the old page live. The ExpandoRAM II's page `A` is now there. With
-`partition = "ex32"` it is a 32K page, and `ram = 384` gives pages 0–`A`. With
-`partition = "ex48"` it is 16K at `8000`, and `ram = 512` gives pages 0–9 and `A`. The SD Systems
-banked CP/M 3 disk writes only pages 0–4 and boots as before.
+**New board: the EDA Color Video & Sound Generator, `edacvs`.** This 1980 board has a TMS9918A
+video chip with 16 KB of its own RAM, and an AY-3-8910 sound chip.
 
-**New: `bankmem card=expandoram3`, the SD Systems ExpandoRAM III.** The guest writes a page
-number to port `FF`, and the board uses only the low four bits. `ram = 256` is one board, with
-pages 0–4. `ram = 512` is two boards, with pages 0–9. `config = "cpm"` puts 48K pages under 16K
-of common RAM at `C000`. `config = "oasis"` puts the common RAM at `0000`. `bank_enable` sets
-the bank switches of S3. A page that has no RAM on the boards leaves its addresses empty, and
-the common RAM continues to answer. The SD Systems banked CP/M 3 disk for the ExpandoRAM II
-boots unchanged with `config = "cpm"`.
+- The picture opens in a window. The board has the Graphics I, Graphics II, Multicolor and Text
+  modes, 16 colors and 32 sprites. Set `vdp=9918` for the first version of the chip, which has no
+  Graphics II.
+- The sound chip has three tone channels, noise and an envelope. The sound needs a crystal, for
+  example `SET cpu0 clock_hz=2000000`.
+- The board decodes four ports from `80`. Its 60 Hz interrupt goes to `vi0` to `vi7`, or to nothing.
+- The board can read two joysticks through the sound chip, with the circuit of the MSX computers. For
+  example, `SET cvs0 joystick1=auto` uses gamepad 0 or the arrow keys. The default is `none`.
 
-**The manual now says how `bankmem card=expandoram2` counts `ram` with a partition.** The
-ExpandoRAM II's 32K and 48K PROM maps are for boards of 16K chips. With `ex48` or `ex32`,
-`ram` counts those 64K boards, so `ram = 256` with `ex48` is four boards. Before, the manual
-said that the PROM map could not be copied. The map is now read from a clean copy of the
-ExpandoRAM II manual.
+**New board: the FujiNet S-100 board, `fujinet`, and a machine that has it.** It gives a guest disk
+images, a modem and a printer from FujiNet. It needs `fujinet-pc`, the FujiNet program for your
+computer, which is not in the package. No real board exists yet, so nobody has compared it with hardware.
 
-**Two CADzilla ACRTC command errors are corrected.** These were found on two real boards.
+- `altairsim fujinet` starts CONFIG, the setup program of FujiNet. CONFIG puts disk images in eight
+  drive slots, and boots slot 1. The *User Manual* has the steps to boot CP/M.
+- The board has a disk controller at `08`, with the registers of the 88-DCDD. It has a 2SIO at `14` for the
+  modem and the printer. The FujiBus pipe is at `A0`, and the boot page is at `FF00`.
+- The boot page, CONFIG and the boot loader are three new ROMs from the FujiNet project. Their license
+  is GPL-3.0, and its text is in the package.
 
-- WPTN read its count *n* as a count of bytes, as the HD63484 manual says on page WPTN-1. The
-  real chip reads *n* as a count of words. A guest that sent the correct count loaded only half
-  of its pattern words. The ACRTC read the other half as commands. Now `WPTN` with *n* = 1 and
-  one word ends after that word, as on the board.
-- RPR returned 0 in some bits of Pr06, Pr0C and Pr0D, as Figure 5.25 of the manual shows. The
-  real chip returns all 16 bits that the guest wrote. RPR now returns them also.
+**New: `SAVE` writes 8080 source that `ASM` can assemble** (issue #1083). The source gives the same bytes
+as memory. For example, `SAVE altmon.asm F800-FBFF ENTRY=F800,F81F` follows the jumps and calls from the
+two addresses. It writes the bytes that it reaches as instructions, and all other bytes as `DB`.
 
-The test disk of drawdemo now sends the count of words. The pictures that drawdemo draws do not
-change.
+- `SAVE` prints the `DB` ranges and each `PCHL`, which it cannot follow. If a `DB` range is code, add
+  its address to `ENTRY=` and save again. The Debugger guide has the steps.
+- Loaded symbols become labels. With a processor that is not an 8080, add `CPU=8080`.
+- **A name that ends in `.ASM` now selects this format.** Before, `SAVE x.asm` wrote a flat binary. For
+  a flat binary, add `FORMAT=BIN`.
+- `SAVE` gives an error for a word after the range that it does not know. Before, it ignored the word.
+  **A `SAVE` command that worked before can be refused now.**
 
-**Snapshots are now version 6.** A snapshot now holds the new ACRTC register bits of a CADzilla
-board. `RESTORE` reads a snapshot from 1.3.5, and the CADzilla board in it starts as at power-on.
+**The PolyMorphic double-density controller, `polydd`, has the three straps of the real board** (issue
+#1069). The defaults give the same board as before.
 
-**The manual now says when the printer's idle flush runs and what ends a job with `?idle=0`.**
-A job's idle timer runs on the host's clock, so the job prints `?idle=N` seconds after the
-last byte even while the machine is stopped at the `altairsim>` prompt. In a session run
-from a pipe or a script, or with `?idle=0`, the job waits until you `DISCONNECT`, load
-another machine or quit, unless a form feed (`?onff`) or the `?max` ceiling ends it first.
-The examples now say that `linewriter` is the name of the print queue.
+- `sides=1` is for one-sided drives. Before, the board always told the guest that a disk had 1400
+  sectors. A guest could write past sector 699 of a one-sided disk, and its image grew. Now the board
+  answers 700 sectors, and a request past the end gets error `01`.
+- `tracks=77` is for the Micropolis 1015 MOD II. A one-sided disk then has 1540 sectors.
+- `timing=fast` selects the drive table for fast two-sided drives, `05 23 0F 23 FA 00`.
+- A snapshot from an earlier version does not restore the `polydd` board. The board starts as at
+  power-on, and the monitor says so.
 
-**The manual and the quick start now say to start the macOS program from a terminal, not with
-a double-click.** Finder refuses a double-click on the notarized `altairsim`, online or
-offline, because Finder checks the file as a document. The manual keeps the `xattr` command
-for a Mac that cannot reach Apple.
+**The raster counter of the `cadzilla` board counts** (issue #1089). Before, register `80` of the ACRTC
+always read 0, so a guest could not find the end of a frame. The CADzilla test program `CZDIAG` now
+passes its raster counter test and measures the pixel clock.
 
-**`RESTORE` reads a snapshot from an earlier release.** Before, `RESTORE` refused a snapshot
-when its format version was not the newest. It also refused a snapshot when one board was
-added, removed or changed. A snapshot from 1.3.4 could not go into 1.3.5. Now `RESTORE` matches
-the boards by id and type and restores each match. It prints a line for each board that it
-cannot restore, and that board starts as at power-on. For example, a 1.3.4 snapshot of a
-machine with an SS-1 board restores all the boards except the `ss1` board. The SS-1 timer
-state changed in 1.3.5. The MCP `restore` tool gives these lines in `not_restored`.
+- The board takes a new start address once a frame, immediately before the picture starts, as the real
+  chip does. Before, the new address showed at once. A program that changes buffers too late now
+  tears here too.
+- `RPR` gives back every bit written to `Pr06`, `Pr0C` and `Pr0D`, as the real chip does (issue
+  #1090). Before, the bits that the chip does not use read 0, and `CZDIAG` reported a failure.
+- A snapshot from an earlier version does not restore the `cadzilla` board. The board starts as at
+  power-on, and the monitor says so.
 
-**A gamepad resting slightly off center keeps GOTCHA's direction correct.** Each host
-gamepad axis now reads zero within one eighth of full deflection from center. Before,
-GOTCHA's adjustment for the resting position could wrap a full move into the opposite
-direction. Full deflection still reads `7F` or `81`, and Dazzle Doodle's drawing range
-is unchanged.
+**The simulator runs more than twice as fast when `clock_hz` is 0.** One test
+boots the `cpm22-buffered` example, starts MBASIC and runs `FOR I=1 TO 30000:X=SIN(I):NEXT`. On an
+Apple M4 it took 8.0 seconds, and now takes 3.3 seconds. The guest runs the same instructions in the same number of T-states. A machine with a
+crystal keeps its speed and uses less of the host's processor. A machine with a board that watches
+every bus cycle, such as `tarbell`, gains less.
+
+**Fixes.**
+
+- **A mistake in a machine file is an error that gives the line** (issue #1071). Before, the
+  simulator ignored some mistakes or read them as something else: `startup = "RUN FF00"` and
+  `startup = [RUN]` gave an empty list, and `mount = my_disk.dsk` looked for `mydisk.dsk`. Text now
+  needs quotes, a `startup` list needs brackets and commas, and a `unit` must be a drive that the
+  board has. **A machine file that loaded before can be refused now.**
+- **Correct machine files that failed now load.** A `]` in a `startup` command ended the list, so
+  `CONFIG LOAD` could refuse a file that `CONFIG SAVE` wrote. A `startup` command in single quotes
+  was ignored. A UTF-8 byte-order mark gave an error on the first line. `unit = 0x1` selected drive
+  0, and `unit = $1` ended the program.
+- **`readonly = "True"` in a `[[board.drive]]` table protects the disk.** Before, ten disk boards
+  accepted `True`, `Yes` and `ON` with no message and mounted the disk writable. `writeprotect` and
+  `create` had the same fault.
+- **`SYMBOLS LOAD` loads a label that is alone on its line in an `ASM` or `MAC` listing** (issue #1087).
+  Before, it left out the label with no message, because the listing has no address on that line. For
+  example, `AMON.PRN` lost 21 labels, and `BREAK MAIN` did not work. If the listing does not show the
+  address of a label, the command now prints its name.
+- **A `SYMBOLS LOAD` that is refused does not change the symbols.** Before, a relocatable `M80`
+  listing gave the error, but `REPLACE` had already removed your symbols.
+- **`CONFIG SAVE` keeps a symbol file that only changes symbols.** Before, it left out a file
+  whose names were all in the table already. If you loaded `v1.sym` and then `v2.sym` with the same
+  names, the saved machine loaded only `v1.sym`, and `START` went back to its old address. The saved
+  machine also loads the files in the same order as you did, and no longer leaves out `v2.sym` when
+  `startup` loads `myv2.sym`.
+- **Under `--mcp`, a reply has the `id` that the client sent, with every digit** (issue #1072).
+  Before, `1766893778123456` came back as `1.76689e+15`, and a cancel for one request could stop the
+  `run` of another.
+- **Under `--mcp`, text and drive numbers are read correctly.** Bytes that only look like UTF-8,
+  such as `C0 80`, made a reply that is not valid, or reached the guest changed. A character above
+  `U+FFFF`, sent as two `\u` escapes, was refused. A very long drive number in `mount` or
+  `disk_fault_add` ended the simulator.
+- **Under `--mcp`, `SET CONSOLE log=FILE` records what the guest prints** (issue #1096). Before, the
+  command made the file and never wrote to it. `TYPE` and `PASTE` now type at the unit that holds the
+  console. Before, they could type at an earlier unit that was connected to `scripted`.
+- **Each command that connects a unit to the console takes the console** (issues #1098 and #1100).
+  Before, `SET sio0:b connect=console` and `CONNECT sio0:b console|log.txt` did not take it from
+  `sio0:a`, and the two units read one keyboard. Under `--mcp`, a `CONNECT` with a log file on the
+  console unit left the session with no console. **A machine file that connects two units to the
+  console, one of them with a log file or a mirror, can be refused now.**
+- **A relative path at the monitor or in an MCP tool starts from the folder of the machine file**
+  (issues #1095 and #1097). Before, `SET CONSOLE log=` and the MCP tools `mem_load`, `mem_save`,
+  `snapshot` and `restore` used the folder that you started the program from. `mem_load` could not
+  find a file that `SAVE` wrote. **A relative path in these five can name a different file now.** The
+  rule is the same for `log` in `[console]`. It is also the same for `hostdir` in `BOARDS ADD`, which
+  used the folder that you started the program from.
+- **A `~` is your home folder in every path that you type or give to an MCP tool, and never in a
+  machine file** (issue #1101). Before, `CONNECT sio0:b out:~/s.txt` failed when the machine file was
+  in another folder. A `~` in a machine file worked only when you started `altairsim` in the folder of
+  that file. **A machine file or a script with a `~` in a path can be refused now.** Give a full path.
+- **One `run` over `--mcp` reaches `A>` in each cold boot of Vector CP/M 2.22 H** (issue #1076). The
+  Flashwriter II counted one vertical blanking start too many after a gap in status reads, so `run`
+  could stop as `idle` too early.
+
+- **The debugger sees the boot PROM of the `tarbell`, `tarbelldd`, `16fdc` and `64fdc` boards** (issue
+  #1093). Before, `DISASM`, `HISTORY` and `STEP` showed `FF`, an `RST` instruction, for each byte of
+  the PROM. `NEXT` took the `FF` for a call. For example, `NEXT` at `0000` in the `tarbell` machine
+  ran the guest, and now stops at `0002`. Under `--mcp`, `mem_save` wrote `FF` for the PROM, and
+  `mem_search` did not find its bytes.
+- **The `fpb` board drives only the lines that the real FPB-A drives** (issue #1107). Before, a DATAIN
+  read of a busy board gave `00`, and now gives `7F`: the board pulls bit 7 low, and the other bits
+  float high. `FPBASIC` tests only bit 7, so it works as before. The board also answered a RESTART
+  read itself. Now `WHO EFF2` says `nobody`, and RAM at that address answers the read.
+- **`Tab` completes `SHOW CLOCK`.** Before, `SHOW CL` and `Tab` did nothing, because the list of
+  words for `SHOW` did not have `CLOCK`.
+- **The `#>` notes of a built-in machine print when it loads.** Before, only the notes of a machine
+  file printed. `altairsim fujinet` now prints that you must start `fujinet-pc` first.
+
+**Documents.**
+
+- `HELP SYMBOLS` and the Debugger guide tell you which symbol file to load for a relocatable program
+  from `RMAC` (issue #1062). The `.PRN` and the `.SYM` from `RMAC` have addresses from before the
+  link, and `SYMBOLS LOAD` accepts both. For example, `START` is at `0000` in these files and at
+  `0100` in the linked program. Load the `.SYM` that `LINK` or `L80` writes.
+- The Monitor guide agrees with the program again. It said that the `memory` board clears a bank
+  latch on `RESET`, but only `bankmem` has one. Its `HELP` list now has `DISPLAY`, `FAULT`, `PASTE`
+  and `NOPASTE`. It also tells you what `Tab` completes after `SHOW`, `MOUNT`, `CONNECT` and `BOARDS`.
+- The Debugger guide agrees with the program again. It said that `DUMP` runs no bus cycle, but `DUMP
+  20/1` switches off the boot PROM of the `tarbell` machine. It said that `RESTORE` refuses a snapshot
+  of a machine with other boards, but `RESTORE` restores the boards that match. It now says that `BREAK
+  MEM` or `BREAK IO` with an `IF` stops after the access. New samples show `HISTORY` and `SET BUS
+  UNCLAIMED`.
+- The User Manual now says that the `startup` list of a machine file can run programs on your computer.
+  For example, `startup = ["!ls"]` runs `ls` when the file loads. The manual also agrees with the
+  program again. `UNCLAIMED=WARN` prints its warnings when the run stops, and `CONFIG LOAD` loses the
+  memory. The MCP chapter says how a `run` stops, and that `RUN` in the `monitor` tool only sets the PC.
+- `DRIVING-WITH-AI.md` now says when a disk image is safe to copy. A `run` with `until: "A>"` stops
+  before the BIOS writes its buffer, so the assistant must send one more `run {}`. The document also
+  has a table of the folder that each relative path starts from, and its samples for a `.imd` disk and
+  a serial capture are correct. `cheatsheet.md` gives the correct folder for a path that you type.
+
+## 1.5.0
+
+**1.5.0 adds the PolyMorphic Systems POLY 88 and System 88, and the North Star FPB-A floating
+point board. `RUN` can stop when the guest prints a text, and `R` copies a text file with CP/M
+line ends.**
+
+**New: the PolyMorphic Systems POLY 88 and System 88.** The *User Manual* has the steps and a
+machine file for each.
+
+- `poly88` is a POLY 88 with 56K of RAM and no disk controller. It starts monitor 4.0, and
+  `Ctrl-Z` shows its front panel. The `cassette` unit of `cpu0` loads a tape file.
+- `poly8813` and `poly8813dd` are 8813 machines with the single-density and the double-density
+  controller. Each boots Exec from a disk image that you supply.
+- The new boards are `polycpu` (processor), `polyvti` (screen and keyboard), `polysd` and
+  `polydd` (disk controllers). `polyvti` also works in an Altair. `FAULT` works on the disks of
+  both controllers.
+- The new ROMs are the PolyMorphic monitors 4.0 and 8.1, the disk ROMs 7.5 and 8.1, Polex 3.11,
+  the Helper Monitor 1.2 and Bootmod 1.2. Bootmod boots a disk from an Altair, Tarbell,
+  Micropolis, North Star or PolyMorphic controller.
+
+**New board: the North Star FPB-A, `fpb`.** It adds, subtracts, multiplies and divides decimal
+values of 2 to 14 digits for North Star `FPBASIC`. For the `FPBASIC` of North Star DOS, set
+`base=EFF0`. RAM must end below the page of the board.
+
+**New: `RUN ... UNTIL "text"` and `TIMEOUT=<seconds>` (issue #1041).** `UNTIL` stops the run when
+the guest prints the text and then waits for a key. `TIMEOUT` stops the run after that many
+seconds, and `QUIT` then exits with status 1. A machine file can start a `SUBMIT` job and quit when
+the job ends, with no person at the keyboard:
+
+```toml
+startup = ["RUN FF00 UNTIL \"A>\"", "TYPE \"SUBMIT JOB\\r\"",
+           "RUN UNTIL \"A>\" TIMEOUT=600", "QUIT"]
+```
+
+**New: `R` has the modes `B` and `T`, the same as `W` (issue #1043).** In text mode, `R` puts a CR
+before each LF that has no CR, as `ASM`, `ED` and `MBASIC` need. When you give no mode, `R` chooses
+from the extension of the CP/M name. Before, `R` always copied every byte. The CP/M disks in the
+package have the new `R.COM`.
+
+**The CADzilla board follows a measured board, not the HD63484 manual.** trgeuy measured a real
+board for pascal100, a simulator based on altairsim, and wrote these changes. The display timing,
+the AREA stop, the PAINT seeds and the WPTN word count changed. Before, a 1024 by 768 picture was
+16 pixels too narrow and 16 pixels too far left. WPTN with a count of 16 took only 8 words.
+
+**altairsim's windows.** `DISPLAY CLOSE` closes all of them until the next `RUN`. Under `--mcp`, a
+window now answers its close box, and the guest continues. Before, macOS showed a busy cursor.
+trgeuy wrote the `--mcp` change for pascal100.
+
+**The serial and parallel chips.** The 8251 now has synchronous mode. Before, it took a SYNC
+character as a command. The 8255 of the `vgzcb` now has the handshake of mode 1.
+
+**Changed: a snapshot from 1.4.1 or earlier does not load the state of `cadzilla`, `sbc`, `vgzcb`,
+`vgbs` and `vgbsii`.** The monitor names each of these boards, and the board starts as it does at
+power-on.
+
+**Fixes.**
+
+- `RUN` counts all of the instructions of a run. Before, the count after the stop was only
+  that of the last 2000-instruction part of the run. A loop of 262,147 instructions that ended
+  in a `HLT` gave `147 instructions`.
+- `DEPOSIT` and `LOAD` do not report a byte as discarded when it goes into the RAM of the `vgzcb` or `sbc`
+  board itself. With no memory board at the same address, the byte was stored, but the monitor said that
+  it was lost.
+- `SHOW BUS IRQ` names the board that receives the vectored interrupts. In a machine with an `ss1` or an
+  `sbc`, it showed an 88-VI that was disabled, and the machine had no 88-VI.
+- `SHOW BUS CONTENTION` reports two boards that answer an `IN` from the same port (issue #1013). Before,
+  it checked ports for `OUT` only. With a `vgfwii` at port `08` in the `default` machine, it did not list
+  ports `08` and `09`, which the `dcdd` also answers. An `IN` from them gave a wrong value. Each line now
+  shows `IN` or `OUT`. The MCP tool `bus_contention` reported no ports, and it now reports both
+  directions.
+- `LOAD` refuses a data record whose address is past `FFFF` in an Intel HEX or S-record file (issue
+  #1038). A type 02 segment of `1000`, or an S2 record at `010000`, put the record past `FFFF`. Before,
+  `LOAD` wrote its bytes at `0000` and gave no message. Now `LOAD` stops with
+  `record 2: data at 10000 is beyond 64K`. A ROM image that a board loads gets the same check. An
+  unknown HEX record type is now shown in hex. Type 0A gave `unknown record type 0x10`, and it now
+  gives `0x0A`.
+
+**Documents.** `QUICK-START.pdf` and the *User Manual* tell you where to get the package, how to
+unpack it, and how to put `altairsim` on your `PATH`.
+
+## 1.4.1
+
+**1.4.1 gives the `default` machine 64K of RAM, mounts a floppy image whose name ends in `.img`,
+and makes the monitor refuse a value that does not fit.**
+
+**Changed: the `default` machine has 64K of RAM (issue #1004).** Before, it had 56K, and a read at
+`E000`-`FEFF` got `FF`. The DBL boot PROM is now on its own board, `prom0`. A read at
+`FF00`-`FFFF` gets DBL, and a write there goes into the RAM under it. This can change a machine
+file that has `base = "default"`:
+
+- To put a different boot PROM at `FF00`, replace `prom0`, not `mem0`.
+- If the file replaces `mem0` and puts DBL on it, remove the DBL region. If you do not, two boards
+  answer at `FF00`.
+
+**Fixes.**
+
+- A floppy image whose name ends in `.img` mounts with no `.geo` file (issue #1007). Every `.img`
+  was taken for a CompactFlash or SD card, so `MOUNT d0:drive0 disk.img` on a `tarbell` gave the
+  error `a card image needs a sidecar geometry`. Now only the `dualsd` and `dualide` boards need
+  the `.geo`. They now refuse every image that has none, whatever its name is.
+- The monitor gives an error for a value that does not fit, and changes nothing (issues #996 and
+  #998). Before, it cut the value. `FILL FFF8/10 AA` also wrote `0000`-`0007`, `FILL 0-F 1FF`
+  filled with `FF`, and `BREAK` took an address that could never stop the machine.
+- The monitor gives an error for a word that it does not know (issues #996 and #998). Before,
+  `RESET CPUX` reset every board, and an empty string in `SEARCH` matched every address.
+- `COMPARE` gives the correct total when more than 32 bytes are different. It stopped at the 33rd
+  difference and gave 33 as the total.
+- The CompuPro SS-1, `ss1`, answers an interrupt acknowledge when the request went away after the
+  processor saw it (issue #992). The bus read `FF`, the processor executed `RST 7`, and the
+  interrupt came again. Now the board answers with a CALL to the IR7 address of the slave, as a
+  real 8259A does.
+- An 8253 timer in mode 2 on the `ss1` interrupts each period when the 8259A is edge-triggered
+  (issue #992). Before, it interrupted once.
+
+**Documents.** The HELP text of `SAVE`, `FILL`, `SEARCH` and `DO`, the debugger guide and
+*Migrating to altairsim* are corrected (issues #995 and #996). `COMPARE` compares two ranges of
+memory, not memory with a file. The migration guide now lists the North Star, Vector Graphic, Jade
+and CompuPro controllers.
+
+## 1.4.0
+
+**1.4.0 adds `FAULT`, which makes a sector of a disk bad to test the retry code of a guest. It
+adds the PAiA SS-100 speech board, the CompuPro M-Drive/H RAM disk, and a `volume` setting for
+each sound board. Some built-in machines are removed.**
+
+**Breaking: some built-in machines are removed.** They are `bankmem`, `cdbl`, `compupro`,
+`cuter`, `dazzler`, `disk1`, `disk1a`, `dualide`, `dualidesd`, `dualsd`, `jadedd`,
+`lineprinter`, `lineprinter-lpc`, `parallel`, `sbc200v`, `vdm1`, `vg3vipt` and `vgmz`. The long
+list of built-ins made it hard to find the machine you need. Every board is still in the
+program. To get a removed machine back, write a machine file. For example, a `[[board]]` table
+with `type = "c700"` on `base = "default"` gives the old `lineprinter`. The *User Manual*
+chapter on boards shows the machine file for `bankmem`, `disk1`, `disk1a`, `dualide`, `dualsd`,
+`jadedd`, `lineprinter`, `parallel`, `sbc200v` and `vg3vipt`. `roms/CDBL/README.md` shows the
+machine file for `cdbl`.
+
+**Bad sectors on a disk: `FAULT` (issue #966).** `FAULT` makes a sector of a mounted disk bad,
+for example `FAULT fdc0:drive0 ADD 2/0/1 data count=2`. The disk image does not change.
+
+- The kinds are `data` and `id` (a CRC error), `missing` (no ID field) and `write` (the drive
+  does not write).
+- With `count=N`, the sector fails N times and is then good. With no count, it fails each time.
+- `FAULT` lists each fault with the number of times it occurred. `SET <id> DEBUG=fault` writes a
+  line for each fault.
+- The `faults` key of a drive puts faults in a machine file, and a snapshot keeps them. The MCP
+  tools are `disk_fault_add`, `disk_fault_list` and `disk_fault_clear`.
+
+These controllers take faults. Each one reports a fault as its real hardware does:
+
+- `tarbell`, `tarbelldd`, `16fdc`, `64fdc`, `versafloppy`, `jadedd`, `disk1` and `disk1a`: the
+  status bits of the controller chip.
+- `dcdd` and `mds` (issue #968): these boards have no error bit. A fault changes the bytes that
+  the guest reads, and the CP/M BIOS finds the error with its checksum. A hard fault on sector 0
+  of track 2 of the 88-DCDD CP/M disk gives 12 reads and then `Bdos Err On A: Bad Sector`.
+- `fdcplus` at drive type 5 (issue #969): the checksum, track or end-of-sector bit of the I/O
+  status. The serial drive takes no faults.
+- The North Star `mdsa` and `mdsad` (issue #970): the address is `<track>/<side>/<sector>`. A
+  `data` fault makes the check character wrong, and a `missing` fault takes away the sync
+  character. A North Star sector has no ID field, so these boards refuse an `id` fault.
+- The Vector Graphic `vgmdc` (Micropolis) and `vgdmdc` (Dual-Mode) (issue #971): the guest
+  checks each 275-byte slot itself. A `data` fault makes the checksum wrong, an `id` fault makes
+  the track byte wrong, and a `missing` fault takes away the sync byte.
+- The MITS `hdsk` (issue #972): bit 2, 3 or 4 of the error byte, CSTAT, for `data`, `id` or
+  `missing`. A `write` fault loses the write, and the guest is not told. A bad read of `0/0/0`
+  gives `LOAD ERR` from the HDBL boot PROM.
+
+**New boards.**
+
+- The PAiA SS-100 speech synthesizer, `ss100` (issue #420). The board has a Votrax SC-01-A chip,
+  with the phoneme ROM of a real chip. The guest writes phoneme codes to port `30` and the control
+  word to port `31`. The board requests an interrupt when the chip is ready for the next phoneme.
+  The `r21` setting is the clock trim pot of the board. You hear the speech when the machine has
+  a crystal (`clock_hz`). The *User Manual* has a short program that says "hello".
+- The CompuPro M-Drive/H RAM disk, `mdriveh`. The board holds 512K of RAM on the I/O ports `C6`
+  and `C7`, and `boards` gives a set of 1 to 8 boards. CompuPro CP/M 2.2N on the `disk1`
+  controller uses it as drive `M:`. The files on `M:` stay through a bus `RESET`, and `POWER`
+  loses them.
+
+**Sound.**
+
+- The `d7a`, `music6` and `ss100` boards have a `volume` setting, in dB from `-40` to `24`
+  (issue #964). The default is `0`. The setting changes the sound on your computer only, and the
+  guest cannot see it. For example, `SET ss0 volume=6` makes the speech louder with little
+  distortion.
+- The D+7A and the Newtech Model 6 are 12 dB louder. A full-swing level now uses the full range
+  of the sound output. Before, it used a quarter of it. Set `volume=-12` for the old level.
+
+**Fixes.**
+
+- Under `--mcp`, a console character from 80 to FF reaches the guest as one byte (issue #985).
+  The `send` tool, and the `input` of `run` and `start`, sent each character as its UTF-8 bytes.
+  For example, `ð` reached the guest as `C3 B0`, and a guest that reads 8-bit keyboard codes read
+  the wrong keys. Now `ð` is `F0`. The server refuses a character above `ÿ`.
+- `BOARDS ADD` adds no board when a setting is bad (issue #984). Before, the board stayed in the
+  machine with its default settings, and the monitor showed `added`. For example,
+  `BOARDS ADD 2sio sx bogus=1` added `sx` on the ports of `sio0`. Now the monitor shows
+  `sx: not added`. A word with no `=` is now an error.
+- `HISTORY` shows a four-byte Z80 instruction correctly (issue #983). `HISTORY` kept three bytes
+  of each instruction, and showed the fourth byte as `00`. For example, `DD CB 05 46` was shown
+  as `*RLC (IX+05),B`, not `BIT 0,(IX+05)`. The processor ran each instruction correctly.
+- One `run` over `--mcp` reaches `A>` in the cold boot of Vector CP/M 2.22 H (issue #976). The
+  BIOS reads the vertical blank on the Flashwriter II status port to find the processor speed.
+  The board counted each of these reads as a wait for a key, so `run` stopped as idle many times.
+  Now the board counts a key wait only after two blanking starts.
+- The WD17xx set CRC Error for a sector that it found. A Read Sector or Write Sector can pass a
+  bad ID field on the way to its sector. The chip set status bit 3 also when it then found the
+  sector, so a good sector read as bad. Now it sets bit 3 only with bit 4, Record Not Found, as
+  the WD177X status table says. A guest met this only through `FAULT`.
+
+## 1.3.7
+
+**1.3.7 adds copy and paste to the terminal window, `--tool-log` for an MCP session, a
+`SHOW` for one unit, and `SIMCLK`, which sets the processor's crystal from the guest. The 6850
+now waits for its master reset, as the real chip does. `idle` watches every serial line, and
+the WD17xx and µPD765A track commands keep what a format writes.**
+
+**Terminal windows.**
+
+- Copy and paste (issue #665). Drag with the left mouse button to select text. Press `Cmd-C` on
+  a Mac, or `Ctrl-Shift-C` on Windows and Linux. With no selection, the copy is the full
+  screen. `Cmd-V` or `Ctrl-Shift-V` pastes the clipboard as keys. `Ctrl-C` and `Ctrl-V` alone
+  still go to the guest. trgeuy wrote this for pascal100, a simulator based on altairsim.
+- The title bar shows the unit, such as `sio0:a`, and a grey bar at the top of the window shows
+  it too (issue #940). `SET sio0:a TITLE=tty1` gives a window another name.
+  `[terminal] titlebar = false` removes the bar.
+- A key typed in a terminal window goes to the line of that window. Before, the newest window got
+  the keys of every window. The window of a video board types on the console.
+
+**For a program that drives the machine.**
+
+- `--tool-log` shows each MCP tool call and its result (issue #672). It writes to a file, a
+  pseudo-terminal, a TCP socket or a serial port, as `--mirror` does.
+- `SHOW <id>:<unit>` shows one unit (issue #934). For a serial unit, `rx waiting` and
+  `tx waiting` give the bytes that the guest and the host have not read. It works while the
+  guest runs.
+- `-x` and `-s` stop at the first command that fails. They print
+  `Stopped: that command failed. The commands after it did not run.` and exit with status 1.
+- Under `--mcp`, the `monitor` tool refuses a `!` command. Before, the shell command wrote its
+  output between the JSON-RPC messages, and this broke the client.
+- A caller on a `socket:` or `telnet:` line gets the first bytes of a run. Before, a guest that
+  printed `SEND` as it started reached the caller as `ND`.
+- *Driving altairsim with an AI* has a section for a host program on a serial socket
+  (issue #933).
+
+**`SIMCLK` sets the processor's crystal from the guest.** The `hostbridge` board has two new
+commands: `0AH` sets the rate and `0BH` returns it. `SIMCLK.COM` sends them under CP/M.
+`SIMCLK 0` runs at full speed, and `SIMCLK 2000000` sets 2 MHz. A `SUBMIT` file can now run
+`ASM` at full speed and go back to 2 MHz after it. A monitor `RUN` and the MCP `run` tool follow
+a rate that changes during the run. `SIMCLK.COM` is on the CP/M disks in `examples/cpm` and
+`examples/ai-mcp`.
+
+**The host bridge utilities.** `R` and `W` refuse a name of more than 64 characters
+(issue #929). Before, a long name overflowed a 20-byte buffer in `R`, and `R` saved the file
+under a name that the user did not type. `R`, `W`, `HDIR` and `SIMCLK` now print
+`R: no hostbridge board at port B0H.` when they find no board. The disks in `examples` have
+`R` 1.3, `W` 1.4 and `HDIR` 1.2.
+
+**A 6850 does nothing until the program resets it (issue #938).** Before, a 6850 on the 88-2SIO,
+the 88-UIO or the Turnkey Module was ready at power-on. Its status read `02` and it sent a
+character. A real 6850 is held in reset until the program writes a master reset (`03`). IMDW
+printed in altairsim and printed nothing on a real 88-2SIO. Now the status reads `00` and RTS is
+off until the master reset. `SET 6850 DEBUG=reset` reports a program that uses a 6850 before its
+reset. The `HELLO` debugger example now resets the 2SIO.
+
+**`idle` watches every serial line, not only the console (issue #948).** Before, with the console
+on port A of a 2SIO, an XMODEM program on port B looked like a prompt, and its 2-second timeout
+loop ran slowly. With the console on a serial port, a socket or a terminal window, CP/M at the
+`A>` prompt kept one host core busy. Now the processor rests when the guest reads the status of
+an empty line on any port, and never while a byte goes out or comes in. If a guest runs slower,
+type `SET cpu0 idle=off`.
+
+**XMODEM through a `telnet:` line no longer loses a byte (issue #957).** Telnet (RFC 854) puts a
+zero byte after a carriage return that has no line feed after it, and the client removes it.
+Before, altairsim sent no zero byte, so the guest's bytes `0D 00` arrived as one carriage return.
+`PCPUT OHMS.COM` to Tera Term sent block 39 again and again. Now altairsim sends the zero byte. The
+PMMI MM-103 `telnet` line does the same.
+
+**Floppy track commands.**
+
+- WD17xx Read Track (`E4`) returns one revolution on a raw `.DSK`, with ID fields, data marks,
+  good CRCs and IBM standard gaps (issue #937). Before, it returned no bytes.
+- WD17xx Write Track records each sector under the number in its own ID field (issue #931).
+  Before, a CDOS track streamed as sectors 2 … 16, 1 was recorded as sectors 2-17. A field with
+  a deleted data mark is now a sector. The µPD765A Format a Track command uses the same rules.
+- A format keeps its interleave, its ID bytes and its deleted marks until the disk is unmounted.
+  Before, Read Address and Verify saw IDs in order from 1.
+- A double-density Read Address returns a CRC that includes the three `A1` sync bytes.
+- The µPD765A Write Deleted Data command (`09`) writes a deleted mark.
+
+**The monitor.**
+
+- `CONNECT` reads an endpoint in quotes (issue #952). Before,
+  `CONNECT sio0:a "terminal?emulation=vt100"` failed, and the example `cpm22-terminal.ini` opened
+  no terminal window. A word after the endpoint is now an error.
+- `SHOW` and `CONFIG SAVE` give an `in:` or `out:` endpoint as you typed it (issue #953).
+- `SHOW` tables line up. Each column is as wide as its widest entry. A property that you cannot
+  set is marked `(show-only)`, not `(read-only)`.
+- `SHOW BOARD` and the board reference list a true/false property as `true | false`.
+- `HELP REGION` lists every key, `relocate` too. `HELP SET CONSOLE` shows one setting in each
+  `SET` (issue #954).
+
+## 1.3.6
+
+**1.3.6 adds the Vector Graphic machines, the Jade Double D, the CompuPro Interfacer 1 and the
+ExpandoRAM III. The SS-1 and its 9511A math chip now match a real board. Each UART now has a
+holding register, and `CONFIG SAVE` and `CONFIG LOAD` keep the whole machine.**
+
+**Vector Graphic machines and boards.** The `vg3vip`, `vg3vipt`, `vg3sb` and `vgmz` machines are
+a Vector 3 VIP, a VIP with Tandon drives, a System B and an MZ. OASIS 5.5A boots from a `vgdmdc`
+disk, and Vector CP/M boots from a `vgmdc` disk. The package holds no OASIS or Micropolis disk.
+
+- `vgzcb`: the ZCB processor board, with a Z80, 1K of RAM, an 8251 and an 8255.
+- `vgfwii`: the Flashwriter II video board, an 80 by 24 text screen.
+- `vgdmdc`: the Dual-Mode Disk Controller, with the real 32-bit ECC.
+- `vgmdc`: the Micropolis Disk Controller and its boot PROM.
+- `vgbsii` and `vgbs`: the Bitstreamer II and the Bit Streamer serial boards.
+- `bankmem card=vector`: the `window_lo` and `window_hi` properties set the addresses of each
+  plane.
+- Monitors 4.3, 4.1, 4.0, 4.0c and 2.0c, as `builtin:vgmon43`, `builtin:vgmon41`,
+  `builtin:vgmon40`, `builtin:vgmon40c` and `builtin:vgmon20c`.
+
+**The Jade Double D floppy controller (`jadedd`).** The board has its own Z80, 2K of RAM and an
+FD1791. It runs Jade's DCM2 and takes up to four drives. The `jadedd` machine boots Jade CP/M 2.2
+through Jade's boot PROM. Jade's FORMAT program makes double-density, single-density and IBM 3740
+disks on the board.
+
+**A format that changes the size of a track now moves the tracks after it.** Before, the bytes of
+the later tracks stayed where they were, and the disk file kept its old size. A disk that Jade's
+FORMAT changed to single density then gave `Bdos Err On B: Bad Sector`. The fix applies to the
+`tarbell`, `cromemco-fdc`, `sd-versafloppy`, `compupro-disk` and `jadedd` boards.
+
+**The CompuPro Interfacer 1 (`interfacer1`).** It has two serial channels, each a 1602-family
+UART. It can take the place of the `gsio` console in the `disk1` machine.
+
+**The SD Systems ExpandoRAM III (`bankmem card=expandoram3`).** One board gives pages 0–4, and
+two boards give pages 0–9. The ExpandoRAM II now uses only the low four bits of the page byte, as
+the real board does, and its page `A` is now there.
+
+**The SS-1 and its 9511A now match a real board.** These results were measured on real chips.
+
+- The 9511A truncates its float results. Before, the simulator rounded them.
+- SMUL and the other fixed-point commands give the real result for the operand `8000`.
+- An argument error, such as SQRT of −1, stops early with the real result and status.
+- The 8253 counts down by 2 in mode 3.
+- The 2651 shows TxRDY only after the guest enables the transmitter.
+- VI7\* reaches slave IR0, through the standard J8 shunt.
+
+**Serial output now runs at the line rate.** Each UART had one transmit register, so each byte
+cost one character time plus the guest's time to see the ready bit again. Each UART now has a
+holding register in front of the shift register, as the real chips have. On `basic4k`, a byte
+sent to an idle line is ready again after one status read, not after 72. TEOC on the PMMI MM-103
+now shows the shift register.
+
+**`CONFIG SAVE` and `CONFIG LOAD` keep the whole machine.** `CONFIG SAVE` now writes the
+`[terminal]`, `[console]` and `[display]` sections. Before, a saved `basic4k` lost `strip7out`, and
+MITS BASIC printed `MEMORY SIZ?`. Under `--mcp`, the save now writes the console as `console`, not
+as the session's `scripted` line. A `CONFIG LOAD` now resets these sections before it applies the
+file. A load that fails changes no setting.
+
+**`RESTORE` reads a snapshot from an earlier release.** It matches the boards by id and type, and
+restores each match. A board that it cannot restore starts as at power-on, and `RESTORE` prints a
+line for it.
+
+**A disk write reaches the host file at once.** On the `tarbell`, `tarbelldd`, `versafloppy`,
+`jadedd`, `disk1`, `disk1a`, `16fdc` and `64fdc` boards, a sector write stayed in memory until
+`UNMOUNT` or a clean exit. A `kill` lost it. Now each write goes to the disk file before the board
+reports it done.
+
+**The monitor.**
+
+- `BOARDS` and `SHOW MACHINE` wrap the UNITS and MEMORY columns at 32 characters.
+- A long ROM or disk path is printed whole. Before, some lines cut it off.
+- `SYMBOLS LOAD` reads the symbols from a MACRO-80 listing.
+- A message from a line names the board and the unit in one form, such as `lpt0:prn: ...`.
+
+**Other corrections.**
+
+- The Z80 adds 1 to `R` when it takes an IM 1 or IM 2 interrupt.
+- `SHOW cpu0` shows `achieved_hz` after an MCP `run` or a free run.
+- A machine with a VDB-8024 or an 88-PIO idles at a prompt when it runs flat out.
+- A gamepad axis reads zero near its center, so GOTCHA keeps the correct direction.
+- The *User Manual* now says how the ExpandoRAM II counts `ram` with a partition and when the
+  printer's idle flush runs. It also says to start the macOS program from a terminal.
+- Samples in the *User Manual* and the Monitor document now show what the program prints.
 
 ## 1.3.5
 
@@ -111,6 +586,7 @@ hardware.
 overlay memory. **`RESTORE` does not accept a snapshot from 1.3.4 or earlier.**
 
 **Host bridge.**
+
 - A wildcard in `R` and `HDIR` skips a host file whose name starts with `.`, such as
   `.DS_Store`. `HDIR .*` lists these files.
 - `W *.ASM SRC` copies each match into the host folder `SRC`.
@@ -161,6 +637,7 @@ case. A machine-file word with the wrong case gets an error that names the fix, 
 refuses a value other than `true` or `false`.
 
 **New commands and options.**
+
 - `SHOW SERIAL` lists the serial ports on your computer and the unit that holds each one.
 - `--set "cpu0 clock_hz=2000000"` changes settings for one run, before the machine's `startup`.
 - `--mcp` refuses `-x`, `-s` and `-i`.
