@@ -106,9 +106,10 @@ void power() override      { latch_ = 0; }
 ```
 
 These are **two different events** and a board is entitled to treat them differently.
-`Reset::Bus` is the RESET* line — the button on the panel. `Reset::PowerOn` is the power
-coming up, and it is the only thing that loses RAM. For our lamps they mean the same thing:
-the lights go out. For a memory board they emphatically do not.
+`reset()` is a signal on the bus. `Reset::Bus` is the RESET* line, the button on the panel.
+`Reset::PowerOn` is POC*, which the power supply pulses. Neither one clears RAM. `power()` is the
+power itself coming on, and it is the only thing that loses RAM. For our lamps they mean the same
+thing: the lights go out. For a memory board they emphatically do not.
 
 ### Its state — SNAPSHOT and RESTORE
 
@@ -129,7 +130,7 @@ void deserialize(StateReader& r) override {
 
 `StateWriter`/`StateReader` (`core/statefile.h`) are explicit and little-endian — `u8`,
 `u16`, `u32`, `u64`, `boolean`, `str`, `blob`, and `raw` for a fixed array — so a snapshot
-reads back byte-for-byte on every target. Three rules decide what goes in:
+reads back byte-for-byte on every target. These rules decide what goes in:
 
 - **Write runtime state, not configuration.** A snapshot is RESTOREd into a machine built
   from the same machine file, so your straps (the port, a baud rate, a jumper) are already
@@ -187,7 +188,7 @@ registration call, and nowhere else to declare anything. `SET`, `SHOW`, the TOML
 `CONFIG SAVE`, the MCP tool schemas, tab completion, and the User Manual's generated board
 reference are all written **once**, against this, and know nothing about any particular board.
 
-Two details worth stealing:
+Details to copy:
 
 - **`radix = 16`**, because a port is a thing the processor can see. On the wire → hex; never
   on the wire → decimal. Get this wrong and `port = 10` in a machine file quietly means ten
@@ -197,7 +198,7 @@ Two details worth stealing:
   that switches how the *monitor* prints addresses and bytes, while `SHOW` prints every
   property in its own radix. So pick it by which side of the wire the number lives on, and
   never because one base reads better.
-- **`lamps` has no setter**, and that absence *is* the signal. `SHOW` prints `(read-only)`,
+- **`lamps` has no setter**, and that absence *is* the signal. `SHOW` prints `(show-only)`,
   `CONFIG SAVE` leaves it out of the file, and the manual's reference marks it. A setter that
   merely *refused* would stop a `SET` and fool all three at once — which is a mistake that was
   in this codebase, on the memory board, until this manual went looking.
@@ -207,6 +208,10 @@ Two details worth stealing:
   `media = "8IN"`; `validate()` (`src/core/value.cpp`) matches it in any case and replaces it
   with the choice as you wrote it, `8in`, before your setter or `addSubUnit()` sees it. Compare
   with `==` against your own choice strings, and `CONFIG SAVE` writes them back unchanged.
+- **`addSubUnit()` gets every value in one spelling.** A `Bool` is `true` or `false`, although the
+  file can say `True`, `yes` or `on`. An `Int` is decimal, or `0x...` when its `radix` is 16. A `Str`
+  is as the file wrote it. If your board can have only one drive, check `unit` yourself: a range of
+  `0` to `0` means "no limit" to `validate()`.
 
 ### What it tells the operator
 
@@ -226,8 +231,16 @@ change when the guest writes a port. A board with a PROM that the guest can swit
 the PROM always. `SHOW BUS MAP` asks the bus which of those addresses the board answers now,
 and takes only the text from `memMap()`, so the board needs no code for that.
 
+If your board uses a range but does not drive each address in it, set `whole` in the `MapEntry`.
+`SHOW BUS MAP` then prints one row for the range. Without `whole`, it prints a row for each run of
+addresses that the board answers. The North Star FPB-A is the example: it drives only the odd
+addresses of its block.
+
 A board with a PROM, or with any memory that a read does not change, also gives `peek()`.
-Without it, `DISASM` and `DUMP` show `FF` there while the processor reads the correct bytes.
+Without it, `DISASM` shows `FF` there, and `HISTORY` decodes `FF`, while the processor reads the
+correct bytes. `NEXT` reads the `FF` as an `RST`, which is a call, and runs the guest. The MCP tool
+`mem_save` writes `FF` to the file, and `mem_search` does not find the bytes. `DUMP` and `SAVE` run
+real read cycles, so they give the correct bytes without `peek()`.
 
 ## 2. Put it in the registry
 
@@ -293,10 +306,11 @@ altairsim> BOARDS ADD lamp lamp0
 lamp0: lamp added
 
 altairsim> WHO IO FF
+port FF IN:  fp0
 port FF OUT: lamp0
 ```
 
-It said `nobody` an hour ago. Now light the lamps:
+The `OUT` line said `nobody` before. Now light the lamps:
 
 ```
 altairsim> OUT FF 55
@@ -306,8 +320,9 @@ altairsim> SHOW lamp0
 lamp0  (lamp)
 
   property         value            legal
+  ---------------- ---------------- -----------
   port             0xFF             0x0..0xFF
-  lamps            0x55             (read-only)
+  lamps            0x55             (show-only)
 ```
 
 `OUT FF 55` ran a **real output cycle on a real bus** — the same path the 8080's `OUT`
@@ -455,10 +470,33 @@ time. If the manual gives the hold in microseconds, convert it at `clock_->hz()`
 CPU waits more states. Do not keep the wait count yourself, and do not advance the `Clock`
 yourself. The D+7A is the example (`analogHold()`), and DESIGN.md §7.5 has the rule.
 
+### A plain memory board returns its store from `flatStore()`
+
+If a read of the board only gives a byte and a write only stores one, keep the bytes in a 64K store
+and return it from `flatStore()`. During a run, the bus then moves the bytes without a call to the
+board. Do not return a store if the board has banks, counts its accesses or holds READY. Do not
+let the store move, also not in `deserialize()`: copy the bytes into the store that is there.
+`MemoryBoard` is the example (`src/boards/s100-memory.cpp`).
+[Theory of operation](theory.md) has the full contract.
+
+### A board that snoops says if it needs every cycle
+
+A board that watches every cycle makes the whole machine slower. If the board needs only the last
+cycle of a run slice, return true from `snoopsLastCycleOnly()`. `FrontPanelBoard` is the example.
+
+To tell an opcode fetch or a DMA cycle from a data read, see "Which cycle is this?" in
+[Theory of operation](theory.md#which-cycle-is-this). The North Star FPB-A is the example.
+
 ### Regenerate the reference, ship a machine, and mind the two unguarded docs
 
-Three loose ends after the board itself compiles:
+More work after the board itself compiles:
 
+- **The source files.** Add the `.cpp` to `altair_core` and the test to `altair_tests`, both in
+  `CMakeLists.txt`.
+- **The test suite.** Declare `void test_<board>();` in `tests/test.h`, and add its row to the table
+  in `tests/main.cpp`. A suite with no row never runs.
+- **The board's category.** Add the type to `boardCategory()` in `tools/gen-reference.cpp`. Without
+  it, the reference does not build: `board 'lamp' has no category -- add it to boardCategory()`.
 - **The generated board reference.** After editing `registry.cpp`, `commands.cpp`, or a machine
   file, regenerate `docs/manual/ref/*.md` — `cmake --build build --target docs-reference` — and
   commit the result. A ctest byte-diffs the committed files and goes red until you do. **Edit
@@ -469,8 +507,7 @@ Three loose ends after the board itself compiles:
   (`docs/manual/boards.md`) and the changelog's `Unreleased` section are *not* test-enforced —
   the manual guard only checks self-containment and `ORDER` membership, nothing checks that the
   prose lists every registered board. The authoritative list is `registry.cpp`'s `boardTypes()`;
-  the generated `ref/boards.md` is guarded, but the hand-written chapter is not, and it once
-  drifted nine boards behind before anyone noticed.
+  the generated `ref/boards.md` is guarded, but the hand-written chapter is not.
 
 > **When you add a board, update the prose chapter and add an `Unreleased` changelog line by
 > hand. No build will remind you.** A release removes the `## Unreleased` header, so add it
@@ -489,6 +526,10 @@ Our board answers a cycle. A more interesting one **asks for something**:
   could move.** A needless call costs a virtual call. A missing one hangs the guest forever.
 - **Time.** A board with a deadline uses the `Clock` it was handed. A UART absolutely needs
   one: transmit-buffer-empty is a deadline, not a flag.
+  [Theory of operation](theory.md#clock--emulated-time) has the conversions, and says which boards
+  count real time instead.
+- **The bus itself.** A board that does DMA overrides `requestsBus()` and `busMaster()`, and calls
+  `holdChanged()`. See [Theory of operation](theory.md#dma--a-board-that-asks-for-the-bus).
 - **The outside world.** Anything that talks to a socket, a file or a keyboard does it in
   `pump()` — **never inside a bus cycle**. That seam is what keeps `read()` and `write()` pure
   computation over state, and it is what a deterministic replay would be built on. The

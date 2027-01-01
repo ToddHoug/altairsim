@@ -337,27 +337,27 @@ void test_snapshot() {
         std::filesystem::remove(path);
     }
 
-    SECTION("snapshot: a format 5 file restores everything but the cadzilla board");
-    {
+    SECTION("snapshot: a file from before format 14 restores everything but the cadzilla board");
+    for (uint32_t old : {11u, 13u}) {
         Machine m;
         std::string err;
-        m.add("8080", "cpu0", err);
+        m.add("z80", "cpu0", err);
         addRam(m, "mem0", 0x0000, 0x1000);
         CHECK(m.add("cadzilla", "cad0", err), "a cadzilla board is added");
         m.power();
         setReg(m, "A", 0x3D);
-        std::string path = tmpSnap("altairsim-snap-cz5.snap");
+        std::string path = tmpSnap("altairsim-snap-cz11.snap");
         CHECK(m.snapshot(path, err), "snapshot writes");
 
-        // Format 5 (1.3.5): the ACRTC gained the Pr06/Pr0C/Pr0D bits that RPR reads back in
-        // format 6, so the table names the board, not only the length check.
-        CHECK(rewriteSnap(path, [](uint32_t& ver, std::vector<Section>&) { ver = 5; }),
-              "relabel it format 5");
+        // The ACRTC gained its post-stop silence in format 12 and the start address on the
+        // screen in format 14, so the table names the board, not only the length check.
+        CHECK(rewriteSnap(path, [old](uint32_t& ver, std::vector<Section>&) { ver = old; }),
+              "relabel it with the older format");
         setReg(m, "A", 0x00);
         std::vector<std::string> notes;
-        CHECK(m.restore(path, err, notes), "a format 5 file is read");
+        CHECK(m.restore(path, err, notes), "the older file is read");
         CHECK(getReg(m, "A") == 0x3D, "cpu0 came back");
-        CHECK(notes.size() == 1 && hasNote(notes, "'cad0' (cadzilla): its state is in snapshot format 5"),
+        CHECK(notes.size() == 1 && hasNote(notes, "'cad0' (cadzilla): its state is in snapshot format " + std::to_string(old)),
               "and the cadzilla board is named");
 
         std::filesystem::remove(path);

@@ -66,6 +66,9 @@ public:
     bool    decodes(const BusCycle& c) const override;
     uint8_t read(const BusCycle& c) override;
     void    write(const BusCycle& c) override;
+    // A PROM read has no side effect, so DISASM, HISTORY and NEXT can have the byte a read
+    // would get.
+    bool    peek(uint16_t addr, uint8_t& out) const override;
 
     // The RDOS boot PROM SHADOWS RAM while armed (the Tarbell idiom): it pulls PHANTOM*
     // over its C000 window on reads, so a 64K RAM card underneath is inhibited there and
@@ -89,17 +92,25 @@ public:
 
     // ---- the console serial unit ('tty'), delegated to the embedded TMS 5501 ----
     std::vector<UnitDef>  units() const override;
-    std::vector<Property> unitProperties(const std::string& unit) override;
+    std::vector<Property> boardUnitProperties(const std::string& unit) override;
     bool connect(const std::string& unit, const std::string& endpoint, std::string& err) override;
     bool disconnect(const std::string& unit, std::string& err) override;
     ByteStream* unitStream(const std::string& unit) override {
         return unit == "tty" ? &uart_.stream() : nullptr;
     }
     uint64_t rxBytes() const override { return uart_.rxBytes(); }
+    // The guest found no byte on a status read (Board::emptyPolls, #948).
+    uint64_t emptyPolls() const override { return uart_.emptyPolls(); }
 
     // ---- the disk drives, MOUNT/UNMOUNT, and the [[board.drive]] sub-unit table ----
     bool mount(const std::string& unit, const std::string& path, bool ro, std::string& err) override;
     bool unmount(const std::string& unit, std::string& err) override;
+
+    // Bad sectors on a mounted disk (#966): FAULT, the machine file's `faults`, and a `fault`
+    // debug flag that writes one line each time one is used.
+    bool        takesFaults(const std::string& unit) const override;
+    DiskFaults* faults(const std::string& unit) override;
+    std::vector<std::string> debugFlags() const override { return {"fault"}; }
 
     // The head order a converted IMD must use to mount here: the CDOS 8" disk is
     // cylinder-major/head-minor (interleaved), so delegate to describeGeometry -- the one

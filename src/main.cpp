@@ -1,8 +1,10 @@
 #include "boards/mits-2sio.h"
+#include "boards/vector-bitstreamer2.h"
 #include "boards/mits-884pio.h"
 #include "boards/mits-88c700.h"
 #include "boards/mits-88lpc.h"
 #include "boards/farmtek-fdcplus.h"
+#include "boards/fujinet.h"
 #include "boards/mits-88pio.h"
 #include "boards/mits-88sio.h"
 #include "boards/mits-88uio.h"
@@ -11,13 +13,20 @@
 #include "boards/pmmi-mm103.h"
 #include "boards/gsio.h"
 #include "boards/io4.h"
+#include "boards/compupro-interfacer1.h"
 #include "boards/cromemco-16fdc.h"
 #include "boards/cromemco-d7a.h"
 #include "boards/cadzilla.h"
+#include "boards/eda-cvs.h"
 #include "boards/cromemco-dazzler.h"
 #include "boards/proctech-sol.h"
+#include "boards/polymorphic-cpu.h"
+#include "boards/polymorphic-vti.h"
 #include "boards/proctech-vdm1.h"
 #include "boards/sd-vdb8024.h"
+#include "boards/vector-fwii.h"
+#include "boards/vector-bitstreamer.h"
+#include "boards/vector-zcb.h"
 #include "boards/compupro-disk1.h"
 #include "boards/compupro-ss1.h"
 #include "boards/sd-sbc.h"
@@ -66,7 +75,7 @@ static SdlDisplay g_display;
 static NullDisplay g_display;
 #endif
 
-// The host game-controller service for a D+7A's JS-1 joysticks (host/joystick.h). A real
+// The host game-controller service for a board's joysticks (host/joystick.h). A real
 // USB gamepad (or the keyboard) where SDL3 was found; a no-op headless otherwise.
 //
 // DECLARED AFTER g_display ON PURPOSE. These two SDL-backed statics are destroyed in
@@ -120,6 +129,7 @@ static void usage(std::ostream& o) {
          "  -s, --script <f>   run a command script, then exit with its status. Paths in\n"
          "                     it are relative to the script's folder.\n"
          "  -x, --exec <cmd>   run one monitor command (repeatable), then exit.\n"
+         "                     -x and -s stop at the first command that fails.\n"
          "  -i, --interactive  after --script/--exec, stay in the monitor.\n"
          "      --set <text>   change a setting for this run, before the machine's startup\n"
          "                     commands (repeatable). The text is what follows SET at the\n"
@@ -137,6 +147,10 @@ static void usage(std::ostream& o) {
          "                     8N1 by default). Add ?ro for watch-only.\n"
          "      --log <file>   with --mcp: write what the guest prints to a text file, as\n"
          "                     it prints it. An ordinary file; starts empty each run.\n"
+         "      --tool-log <sink>  with --mcp: show each tool call and its result, so a\n"
+         "                     person can see what the assistant does. A file (starts\n"
+         "                     empty each run), or pty, pty:LINK, socket:PORT or\n"
+         "                     serial:DEVICE as for --mirror. Watch-only.\n"
          "  -v, --version      print the version and exit.\n"
          "  -h, --help         print this help and exit.\n";
 }
@@ -161,6 +175,7 @@ int main(int argc, char** argv) {
     std::string script;
     std::string mirror;  // --mirror socket:PORT[?ro]: a live console mirror (issue #381)
     std::string log;     // --log FILE: a text transcript of the console under --mcp (#666)
+    std::string toolLog; // --tool-log SINK: each MCP tool call and its result (#672)
     std::vector<std::string> exec;
     std::vector<std::string> sets;  // --set "<id> <key>=<value>": a SET before `startup` (#736)
 
@@ -205,6 +220,16 @@ int main(int argc, char** argv) {
         } else if (s == "--log") {
             if (!need(i, "a file (--log session.log)")) return 2;
             log = a[i];
+        } else if (s == "--tool-log") {
+            if (!need(i, "a file or a sink (--tool-log calls.log, --tool-log pty or "
+                         "--tool-log socket:2324)"))
+                return 2;
+            // A sink word (pty, socket:, serial:) is folded as for --mirror; anything else is
+            // a file name, kept as typed. A bare number is a port, as for --mirror.
+            const std::string t = canonicalEndpoint("null|" + a[i]).substr(5);
+            const bool        port =
+                !t.empty() && t.find_first_not_of("0123456789") == std::string::npos;
+            toolLog = port ? "socket:" + t : t;
         } else if (s == "-n" || s == "--none") {
             none = true;
         } else if (s == "-i" || s == "--interactive") {
@@ -281,6 +306,21 @@ int main(int argc, char** argv) {
         return 2;
     }
 
+    // --tool-log shows what the MCP tools do; without --mcp there are no tool calls.
+    if (!toolLog.empty() && !mcp) {
+        std::cerr << "--tool-log needs --mcp (it shows the calls an MCP client makes).\n";
+        return 2;
+    }
+    if (toolLog.rfind("pty", 0) == 0 && isMirrorSink(toolLog) && !platform::havePty()) {
+        std::cerr << "--tool-log pty is not available on Windows; use --tool-log socket:PORT "
+                     "or a file\n";
+        return 2;
+    }
+    if (!toolLog.empty() && !log.empty() && toolLog == log) {
+        std::cerr << "--tool-log and --log must be different files.\n";
+        return 2;
+    }
+
     // -x, -s, -i AND --set ARE THE MONITOR'S, AND --mcp NEVER REACHES THE MONITOR: main() hands
     // the machine to the server and returns from there. They were accepted and dropped -- a
     // `-x "SET cpu0 clock_hz=2000000"` changed nothing, a script that did not exist was not
@@ -311,6 +351,14 @@ int main(int argc, char** argv) {
         std::ofstream probe(log, std::ios::out | std::ios::trunc | std::ios::binary);
         if (!probe) {
             std::cerr << "--log: cannot open '" << log << "' for writing\n";
+            return 2;
+        }
+    }
+    // The same for a --tool-log file: empty once here, opened to append by the server.
+    if (!toolLog.empty() && !isMirrorSink(toolLog)) {
+        std::ofstream probe(toolLog, std::ios::out | std::ios::trunc | std::ios::binary);
+        if (!probe) {
+            std::cerr << "--tool-log: cannot open '" << toolLog << "' for writing\n";
             return 2;
         }
     }
@@ -361,6 +409,9 @@ int main(int argc, char** argv) {
     TurnkeyBoard::setResolver(resolveEndpoint);  // shares Sio2Port's resolver
     SerialBoardBase::setResolver(resolveEndpoint);  // the 88-SIO / 88-ACR / 88-UIO serial engine
     SbcBoard::setResolver(resolveEndpoint);
+    Bitstreamer2Board::setResolver(resolveEndpoint);
+    ZcbBoard::setResolver(resolveEndpoint);
+    BitstreamerBoard::setResolver(resolveEndpoint);
     UioBoard::setResolver(resolveEndpoint);  // serial half; the cassette half refuses CONNECT
     C700Board::setResolver(resolveEndpoint);
     LpcBoard::setResolver(resolveEndpoint);
@@ -368,14 +419,19 @@ int main(int argc, char** argv) {
     Pio4Board::setResolver(resolveEndpoint);
     SolBoard::setResolver(resolveEndpoint);
     Vdb8024Board::setResolver(resolveEndpoint);  // its keyboard connects to an endpoint
+    FwiiBoard::setResolver(resolveEndpoint);     // and so does the Flashwriter II's
+    PolyCpuBoard::setResolver(resolveEndpoint);  // the PolyMorphic processor board's
+    VtiBoard::setResolver(resolveEndpoint);      // and the PolyMorphic VTI's
     PmmiBoard::setResolver(resolveEndpoint);     // the modem's phone line is an endpoint
     StrapSerialBoard::setResolver(resolveEndpoint);  // the gsio / propio strap-serial family's lines
+    InterfacerOneBoard::setResolver(resolveEndpoint);  // the CompuPro Interfacer 1's two UART channels
     Io4Board::setResolver(resolveEndpoint);          // the real SSM IO-4's two UART channels
     CromemcoFdcBoard::setResolver(resolveEndpoint);  // the FDC family's TMS 5501 console (16/64FDC)
     CompuProDisk1Board::setResolver(resolveEndpoint);  // the Disk 1's bit-banged port 3 line
     FrontPanelBoard::setResolver(resolveEndpoint);   // the fp panel dials OUT to the graphical bridge
     Ss1Board::setResolver(resolveEndpoint);          // the System Support 1's 2651 serial channel
     FdcPlusBoard::setResolver(resolveEndpoint);      // the FDC+ serial drive's line to its server
+    FujiNetBoard::setResolver(resolveEndpoint);      // the FujiNet S-100 board's link to FujiNet
 
     // The video service, injected the same way (DESIGN.md 7.4): a graphics board
     // draws into a Display and never learns it is SDL. The shipping binary hands it
@@ -385,7 +441,10 @@ int main(int argc, char** argv) {
     VdmBoard::setDisplay(&g_display);
     DazzlerBoard::setDisplay(&g_display);
     Vdb8024Board::setDisplay(&g_display);
+    FwiiBoard::setDisplay(&g_display);
+    VtiBoard::setDisplay(&g_display);
     CadzillaBoard::setDisplay(&g_display);
+    EdaCvsBoard::setDisplay(&g_display);
 
     // The generic built-in terminal (issue #244) draws into the SAME host video service and
     // paints with the bundled font. A `terminal:` endpoint reads these statics; on a
@@ -394,13 +453,14 @@ int main(int argc, char** argv) {
     TerminalStream::setDisplay(&g_display);
     TerminalStream::setFont(&bundledTerminalFont());
 
-    // The same seam for game controllers (host/joystick.h): a D+7A reads its one or two
-    // JS-1 joysticks from here and never learns it is SDL. A real gamepad (or the
-    // keyboard) in the shipping binary; a NullJoystick headless, so the card runs
+    // The same seam for game controllers (host/joystick.h): a D+7A or an EDA CVS reads its
+    // one or two joysticks from here and never learns it is SDL. A real gamepad (or the
+    // keyboard) in the shipping binary; a NullJoystick headless, so the board runs
     // identically with every stick centered and no buttons.
     D7aBoard::setJoystick(&g_joystick);
+    EdaCvsBoard::setJoystick(&g_joystick);
     // ...and the monitor reads the SAME service for SHOW JOYSTICKS (cli/monitor.h), so the
-    // command reports exactly the controllers the card sees.
+    // command reports exactly the controllers the board sees.
     Monitor::setJoystick(&g_joystick);
 
     // ...and for sound (host/audio.h): a board with a speaker (host/speaker.h) renders it
@@ -417,47 +477,45 @@ int main(int argc, char** argv) {
     // deterministic and a test wants a frame every time it asks.
     g_display.setFrameLimitHz(60.0);
 
-    // Window keystrokes go to whatever owns the one host keyboard. With a built-in terminal
-    // in the machine (issue #244) that is the terminal LINE: keys reach its emulator and flow
-    // to the guest on the same serial line it renders, while the monitor keeps stdio to
-    // itself. With no terminal they feed the single Console, and a Sol-20's keyboard board
-    // reads that Console -- so you type in the VDM window and SOLOS sees one stream (DESIGN.md
-    // 7.4). One window, one keyboard: the newest terminal wins (TerminalStream::keyTarget);
-    // routing two live terminals is the deferred multi-window work. A NullDisplay never fires.
-    g_display.setKeySink([](const uint8_t* p, size_t n) {
-        if (TerminalStream* t = TerminalStream::keyTarget()) {
-            for (size_t i = 0; i < n; ++i) t->keyAscii(p[i]);
-        } else {
-            Console::instance().inject(p, n);
-        }
+    // Window keystrokes go to the line behind the window they were typed in. A built-in
+    // terminal's window (issue #244) types on THAT terminal's line: keys reach its emulator
+    // and flow to the guest on the serial line it renders, so a machine with two terminal
+    // windows has two keyboards, and the window with focus is the one that types. Any other
+    // window -- a VDM-1, a Sol -- feeds the single Console, and a Sol-20's keyboard board
+    // reads that Console, so you type in the VDM window and SOLOS sees one stream (DESIGN.md
+    // 7.4). The monitor keeps stdio to itself. A NullDisplay never fires.
+    g_display.setKeySink([](Display::Owner from, const uint8_t* p, size_t n) {
+        if (!TerminalStream::routeKeys(from, p, n)) Console::instance().inject(p, n);
     });
+
+    // The mouse and copy: a terminal window selects and copies its own text. Nothing else
+    // uses them yet, so another window's events go nowhere.
+    g_display.setPointerSink([](Display::Owner from, const Display::Pointer& p) {
+        TerminalStream::routePointer(from, (int)p.kind, p.x, p.y);
+    });
+    g_display.setCopySink([](Display::Owner from) { TerminalStream::routeCopy(from); });
 
     // Arrows and Home carry no ASCII, so the window hands them over symbolically
     // (host/display.h): a terminal encodes each in its own dialect (VT100 ESC[A, VT52 ESCA,
-    // ADM-3A ^K), which the byte table could not do. With no terminal, inject the table's
+    // ADM-3A ^K), which the byte table could not do. Any other window injects the table's
     // guest byte into the Console, exactly as the display would have without this sink.
-    g_display.setSpecialKeySink([](Display::SpecialKey k) {
-        if (TerminalStream* t = TerminalStream::keyTarget()) {
-            switch (k) {
-                case Display::SpecialKey::Up:    t->keySpecial((int)TerminalEmulator::Key::Up);    break;
-                case Display::SpecialKey::Down:  t->keySpecial((int)TerminalEmulator::Key::Down);  break;
-                case Display::SpecialKey::Left:  t->keySpecial((int)TerminalEmulator::Key::Left);  break;
-                case Display::SpecialKey::Right: t->keySpecial((int)TerminalEmulator::Key::Right); break;
-                case Display::SpecialKey::Home:  t->keySpecial((int)TerminalEmulator::Key::Home);  break;
-                // MODE SELECT / CLEAR / LOAD have no terminal-dialect key -- they are literal
-                // 8-bit guest bytes, so inject them raw on the shared console queue rather than
-                // through keyAscii() (whose strip7in would strip bit 7 and mangle 80 -> 00).
-                case Display::SpecialKey::Mode:
-                case Display::SpecialKey::Clear:
-                case Display::SpecialKey::Load: {
-                    uint8_t c = g_display.specialKey(k);
-                    if (c) Console::instance().inject(&c, 1);
-                    break;
-                }
-                case Display::SpecialKey::Count_: break;
-            }
-            return;
+    g_display.setSpecialKeySink([](Display::Owner from, Display::SpecialKey k) {
+        int key = -1;
+        switch (k) {
+            case Display::SpecialKey::Up:    key = (int)TerminalEmulator::Key::Up;    break;
+            case Display::SpecialKey::Down:  key = (int)TerminalEmulator::Key::Down;  break;
+            case Display::SpecialKey::Left:  key = (int)TerminalEmulator::Key::Left;  break;
+            case Display::SpecialKey::Right: key = (int)TerminalEmulator::Key::Right; break;
+            case Display::SpecialKey::Home:  key = (int)TerminalEmulator::Key::Home;  break;
+            // MODE SELECT / CLEAR / LOAD have no terminal-dialect key -- they are literal
+            // 8-bit Sol bytes, so they go raw on the shared console queue, never through
+            // keyAscii() (whose strip7in would strip bit 7 and mangle 80 -> 00).
+            case Display::SpecialKey::Mode:
+            case Display::SpecialKey::Clear:
+            case Display::SpecialKey::Load:
+            case Display::SpecialKey::Count_: break;
         }
+        if (key >= 0 && TerminalStream::routeSpecial(from, key)) return;
         uint8_t c = g_display.specialKey(k);
         if (c) Console::instance().inject(&c, 1);
     });
@@ -497,6 +555,17 @@ int main(int argc, char** argv) {
                       },
                       [] { Console::instance().atLineStart(); }});
 
+    // The author's `#>` notes, to stdout, once the machine is known good. Unlike the
+    // discovery line below -- which is narration and goes to stderr -- these are the
+    // file's own message to whoever runs it, and are meant to be seen. Except under
+    // --mcp: there stdout IS the JSON-RPC transport and carries nothing else, so the
+    // notes go to stderr, still in front of a human running the server (#459).
+    std::vector<std::string> notes;
+    auto printNotes = [&] {
+        std::ostream& to = mcp ? std::cerr : std::cout;
+        for (const std::string& note : notes) to << note << "\n";
+    };
+
     if (!builtin.empty()) {
         const BuiltinMachine* b = findMachine(builtin);
         if (!b) {
@@ -509,10 +578,11 @@ int main(int argc, char** argv) {
             list(std::cerr);
             return 2;
         }
-        if (!loadMachine(*b, m, err)) {
+        if (!loadMachine(*b, m, err, &notes)) {
             std::cerr << err << "\n";
             return 2;
         }
+        printNotes();
     } else if (!file.empty()) {
         // NEVER SILENTLY. This is the only machine nobody asked for by name, so it is the
         // only one that has to introduce itself -- and BEFORE the load, so that a broken
@@ -521,18 +591,11 @@ int main(int argc, char** argv) {
         if (discovered)
             std::cerr << "altairsim: no machine named -- using " << kCwdConfig
                       << " (`-m default` for the built-in).\n";
-        std::vector<std::string> notes;
         if (!loadToml(file, m, err, &notes)) {
             std::cerr << err << "\n";
             return 2;
         }
-        // The author's `#>` notes, to stdout, once the file is known good. Unlike the
-        // discovery line above -- which is narration and goes to stderr -- these are the
-        // file's own message to whoever runs it, and are meant to be seen. Except under
-        // --mcp: there stdout IS the JSON-RPC transport and carries nothing else, so the
-        // notes go to stderr, still in front of a human running the server (#459).
-        std::ostream& to = mcp ? std::cerr : std::cout;
-        for (const std::string& note : notes) to << note << "\n";
+        printNotes();
     } else {
         // -n: an empty backplane. Every read floats to FF, because nothing is
         // driving anything. That is not a broken machine, it is an empty one --
@@ -543,7 +606,7 @@ int main(int argc, char** argv) {
 
     // MCP and the monitor sit on the SAME Machine. Not a wrapper, not a second
     // model of the world -- the same object, reached two ways (DESIGN.md 11).
-    if (mcp) return runMcp(m, std::cin, std::cout, mirror, log);
+    if (mcp) return runMcp(m, std::cin, std::cout, mirror, log, toolLog);
 
     Monitor mon(m);
 

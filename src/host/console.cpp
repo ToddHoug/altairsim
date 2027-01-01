@@ -183,7 +183,8 @@ size_t Console::read(uint8_t* buf, size_t n) {
     // A transfer running on a 2SIO's OTHER port -- the usual arrangement, console on 'a'
     // and the file on 'b' -- crossed no console byte, so it napped anyway (bug #6). The
     // run loop's idle signal is now Machine::rxBytes(), which is THIS SAME IDEA counted at
-    // every UART in the backplane (Mc6850::rxBytes). This counter stays as the console's
+    // every UART in the backplane (Mc6850::rxBytes). Waiting and sending are counted on
+    // every line too (Machine::lineActivity, #948). This counter stays as the console's
     // own honest tally of what it delivered; it is no longer what the nap consults.
     size_t got = filter_.read(buf, n);
     consumed_ += got;
@@ -295,7 +296,7 @@ void Console::inject(const std::string& s) {
     inject(reinterpret_cast<const uint8_t*>(s.data()), s.size());
 }
 
-size_t Console::write(const uint8_t* buf, size_t n) { return filter_.write(buf, n); }
+size_t Console::doWrite(const uint8_t* buf, size_t n) { return filter_.write(buf, n); }
 
 size_t Console::writeRaw(const uint8_t* buf, size_t n) {
     size_t w = platform::writeOutput(buf, n);
@@ -307,15 +308,42 @@ size_t Console::writeRaw(const uint8_t* buf, size_t n) {
     // single copy and no per-site plumbing. We tee exactly what went to the screen (`w`
     // bytes), so a short host write is not over-recorded. No flush per byte: the file is
     // flushed on flushRaw(), the same beat the screen is.
-    if (logFile_.is_open() && w) logFile_.write(reinterpret_cast<const char*>(buf), (std::streamsize)w);
+    logOutput(buf, w);
+
+    // THE UNTIL WATCH (armMatch). Search the kept tail and this write together, so a match
+    // that the guest wrote in two pieces is found, then keep only the tail a later match
+    // could start in.
+    if (!match_.empty() && !matched_ && w) {
+        matchTail_.append(reinterpret_cast<const char*>(buf), w);
+        if (matchTail_.find(match_) != std::string::npos) {
+            matched_ = true;
+            matchTail_.clear();
+        } else if (matchTail_.size() >= match_.size()) {
+            matchTail_.erase(0, matchTail_.size() - (match_.size() - 1));
+        }
+    }
 
     return w;
+}
+
+void Console::armMatch(const std::string& text) {
+    match_   = text;
+    matched_ = false;
+    matchTail_.clear();
+}
+
+void Console::logOutput(const uint8_t* buf, size_t n) {
+    if (logFile_.is_open() && n)
+        logFile_.write(reinterpret_cast<const char*>(buf), (std::streamsize)n);
+}
+void Console::flushLog() {
+    if (logFile_.is_open()) logFile_.flush();
 }
 
 void Console::flush() { flushRaw(); }
 void Console::flushRaw() {
     platform::flushOutput();
-    if (logFile_.is_open()) logFile_.flush();
+    flushLog();
 }
 
 bool Console::takeAttn() {
@@ -396,9 +424,10 @@ std::vector<Property> Console::properties() {
     // Opened for APPEND, on purpose: SET-ing the same log twice in a session should not
     // erase what you already captured. Empty path or `off` closes it. An open failure is
     // reported and leaves logging OFF -- a transcript that silently isn't recording is
-    // worse than none. The path is the shell cwd's (the process cwd), like any path typed
-    // at the prompt. This does NOT round-trip through CONFIG SAVE: it is a diagnostic, not
-    // machine hardware, the same as `[console]` is not emitted.
+    // worse than none. The path is opened as given: whoever sets it has rooted it at the
+    // machine's directory and expanded a typed `~`, like any other path (core/paths.h). This does NOT round-trip
+    // through CONFIG SAVE: it is a diagnostic, not machine hardware, and the save writes
+    // only the transform keys of `[console]`.
     {
         Property x;
         x.name    = "log";
@@ -406,14 +435,13 @@ std::vector<Property> Console::properties() {
         x.kind    = Kind::Str;
         x.get     = [this] { return Value::ofStr(logPath_); };
         x.set     = [this](const Value& v, std::string& err) {
-            const std::string typed = v.s();
-            if (typed.empty() || typed == "off") {
+            const std::string path = v.s();
+            if (path.empty() || path == "off") {
                 logFile_.close();
                 logFile_.clear();  // drop any error state so the handle is reusable
                 logPath_.clear();
                 return true;
             }
-            const std::string path = expandUser(typed);  // typed path; honor a leading `~`
             std::ofstream f(path, std::ios::out | std::ios::app | std::ios::binary);
             if (!f) {
                 err = "cannot open log file: " + path;
@@ -439,9 +467,11 @@ std::vector<Property> Console::properties() {
     // sent all eight bits and the Teletype IGNORED the eighth -- on a Model 33 that is
     // the parity position and the printer never decodes it. The ignoring belongs to
     // the terminal. It is not a strap, and it is CERTAINLY not a mask in the UART.
-    for (Property& f : filter_.properties()) p.push_back(std::move(f));
+    for (Property& f : transformProperties()) p.push_back(std::move(f));
 
     return p;
 }
+
+std::vector<Property> Console::transformProperties() { return filter_.properties(); }
 
 } // namespace altair

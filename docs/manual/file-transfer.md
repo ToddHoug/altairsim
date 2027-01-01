@@ -18,7 +18,11 @@ already have it.**
 
 The default port is **B0**. `BASE+0` is command and status, and `BASE+1` is data.
 
-## The three utilities, and where they are
+Any program in the machine can use the board, not only the utilities below. The file
+`hostbridge/HB.INC` in the package lists the ports, the commands, the status bits and the error
+codes.
+
+## The four utilities, and where they are
 
 The utilities are **on the disk**, not in the board. They are ordinary CP/M `.COM` files. They
 were assembled in the machine, with the machine's own assembler, from source that ships with it.
@@ -30,8 +34,13 @@ not have them*, below, tells you what to do.
 | | |
 |---|---|
 | `HDIR [pattern]` | List what is on the host. |
-| `R <hostfile> [cpmfile]` | Read host → CP/M. |
+| `R <hostfile> [cpmfile] [B\|T]` | Read host → CP/M. |
 | `W <cpmfile> [hostfile] [B\|T]` | Write CP/M → host. |
+| `SIMCLK [hz]` | Set or show the processor's crystal. |
+
+`SIMCLK` moves no file. It sets `clock_hz` on the processor board, so that a `SUBMIT` file can
+run `ASM` at full speed and then go back to 2 MHz. The boards chapter describes it, in *The
+crystal is on the board*.
 
 ### `HDIR`
 
@@ -73,6 +82,9 @@ Wildcards work, and they skip host files whose names start with `.`. Folders wor
 remember which computer you use. A second argument gives the name of the file on the CP/M side,
 instead of the automatic name.
 
+`R` also has the modes `B` and `T`. In text mode, `R` gives CP/M the CR LF line ends that its
+programs need. *Text files: B and T*, below, tells you how `R` chooses the mode.
+
 ### `W`: CP/M to host
 
 ```
@@ -104,7 +116,7 @@ W: NOPE: no such file
 A `/` at the end of the folder name is optional. A lone `B` or `T` is a mode, not a folder. To
 use a folder that has one of these names, type `B/` or `T/`.
 
-## `W` and text files: **B** and **T**
+## Text files: **B** and **T**
 
 CP/M stores a file in 128-byte records and does not keep its length in bytes. A text file ends
 at the first `Ctrl-Z` (byte `1Ah`). CP/M does not fill the remainder of the last record. The
@@ -152,6 +164,49 @@ Each mode has a cost when it is used on the wrong file:
   byte in a `.COM` file (the `LDAX D` instruction). The transfer stops at the first one, and you
   get a file with the correct name and the wrong length.
 
+### `R`: the same two modes, for line ends
+
+A CP/M program reads CR LF (bytes `0Dh 0Ah`) as the end of a line. Many host editors end a line
+with LF alone. `R` has the same two modes as `W`:
+
+| Mode | What it does | Use it for |
+|---|---|---|
+| `B` (binary) | Copies every byte. | A program or data. A `.COM` file arrives unchanged. |
+| `T` (text) | Puts a CR before each LF that has no CR before it. Stops at the first `Ctrl-Z`. | Text with LF or CR LF line ends. |
+
+In text mode, a CR LF stays CR LF, so a file that already has CP/M line ends does not change. In
+both modes, `R` fills the remainder of the last record with `Ctrl-Z`.
+
+**When you give no mode, `R` chooses from the extension of the CP/M file.** The list of text
+extensions is the list that `W` uses. Each other extension is binary. When `R` chooses text mode,
+it tells you:
+
+```
+A>R HELLO.ASM
+R: HELLO.ASM -> HELLO.ASM (text, by extension)
+1 records, 72 bytes
+```
+
+The count is the number of bytes that `R` wrote to CP/M. In text mode, the count includes each
+CR that `R` added. The host file `HELLO.ASM` in this example has 65 bytes and 7 lines.
+
+The extension of the CP/M name decides, not the extension of the host name. `R notes.md
+NOTES.TXT` copies in text mode. In a wildcard copy, `R` chooses for each file. A mode that you
+type is always used:
+
+```
+A>R README.DOC README.DOC T
+A>R DATA.TXT B
+```
+
+Each mode has a cost when it is used on the wrong file:
+
+- **`B` on a text file with LF line ends** gives CP/M a file in which its programs find no line
+  ends. For example, `MBASIC` reads all the lines as one program line.
+- **`T` on a binary file changes it.** `R` adds a byte `0Dh` before each byte `0Ah` that has no
+  `0Dh` before it. The copy stops at the first byte `1Ah`. A `.COM` file that `R` copied in text
+  mode can fail to run.
+
 ## The sandbox
 
 The board has a **`hostdir`** property. It is the host folder that the guest can see, and it is
@@ -190,15 +245,21 @@ altairsim> SHOW hb0
 hb0  (hostbridge)
 
   property         value            legal
+  ---------------- ---------------- -----------
   port             0xB0             0x0..0xFE
-  hostdir          xfer
-  hostdir_root     /home/you/altair/disks/cpm22/xfer (read-only)
+  hostdir          xfer             
+  hostdir_root     /home/you/altair/disks/cpm22/xfer
+                                    (show-only)
   readonly         false            true|false
 ```
 
-`hostdir` is what was **written**. `hostdir_root` is where the limit **really is**. It is
-read-only, because it is a fact about this run, not a setting, and the program never writes it
+`hostdir` is what was **written**. `hostdir_root` is where the limit **really is**. The
+`(show-only)` mark in the legal column means that `SHOW` prints the value and `SET` cannot
+change it. The value is a fact about this run, not a setting, and the program never writes it
 into a machine file.
+
+A value longer than 32 characters puts its legal text on the next line, under the `legal`
+column, as `hostdir_root` does here.
 
 `SHOW PATHS` prints the same folder, beside the base directory. If `R` cannot find a file that
 you are sure you put in `xfer`, read that line to see which folder the guest uses.
@@ -295,6 +356,14 @@ In the second name, `R` removes nothing. `MY-NOTES` is the first eight character
 A>R my-notes(2).txt NOTES.TXT
 ```
 
+**Each name that you type can have 64 characters or fewer.** This limit applies to `R` and `W`,
+and to a host name and a CP/M name. `R` cuts a CP/M name that you type to 8.3, in the same
+steps as above. A name of more than 64 characters stops the utility before it copies anything:
+
+```
+R: a name is too long.
+```
+
 `HDIR` prints the **true** host names, so you can always see the name that you ask for.
 
 ## Case, and why the board does not guess
@@ -328,12 +397,13 @@ enter the program through the console. You do not type it. You paste it.
 **You cannot paste `R.COM`.** It is binary, and a console carries text. The first `1Ah` in it
 would end the paste, and the bytes above `7Fh` would not arrive correctly. For this reason, you
 paste **`R.HEX`**, the file that `LOAD` changes into `R.COM`. It is Intel HEX: colons, hex
-digits and line ends, about 5.2 KB of them, and every byte can be printed.
+digits and line ends, about 6.8 KB of them, and every byte can be printed.
 
 **It ships with the package.** The utilities are in `hostbridge/`, with the 8080 sources, the
 `.HEX` files and the assembled `.COM` files. The CP/M disk in `examples/cpm` already has
-`R.COM`, `W.COM` and `HDIR.COM`. For this reason, this section is about the other kind of disk:
-a new disk, or a minidisk image that you brought. For the paste below, open `hostbridge/R.HEX`.
+`R.COM`, `W.COM`, `HDIR.COM` and `SIMCLK.COM`. For this reason, this section is about the
+other kind of disk: a new disk, or a minidisk image that you brought. For the paste below, open
+`hostbridge/R.HEX`.
 
 1. **Tell PIP to write a file from the console.**
 
@@ -345,14 +415,14 @@ a new disk, or a minidisk image that you brought. For the paste below, open `hos
 
 2. **Paste all of `R.HEX` into the terminal.** Open `R.HEX` on your computer, select all of it,
    and paste it into the window where `altairsim` runs. PIP shows each line as it arrives, about
-   117 lines. That shows you that the guest receives it.
+   150 lines. That shows you that the guest receives it.
 
    **The monitor can paste the file for you.** Press `Ctrl-E` to go to the monitor, give it the
    file, and continue:
 
    ```
    altairsim> PASTE "hostbridge/R.HEX"
-   pasting hostbridge/R.HEX (5231 bytes)
+   pasting hostbridge/R.HEX (6831 bytes)
    altairsim> RUN
    ```
 
@@ -376,9 +446,9 @@ a new disk, or a minidisk image that you brought. For the paste below, open `hos
    A>LOAD R
 
    FIRST ADDRESS 0100
-   LAST  ADDRESS 083E
-   BYTES READ    073F
-   RECORDS WRITTEN 0F
+   LAST  ADDRESS 0A74
+   BYTES READ    0975
+   RECORDS WRITTEN 13
    ```
 
    `LOAD` reads `R.HEX` and writes `R.COM`. It adds the `.HEX` itself, so `LOAD R` is the whole
@@ -390,9 +460,10 @@ a new disk, or a minidisk image that you brought. For the paste below, open `hos
    ```
    A>R W.COM
    A>R HDIR.COM
+   A>R SIMCLK.COM
    ```
 
-   `R.COM` now exists, so the other two utilities come across the board as ordinary binary
+   `R.COM` now exists, so the other utilities come across the board as ordinary binary
    files, with no HEX, no `LOAD` and no paste. `hostdir` must point at the folder that holds
    them. On a built-in machine, such as `minidisk`, that you started in the package folder,
    type:
@@ -428,9 +499,9 @@ A>ASM R
 A>LOAD R
 ```
 
-It is the same method with a longer paste, about 34 KB instead of 5.2 KB. The `.COM` files in
+It is the same method with a longer paste, about 27 KB instead of 6.8 KB. The `.COM` files in
 `hostbridge/` were built in this way. If you only want to *run* the utility, paste the HEX file.
-It is about six times shorter, and it needs no assembler on the disk.
+It is about four times shorter, and it needs no assembler on the disk.
 
 ## Why one `R.COM` works on every disk
 

@@ -22,7 +22,7 @@ You can do everything by hand that a machine file does to a board.
 | `BOARDS` | what is in the backplane |
 | `SHOW BOARDS` | the board types that you can add, one line each |
 | `SHOW BOARD <type>` | the description and settings of one type (add `UNITS` for only the units) |
-| `BOARDS ADD <type> <id>` | add a board |
+| `BOARDS ADD <type> <id> [<key>=<value> ...]` | add a board, and set its settings |
 | `BOARDS REMOVE <id>` | remove a board |
 | `SHOW <id>` | the settings of one board in the machine, with the values that it accepts |
 | `SET <id> <key>=<value>` | change one setting |
@@ -31,6 +31,15 @@ You can do everything by hand that a machine file does to a board.
 altairsim> BOARDS ADD virtc vi0
 altairsim> SET vi0 rtc_source=line
 altairsim> SHOW vi0
+```
+
+`BOARDS ADD` adds a board only when every setting is correct. A bad key, a bad value or a word
+with no `=` is an error. The monitor shows the error and adds no board:
+
+```
+altairsim> BOARDS ADD 2sio sx bogus=1
+sx has no property 'bogus'. Valid properties: port
+sx: not added
 ```
 
 **The keys at the prompt are the keys in a machine file.** `SET cpu0 clock_hz=2000000` at the
@@ -64,11 +73,17 @@ has no default, and has no line:
 
 ```
 altairsim> SHOW BOARD 2sio
+  2sio  MITS 88-2SIO: two 6850 ACIAs, units 'a' and 'b'. Four ports at
+        BASE+0..3
+
   PROPERTY  HELP
   --------  ------------------------------------------------------------------
   port      Base address. The board decodes four ports: BASE+0 .. BASE+3
             values: 0x0 .. 0xFC
             default: 0x10
+
+  This board has units: a, b
+  SHOW BOARD 2sio UNITS for their properties.
 ```
 
 Add `UNITS` to see only the units. Each unit has a heading with its **kind**, and after the
@@ -112,14 +127,19 @@ The simulator does not stop you from doing this. **It tells you about it.** For 
 altairsim> BOARDS ADD mds mds0
 mds0: mds added
 altairsim> SHOW BUS CONTENTION
+  port 08 IN  driven by dsk0 mds0
   port 08 OUT driven by dsk0 mds0
+  port 09 IN  driven by dsk0 mds0
   port 09 OUT driven by dsk0 mds0
+  port 0A IN  driven by dsk0 mds0
   port 0A OUT driven by dsk0 mds0
 ```
 
-The output names each port and both boards. You can build a machine that does not work, on
-purpose, because a wrong setup is part of developing hardware. The program shows you what is
-wrong.
+The output names each port, the direction and both boards. If one board answers only `IN` and the
+other answers only `OUT`, the two boards can share a port, and the command does not list it.
+
+You can build a machine that does not work, on purpose, because a wrong setup is part of
+developing hardware. The program shows you what is wrong.
 
 ## The boards
 
@@ -147,6 +167,8 @@ The boards are in groups, in the same order as the sections below.
 | `8080` | the MITS 88-CPU |
 | `8085` | an 8085 processor board. It runs all 8080 code, and adds RIM, SIM and the TRAP and RST interrupts |
 | `z80` | a Z80 processor board. The same bus, with a different instruction set |
+| `vgzcb` | Vector Graphic ZCB: a Z80 single board computer with PROM, RAM, a serial port and a parallel port |
+| `polycpu` | PolyMorphic Systems processor board: an 8080 with ROM, RAM, a serial port, a line clock and its own vectored interrupts |
 
 **Serial ports and consoles**
 
@@ -157,8 +179,11 @@ The boards are in groups, in the same order as the sections below.
 | `sbc` | SD Systems SBC-100/200: the serial console, timer and parallel port of a Z80 single-board computer |
 | `gsio` | a generic serial board with two channels, set up with straps |
 | `io4` | SSM IO-4: two serial ports and four parallel ports |
+| `interfacer1` | CompuPro Interfacer 1: two serial ports with a control port and interrupts |
 | `propio` | S100Computers Console I/O: a serial console built on a Propeller chip |
 | `pmmi` | PMMI MM-103: a Bell 103 telephone modem on one board |
+| `vgbs` | Vector Graphic Bit Streamer: one 8251 serial port and two parallel ports |
+| `vgbsii` | Vector Graphic Bitstreamer II: three 8251 serial channels, a 55 Hz clock and the interrupt mask |
 
 **Cassette**
 
@@ -182,6 +207,7 @@ The boards are in groups, in the same order as the sections below.
 | `4pio` | MITS 88-4PIO: up to four programmable parallel ports |
 | `d7a` | Cromemco D+7A: analog and parallel I/O. Reads joysticks and plays their speakers |
 | `music6` | Newtech Model 6 Music Board: a 6-bit D/A converter and a speaker |
+| `ss100` | PAiA SS-100: a Votrax SC-01-A speech synthesizer. Says phonemes, with an interrupt for each |
 
 **Floppy and disk controllers**
 
@@ -197,12 +223,18 @@ The boards are in groups, in the same order as the sections below.
 | `icom` | iCOM FD3712/FD3812: an 8″ floppy controller with its own boot PROM. Boots CP/M and FDOS |
 | `disk1` | CompuPro Disk 1: an 8″ floppy controller with DMA, its own boot EPROM and a bit-banged serial line. Boots CompuPro CP/M 2.2N |
 | `disk1a` | CompuPro Disk 1A: an 8″ floppy controller with DMA and its own boot EPROM. Boots CompuPro CP/M |
+| `mdriveh` | CompuPro M-Drive/H: a 512K RAM disk on two I/O ports. CompuPro CP/M 2.2N uses it as drive `M:` |
 | `mdsa` | North Star MDS-A: a single-density 5¼″ floppy controller in memory, with its own boot PROM. Boots CP/M and North Star DOS |
 | `mdsad` | North Star MDS-A-D: the double-density version, for one-sided and two-sided disks |
 | `16fdc` | Cromemco 16FDC: a floppy controller with a console UART and the RDOS 2.52 boot PROM. Boots CDOS |
 | `64fdc` | Cromemco 64FDC: a floppy controller with a console UART and the RDOS 3.12 boot PROM. Boots CDOS |
+| `jadedd` | Jade Double D: a double-density floppy controller with its own Z80. The host loads the program that the Z80 runs |
 | `dualsd` | S100Computers Dual SD: two microSD cards as CP/M drives. Boots CP/M 3 |
 | `dualide` | S100Computers IDE-AB: two CompactFlash cards as CP/M drives. Boots CP/M 3 |
+| `vgdmdc` | Vector Graphic Dual-Mode: four 5.25-inch 16-hard-sector floppy drives |
+| `vgmdc` | Vector Graphic Micropolis: four 5.25-inch 16-hard-sector floppy drives in memory, with its own boot PROM. Boots Vector CP/M |
+| `polysd` | PolyMorphic Systems single density: three 5¼″ floppy drives with 10 hard sectors. Boots System 88 Exec |
+| `polydd` | PolyMorphic Systems 5¼″ double density: three two-sided drives with 10 hard sectors. Boots System 88 Exec with the version 8.1 ROMs |
 
 **Video and display**
 
@@ -212,6 +244,9 @@ The boards are in groups, in the same order as the sections below.
 | `dazzler` | Cromemco Dazzler: color graphics. Needs a display |
 | `dazzler2` | Cromemco Dazzler II: the Dazzler with its picture in RAM on the board. Needs a display |
 | `vdb8024` | SD Systems VDB-8024: an 80×24 video terminal on one board. Needs a display |
+| `vgfwii` | Vector Graphic Flashwriter II: memory-mapped 80×24 video with the keyboard port. Needs a display |
+| `polyvti` | PolyMorphic Video Terminal Interface: memory-mapped 64×16 video with block graphics and the keyboard port. Needs a display |
+| `edacvs` | EDA Color Video & Sound Generator: a TMS9918A video chip with its own RAM, and an AY-3-8910 sound chip. Can read two MSX joysticks. Needs a display |
 | `cadzilla` | CADzilla: an HD63484 ACRTC graphics board with a Bt453 color table. Needs a display |
 | `sol` | Processor Technology Sol-PC: the onboard I/O of the Sol-20, on one board |
 
@@ -223,11 +258,18 @@ The boards are in groups, in the same order as the sections below.
 | `ss1` | CompuPro System Support 1: a real-time clock, a serial channel, an interval timer, two interrupt controllers and a math socket |
 | `rtc100` | SciTronics RTC-100: a battery-backed real-time clock, with an optional interrupt each second |
 
+**Arithmetic**
+
+| Type | What it is |
+|---|---|
+| `fpb` | North Star FPB-A: decimal floating point arithmetic for North Star BASIC |
+
 **Host integration**
 
 | Type | What it is |
 |---|---|
 | `hostbridge` | file transfer to your computer. **Our own board, not a period board** |
+| `fujinet` | FujiNet S-100 board: disk images, a modem and a printer from the FujiNet program `fujinet-pc`. A new design, not a period board |
 
 **PROM programmers**
 
@@ -306,7 +348,7 @@ With `startup = ["RUN 0000"]` in the machine file, this happens when the program
 
 The PROM is at `FC00`–`FFFF`. **A read there gets the PROM, not the RAM under it,** until the
 first `IN` from port `FE` or `FF`. The PROM then switches itself off, and the machine has the
-**full 64 KB** of RAM. For this reason, this machine has 64K, and a front-panel Altair has 56K.
+**full 64 KB** of RAM.
 The PROM does not use the top of memory all the time. It is a boot device that gets out of the
 way. The same `IN FF` that reads the sense switches switches it off. Period software, such as
 Altair BASIC and the CP/M loaders, gets the full 64K in this way without knowing about it.
@@ -335,7 +377,8 @@ A memory board is **a list of regions**. A real S-100 memory board was the same.
 chips, and each bank decoded the addresses that its jumpers set. A board with 56K of RAM at the
 bottom and a 256-byte boot PROM at `FF00` was an ordinary board.
 
-For this reason, `default` has one memory board, and that board holds both the 56K and the PROM.
+The `default` machine has two memory boards. `mem0` holds 64K of RAM, and `prom0` holds the
+DBL boot PROM at `FF00`. A different boot PROM goes on `prom0`, in place of DBL.
 
 #### `PHANTOM*`: how a boot PROM gets out of the way
 
@@ -344,9 +387,12 @@ When the processor reads the PROM at `FF00`, the PROM asserts `PHANTOM*`. The RA
 stops answering, if its jumper tells it to obey `PHANTOM*`. Two boards decode `FF00`, and only
 one answers.
 
-This is how an Altair with disks boots. The PROM covers the RAM at the top of memory, and the
-loader runs from the PROM. After that, **the loader switches the PROM off**, and the RAM under
-it can be used again. CP/M needs that memory.
+In `default`, `mem0` obeys `PHANTOM*` for reads only (`honors_phantom = "read"`). A read at
+`FF00`–`FFFF` gets DBL. A write there goes into the RAM under the PROM. DBL does not switch
+itself off, so a read of that page always gets the PROM.
+
+Some boot PROMs switch themselves off after the loader runs. The RAM under the PROM can then
+be used again. The PROM on a `turnkey` board does this.
 
 Whether a board obeys `PHANTOM*`, and whether it asserts it, are **jumpers** on the board. You
 set them. If you set them wrong, the machine does not boot, and it does not tell you why. The
@@ -374,11 +420,30 @@ decoder:
 writes the select port. At the monitor, you can write it yourself with `OUT`, and `SHOW` lists
 every plane and which plane is on.
 
+On `vector`, a select of a bank that the board does not carry takes the live bank off the bus, and
+nothing answers until a bank that exists is selected. The `window_lo` and `window_hi` properties set
+the addresses of each plane on `vector`. The default is `0000` to `FFFF`. The real board ships with
+its last address at `DFFF`, which leaves room for a ROM and a video board.
+
 The package has no operating system that uses banks. The quickest way to see the board work is
-from the monitor:
+from the monitor. Save this machine file as `bankmem.toml`. It starts from the `z80` machine and
+puts a `bankmem` board in place of its memory board:
+
+```toml
+[machine]
+name = "bankmem"
+base = "z80"
+
+[[board]]
+type  = "bankmem"
+id    = "mem0"
+card  = "vector"
+banks = 8
+```
+
+Start it with `altairsim bankmem.toml`, and write the select port:
 
 ```
-$ altairsim bankmem
 altairsim> OUT 40 01
 port 40 <- 01
 altairsim> DEPOSIT 1000 A0
@@ -441,10 +506,10 @@ III with `config = "cpm"`. Both boards write the page number to port `FF`, and b
 under 16K of common RAM at `C000`.
 
 The ExpandoRAM III manual prints some cells of its page map incorrectly. `bankmem` corrects them.
-The corrections change what the guest sees only when a bank is off.
+The corrections change what the guest sees only when a bank is off. Start the machine with
+`altairsim bankmem.toml --set "mem0 card=expandoram3"`:
 
 ```
-$ altairsim bankmem --set "mem0 card=expandoram3"
 set> SET mem0 card=expandoram3
 mem0: card=expandoram3
 altairsim> OUT FF 01
@@ -488,16 +553,16 @@ read in its window gets the EEPROM, not the RAM.
 
 There is no `BOOT` command. **The monitor boots the machine.** `startup = ["RUN F000"]` starts
 the monitor. At its `->` prompt, the **`I` command** boots CP/M 3 from a Dual SD card (below).
-The `dualsd` machine uses this board.
+The machine file in the `dualsd` section uses this board.
 
 ## The processor boards
 
-`altairsim` has three S-100 processor boards: `8080`, `8085` and `z80`. This section applies to
-all three. The sections after it describe each one.
+The S-100 processor boards are `8080`, `8085`, `z80`, `vgzcb` and `polycpu`. This section applies to
+all of them. The sections after it describe each one.
 
 **The processor is a board like the other boards.** It plugs into the backplane, and you can
-remove it. With `-n`, you can build a machine with no processor. The processor board decodes no
-ports and no addresses. It runs the program, and it drives the bus to do that. You can put a
+remove it. With `-n`, you can build a machine with no processor. The `8080`, `8085` and `z80` boards
+decode no ports and no addresses. They run the program, and they drive the bus to do that. You can put a
 `z80` where an `8080` was, and the bus, the other boards and the debugger all work the same.
 
 Every processor board has the same three properties:
@@ -556,16 +621,82 @@ set, and `free` when `clock_hz` is 0. A crystal is always kept, also when you st
 from a script with no terminal. If a script must be fast, leave `clock_hz` at 0, or put
 `SET cpu0 clock_hz=0` at the start of the script.
 
+#### The guest can set the crystal: `SIMCLK`
+
+**`SIMCLK` is a CP/M program that sets `clock_hz` from the guest.** It uses the `hostbridge`
+board, and it is on the CP/M disk in `examples/cpm`. `SIMCLK 0` runs the processor at full
+speed. `SIMCLK 2000000` sets a 2 MHz crystal. `SIMCLK` with no number shows the crystal. Give
+the rate in Hz, with digits only.
+
+`SIMCLK` does the same as `SET cpu0 clock_hz=N`. The processor board checks the rate, and
+`SHOW cpu0` shows the new value.
+
+A `SUBMIT` file can use it. At 2 MHz, `ASM` is slow. The file `BUILD.SUB` below assembles
+`HELLO.ASM`, a program of your own, at full speed. It then sets 2 MHz again:
+
+```
+SIMCLK 0
+ASM HELLO
+LOAD HELLO
+SIMCLK 2000000
+HELLO
+```
+
+Write the file on your computer, and copy it in with `R BUILD.SUB`. `SUB` is a text extension,
+so `R` gives the file CP/M line ends.
+`SUBMIT BUILD` then prints:
+
+```
+A>SIMCLK 0
+SIMCLK: flat out
+
+A>ASM HELLO
+CP/M ASSEMBLER - VER 2.0
+0118
+000H USE FACTOR
+END OF ASSEMBLY
+
+A>LOAD HELLO
+
+FIRST ADDRESS 0100
+LAST  ADDRESS 0117
+BYTES READ    0018
+RECORDS WRITTEN 01
+
+
+A>SIMCLK 2000000
+SIMCLK: 2000000 Hz
+
+A>HELLO
+HELLO, WORLD
+```
+
+If the processor board refuses the rate, `SIMCLK` prints the reason, and the crystal does not
+change:
+
+```
+A>SIMCLK 999999999
+SIMCLK: clock_hz must be 0..100000000
+```
+
 ### `idle`: the processor rests at a prompt
 
-At a prompt, a guest only reads the serial status register again and again, and waits for a key.
+At a prompt, a guest only reads a serial status register again and again, and waits for a byte.
 At full speed, that keeps one core of your computer busy. **`idle` lets the processor rest while
-the guest reads an empty keyboard.** It is on by default. The busy core then uses a few percent.
-**The guest cannot see the difference**, because the processor starts again as soon as a byte
+the guest reads an empty line.** It is on by default. The busy core then uses a few percent.
+**The guest cannot see the difference**, because the processor starts again when a byte
 arrives, before the next read. An XMODEM transfer is correct with `idle` on.
+
+The processor rests when the guest waits on any serial line, on any port. The guest's console
+line can connect to the console, a terminal window, a socket or a serial port. The
+processor does not rest while a byte goes out or comes in on a line. Because of this, a transfer
+on any line runs at full speed. When the console reads from a pipe or a file, the processor
+never rests.
 
 `idle` has an effect only at full speed. When you set a crystal with `clock_hz`, the program
 already rests to keep the crystal's time, and the guest's time at a prompt stays correct.
+
+To stop the rest, type `SET cpu0 idle=off`. Do this if a guest runs slower with `idle` on.
 
 ### `8080`: the MITS 88-CPU
 
@@ -596,6 +727,362 @@ interrupts on the `INTR` line work as they do on the 8080.
 different instruction set. Everything in *The processor boards* above applies. The built-in
 `z80` machine has a `z80`, 64K of RAM and a 2SIO console, so that you can try the processor.
 
+### `vgzcb`: Vector Graphic ZCB
+
+**A Z80 processor, PROM, 1K of RAM, a serial port and a parallel port, on one board.** Do not add a
+`z80` to a machine with this board, because `vgzcb` is the processor. Everything in *The processor
+boards* above applies. The crystal of the real board is 4 MHz, so set `clock_hz = 4000000` for the
+real speed.
+
+The board decodes these addresses and ports:
+
+| Address or port | What it is |
+|---|---|
+| `E000`-`EFFF` | PROM sockets, read only |
+| `FC00`-`FFFF` | 1K of RAM. A write also goes out on the bus |
+| `04`-`07` | An 8251 serial port: data at `04` and status and command at `05`, repeated at `06` and `07` |
+| `08`-`0B` | An 8255 parallel port: ports A, B and C, and the control port |
+
+Put the PROMs in `[[board.socket]]` tables. The board has three sockets. `at` is `E000`, `E400`,
+`E800` or `EC00`. The size of the image sets the size of the chip, 1K, 2K or 4K:
+
+```toml
+[[board]]
+type     = "vgzcb"
+id       = "cpu0"
+clock_hz = 4000000
+
+  [[board.socket]]
+  at    = E000
+  mount = "builtin:vgmon43"
+```
+
+**After every reset, each address reads as the `E000` block.** The Z80 starts at 0000 and reads the
+jump at `E000`. The board also pulls `PHANTOM*`, so a memory board that honors this line stays off
+the bus. The first memory cycle in `E000`-`FFFF` ends both. The `boot` property turns off the first
+part, and the `phantom` property turns off the second. A `memory` board honors this line by default.
+On a `bankmem` board, set `honors_phantom = "all"`. End either board at `DFFF`.
+
+These are the other properties:
+
+| Property | What it sets |
+|---|---|
+| `group` | The group of 32 ports that holds both chips: `00`, `20` and so on to `E0` |
+| `serial_port` | The base of the 8251 in the group, a multiple of 4 from `00` to `1C`. The default is `04` |
+| `parallel_port` | The base of the 8255 in the group, a multiple of 4 from `00` to `1C`. The default is `08` |
+| `wait` | `m1` adds one wait state to each M1 cycle, as the real board is shipped. `none` adds none. `all` adds one to each bus cycle |
+
+The unit is `serial`. Its `baud` property has the eight values of the switch on the board, from 110
+to 9600. The guest's clock factor divides this rate, so with a factor of 64 the rate is a quarter of
+the value. The label 9600 runs at 9615 baud, as on the real board.
+
+The board has no interrupt source. Nothing connects to the parallel port, so an input reads `FF`.
+
+**Move the ports to use this board with a `vgbsii`.** At their default ports, the two boards
+both decode `04`-`09`, and `SHOW BUS CONTENTION` reports it. Ports `0C` and `18` are free:
+
+```toml
+[[board]]
+type          = "vgzcb"
+id            = "cpu0"
+clock_hz      = 4000000
+serial_port   = 0C
+parallel_port = 18
+```
+
+To try this for one run, without a change to the machine file, start altairsim with
+`--set "cpu0 serial_port=0C" --set "cpu0 parallel_port=18"`. A guest that drives the parallel port
+of the `vgzcb` must use the new port.
+
+### `polycpu`: the PolyMorphic Systems processor board
+
+**The processor board of the PolyMorphic POLY 88 and System 88.** It is an 8080 with three ROM
+sockets, 512 bytes of RAM and an 8251 serial port. It also has a 50 or 60 Hz clock, a single-step
+circuit and its own vectored interrupts. Do not add an `8080` to a machine with this board, because `polycpu` is the
+processor. Everything in *The processor boards* above applies. The real board runs at 1.8432 MHz, so
+set `clock_hz = 1843200` for the real speed.
+
+**Start it with the built-in `poly88` machine.** That machine has this board, 56K of RAM at
+`0000`-`DFFF`, the `polyvti` board below and PolyMorphic's monitor 4.0 in ROM. The processor board
+answers each read at `0000`-`0FFF`, so a program gets the RAM from `1000`. The machine has no disk
+controller.
+
+1. Type `altairsim poly88`. The screen clears and shows only the cursor. The monitor prints no prompt.
+2. Type in the video window. Press `Ctrl-Z` for the front panel. It shows the registers and the
+   memory at the pointer.
+
+These keys enter and run a program at the front panel:
+
+| Key | What it does |
+|---|---|
+| `L`, a hex address, Return | Sets the memory pointer |
+| Two hex digits, Space | Stores the byte and goes to the next address |
+| `S`, then `P`, `H`, `D`, `B` or `A` | Sets the pointer to a saved register |
+| `J`, a hex number, Return | Stores two bytes, the low byte first |
+| `X` | Runs one instruction |
+| `G` | Runs the program. `Ctrl-Z` stops it |
+| `T` | Goes to the tape loader |
+
+For example, these keys put a small program at `0C80`, set the program counter to it, and run one
+instruction:
+
+1. Type `LC80` and press Return.
+2. Type `01 34 12 3C C3 84 0C` and press Space.
+3. Type `SP` and then `JC80`, and press Return.
+4. Press `X`. The `BC` line shows `1234`, and the `PC` line shows `0C83`.
+
+**To load a tape, connect a file to the `cassette` unit.** A tape file holds the bytes of the tape,
+not its sound. For example, these steps load PolyMorphic's BASIC. This machine file connects its tape
+file, `BASIC.CAS`, to `poly88`. Save it as `polybasic.toml`, in the folder that has the tape file:
+
+```toml
+[machine]
+name = "polybasic"
+base = "poly88"
+
+[[board]]
+id = "cpu0"
+
+  [board.unit.cassette]
+  connect = "in:BASIC.CAS"
+```
+
+1. Type `altairsim polybasic.toml`.
+2. Press `P` to select the PolyPhase tape format. `B` selects the older byte standard.
+3. Type `BASIC` and press Return. The monitor shows each record as it loads. A `?` shows a record
+   with a bad checksum.
+
+The program starts at the end of the tape.
+
+**Polex is a ROM that gives this machine a command prompt.** It is `builtin:polex311`, a monitor
+extension by Martin Eberhard and Mike Douglas. It copies itself to `F400` and turns the memory of the
+processor board off, so a program can use the RAM from `0040`. Polex keeps its interrupt vectors below
+that address. It needs monitor 4.0, which `poly88` has. It also needs the two properties
+`memory_disable` and `phantom`, and RAM up to `F7FF`. This machine file adds these to `poly88`. Save
+it as `polex.toml`:
+
+```toml
+[machine]
+name = "polex"
+base = "poly88"
+
+[[board]]
+id             = "cpu0"
+memory_disable = true
+phantom        = true
+
+  [[board.socket]]
+  at    = 0400
+  mount = "builtin:polex311"
+
+[[board]]
+id = "mem0"
+
+  [[board.region]]
+  type = "ram"
+  at   = E000
+  size = "6K"
+```
+
+1. Type `altairsim polex.toml`. The screen shows `Polex 3.11` and the prompt `>`.
+2. In the video window, type `FI 100 10F A5` and press Return. This command fills 16 bytes of memory.
+3. Type `DU 100 10F` and press Return. The screen shows the bytes:
+
+```
+Polex 3.11
+>FI 100 10F A5
+>DU 100 10F
+0100: A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5 A5
+>
+```
+
+These are the commands of Polex. The numbers are hexadecimal:
+
+| Command | What it does |
+|---|---|
+| `DU <addr> [<end>]` | Shows memory |
+| `EN <addr>` | Stores the bytes that you type. An empty line ends the command |
+| `EX [<addr>]` | Runs the program at an address. The default is `0000` |
+| `FI <addr> [<end> [<val>]]` | Fills memory. The default value is `00` |
+| `HL [0\|1]` | Loads Intel hex from the serial port. `1` shows the data |
+| `PO` | Goes to monitor 4.0 and its tape loader. Only a reset returns to Polex |
+| `SB <rate>` | Sets the serial port. The first digit is the device: `0` is `cassette` and `1` is `printer`. The second digit is the rate code: `6` is 300 baud and `F` is 9600 baud |
+| `TE` | Sends each key to the serial port, and shows what comes in. Press `ESC` to stop |
+
+Polex starts with the `printer` unit at 9600 baud. Connect that unit to a line for `HL` and `TE`.
+
+**Bootmod is a ROM that adds a disk boot command to Polex.** It is `builtin:bootmod`, version 1.2, by Mike
+Douglas. It goes in the third socket, at `0800`. At the start, it copies itself to the RAM at `F000`. It
+needs Polex in the second socket and a disk controller. This machine file has Polex, Bootmod and a
+Tarbell controller. `CPM22b12-56K-SSSD.DSK` is a CP/M disk for the POLY 88, from
+[deramp.com](https://deramp.com/downloads/polymorphic/poly-88/software/Tarbell%20CPM/). Save the file as
+`polycpm.toml`, in the folder that has the disk:
+
+```toml
+[machine]
+name = "polycpm"
+base = "poly88"
+
+[[board]]
+id             = "cpu0"
+memory_disable = true
+phantom        = true
+
+  [[board.socket]]
+  at    = 0400
+  mount = "builtin:polex311"
+
+  [[board.socket]]
+  at    = 0800
+  mount = "builtin:bootmod"
+
+[[board]]
+id = "mem0"
+
+  [[board.region]]
+  type = "ram"
+  at   = E000
+  size = "6K"
+
+[[board]]
+type      = "tarbell"
+id        = "fdc0"
+port      = E8
+bootstrap = false
+
+  [[board.drive]]
+  unit  = 0
+  mount = "CPM22b12-56K-SSSD.DSK"
+```
+
+1. Type `altairsim polycpm.toml`. The screen shows `Disk Boot Module 1.2` and the prompt `>`.
+2. In the video window, type `BO` and press Return. CP/M starts:
+
+```
+Polex 3.11
+Disk Boot Module 1.2
+>BO
+Booting Tarbell...
+
+56K CP/M 2.2b v1.2
+SD Tarbell on Poly-88
+
+A>
+```
+
+`BO` looks for a controller in the order of this table, and boots from the first one. Type a name from the
+first column to select one, for example `BO T`. Some controllers must be at a different address from the
+usual one, because the POLY 88 uses that address. The disk must be made for the POLY 88 and for the
+controller:
+
+| Command | Controller | Board and settings |
+|---|---|---|
+| `BO M` | Micropolis | `vgmdc`, with `base = FC00` and `speed = "2mhz"` |
+| `BO ND` | North Star double density | `mdsad`, with `base = E800` |
+| `BO NS` | North Star single density | `mdsa`, with `base = E800` |
+| `BO P` | PolyMorphic single density | `polysd`, which has no settings |
+| `BO T` | Tarbell single density | `tarbell`, with `port = E8` and `bootstrap = false` |
+| `BO A` | Altair 88-DCDD | `dcdd`, with `port = 80` |
+
+A North Star controller answers at `E800`, so the RAM must not. Replace the `6K` region with two regions
+of `2K`, at `E000` and at `F000`. `BO` with no name prints `Booting North Star DD...` for both North Star
+controllers, and the disk boots.
+
+**The Helper Monitor is a ROM with more memory commands, and it loads files through the serial port.**
+It is `builtin:helprmon`, version 1.2, by Mike Douglas. It needs monitor 4.0, and it works with the
+default settings of the processor board. Its banner is `POLYMON 1.2`. `builtin:polymon40` is a different
+ROM: PolyMorphic's monitor 4.0. The Helper Monitor and Polex use the same socket, so a machine can have
+one of the two. This machine file adds the Helper Monitor to `poly88`, and connects the tape file
+`BASIC.CAS` to the `printer` unit. Save it as `helper.toml`, in the folder that has the tape file:
+
+```toml
+[machine]
+name = "helper"
+base = "poly88"
+
+[[board]]
+id = "cpu0"
+
+  [[board.socket]]
+  at    = 0400
+  mount = "builtin:helprmon"
+
+  [board.unit.printer]
+  connect = "in:BASIC.CAS"
+```
+
+Press one letter for a command, and the monitor prints its name. Type the numbers with no spaces. The
+command runs after the last digit, without Return.
+
+1. Type `altairsim helper.toml`. The screen shows `POLYMON 1.2` and the prompt `*`.
+2. In the video window, type `K2000200FA5`. This command fills 16 bytes of memory.
+3. Type `D2000200F`. The screen shows the bytes:
+
+```
+POLYMON 1.2
+*FILL 2000 200F A5
+*DUMP 2000 200F
+2000 A5A5 A5A5 A5A5 A5A5 A5A5 A5A5 A5A5 A5A5 ................
+*
+```
+
+4. Press `L` to load the tape. The screen clears.
+5. Press `P`, type `BASIC` and press Return. The tape loads at 2400 baud, and BASIC starts.
+
+These are the commands of the Helper Monitor. The numbers are hexadecimal. `ESC` stops a command:
+
+| Command | What it does |
+|---|---|
+| `B` | Goes to monitor 4.0. Only a reset returns to the Helper Monitor |
+| `C <start> <end> <addr>` | Compares two blocks of memory |
+| `D <start> <end>` | Shows memory |
+| `E <start> <end> <addr>` | Exchanges two blocks |
+| `F <start> <end> <byte> <byte>` | Finds two bytes |
+| `G <addr>` or `J <addr>` | Runs the program at an address |
+| `H` | Loads Intel hex from the `printer` unit, at 9600 baud |
+| `I <port>` | Reads a port |
+| `K <start> <end> <byte>` | Fills memory |
+| `L` | Loads a tape file from the `printer` unit, at 2400 baud |
+| `M <start> <end> <addr>` | Moves a block |
+| `N` or `R` | Finds the end of RAM |
+| `O <port> <byte>` | Writes a port |
+| `P <addr>` | Changes memory. Press Space to keep a byte, and `ESC` to stop |
+| `Q <start> <end>` | Shows the checksum of a block |
+| `S <start> <end> <byte>` | Finds one byte |
+| `T <start> <end>` | Tests memory until you press `ESC`. It changes the memory |
+
+For `H`, connect an Intel hex file to the `printer` unit in the place of the tape.
+
+The 4K of memory and the 16 ports move together. These are the addresses for the default `base` of
+`0000`:
+
+| Address or port | What it is |
+|---|---|
+| `0000`-`0BFF` | Three 1K ROM sockets. An empty one reads `FF` |
+| `0C00`-`0DFF` | 512 bytes of RAM, repeated at `0E00`. A write also goes out on the bus |
+| `00`-`03` | The 8251: data at `00`, and status and command at `01` |
+| `04` | Bits 0 to 3 set the baud rate. Bit 4 selects the device: 0 is `cassette` and 1 is `printer` |
+| `08` | A write clears the interrupt of the line clock |
+| `0C` | A write arms single step |
+
+Put the ROMs in `[[board.socket]]` tables. With `base = 0000`, `at` is `0000`, `0400` or `0800`.
+
+**The interrupt order is the reverse of the MITS 88-VI.** `VI7` is the highest, and it gives `RST 0`.
+`VI0` is the lowest, and it gives `RST 7`. The board does not connect pin 73, so an `interrupt = "int"`
+on another board has no effect. `SHOW BUS IRQ` shows the vectors and gives a warning. Do not add a
+`virtc` to this machine.
+
+These are the other properties:
+
+| Property | What it sets |
+|---|---|
+| `base` | The address of the memory, `0000`, `8000` or `E000`. The ports are at `00`, `80` or `E0`. The processor starts at `0000` with each setting |
+| `line_hz` | The rate of the line clock, `50` or `60` |
+| `clock_interrupt` | The interrupt line of the line clock. PolyMorphic's software needs the default, `vi1` |
+| `serial_interrupt` | `vi3` or `none`, for the 8251. Monitor 4.0 needs the default, `vi3` |
+| `memory_disable` | With `true`, a 1 in bit 5 of port `04` removes the memory of the board until the bit is 0. The ports stay |
+| `phantom` | With `true`, the board pulls `PHANTOM*` for its own memory, so its writes do not change a memory board at the same address |
+
 ## Serial ports and consoles
 
 The boards that have a serial port, for a console, a modem or both.
@@ -616,6 +1103,21 @@ baud, and unit `b` a modem at 1200 baud. One can use interrupts while the other 
 
 The serial chapter tells you what you can connect a unit to: your terminal, a TCP socket, or a
 real serial port on your computer, with the modem control lines.
+
+#### A program must reset each unit first
+
+**A unit does nothing until the program writes a master reset (`03`) to its control port.** This
+is how the real 6850 works after power-on. Until the master reset, the status port reads `00`,
+and a character that the program writes is not sent. After the master reset, the program writes
+the word format, for example `15` for 8 data bits and 1 stop bit. Every program of the period
+that uses the board does these two writes first.
+
+During this time the unit receives nothing. A key that you type, or a byte from a pipe or a file,
+waits until the program resets the unit. A byte from a real serial port is lost, as on the real
+board.
+
+To find a program that uses a unit before it resets it, type `SET 6850 DEBUG=reset`. The monitor
+then reports the first time the program reads or writes each unit before its master reset.
 
 ### `sio`: MITS 88-SIO
 
@@ -791,6 +1293,44 @@ input sets its interrupt on the strobe, also when nothing reads the port. Connec
 
 `SHOW io40` shows every unit, its ports and the live state of its lines.
 
+### `interfacer1`: CompuPro Interfacer 1
+
+**`interfacer1`** is the **CompuPro Interfacer 1**, the two-channel serial board of an early
+CompuPro system. Each channel is a real UART with **word length, parity and stop bits that the
+guest can change**, the **RS-232 modem lines**, and **receive and transmit interrupts**. Use it
+in place of the `gsio` console when a program needs more than "send and receive a byte".
+
+The two channels are units **`a`** and **`b`**, each with its own `[board.unit.a]` or
+`[board.unit.b]` table, its own `baud` and its own `connect`. Each channel has its own pair of
+ports, at any even address (`port`). By default `a` uses ports `0` and `1`, and `b` uses ports
+`2` and `3`, the CompuPro standard. The data port is the lower address and the status port is
+the higher one. `swap_ports = true` moves them for both channels, as the J14 jumper does.
+`enabled = false` takes a channel off the bus.
+
+#### The jumpers set the power-up state; the control port flips it
+
+The real board has a jumper for each of eight control lines: the word format (`data_bits`,
+`parity`, `parity_sense`, `stop_bits`), the two RS-232 outputs (`ca` for RTS and `cd` for DTR)
+and the two interrupt enables (`rx_int_enable`, `tx_int_enable`). Each one is a property here.
+
+An `OUT` to the status port **flips** lines away from their jumpers: a `1` bit changes that
+line, and a `0` bit puts it back. Writing `00` puts every line back to its jumper, and so does
+a reset. `SHOW` lists the last byte the guest wrote to the control port in `control`.
+
+#### The status byte
+
+D0 is TBMT (ready to send), D1 is DAV (a byte is waiting), and D2 is `opt`: the carrier input
+or the UART's end-of-character. D6 and D7 are the DSR and CTS inputs. **An RS-232 input that is
+ON reads 0**, as on the real board. The parity, overrun and framing error bits always read 0.
+
+#### Interrupts
+
+A channel's receive interrupt is on when a byte waits and `rx_int_enable` is on. Its transmit
+interrupt is on when the transmitter is idle and `tx_int_enable` is on. `rx_int` and `tx_int`
+send each one to a vectored interrupt line, `vi0` to `vi7`, or to `none` (the default). The
+real board cannot reach the plain interrupt pin, so `int` is not a choice. Connect these to a
+`virtc` for vectored interrupts.
+
 ### `propio`: S100Computers Console I/O
 
 A **serial console** from the modern reproduction boards: the S100Computers Console I/O board.
@@ -846,6 +1386,52 @@ property gives the number. The board also raises no interrupts.
 
 `SHOW pmmi0` shows the live character format, baud rate, UART flags and modem lines, with the
 base address. To try the board, add it to `default`. `BOARDS ADD pmmi pmmi0` adds it at `C0`.
+
+### `vgbs`: Vector Graphic Bit Streamer
+
+**One 8251 serial port and two parallel ports, on one board.** The board decodes four ports. The
+`port` property is the first of them, and it must be a multiple of 4. The default is `00`:
+
+| Port | OUT | IN |
+|---|---|---|
+| `00` | Parallel port A latch | The port A lines. They read `FF`, because no cable can be attached |
+| `01` | Parallel port B latch | The port B lines. They read `FF` |
+| `02` | 8251 data | 8251 data |
+| `03` | 8251 mode and command | 8251 status |
+
+The unit is `serial`. Its `baud` property has the eight values of the switch on the board, from
+110 to 9600. The board has no clock and no interrupts.
+
+### `vgbsii`: Vector Graphic Bitstreamer II
+
+**Three 8251 serial channels, two parallel channels and a 55 Hz clock, on one board.** The board
+decodes eight ports. The `port` property is the first of them, and it must end in 2: `02`, `12` and
+so on to `72`. The default is `02`. This table uses base `22`:
+
+| Port | OUT | IN |
+|---|---|---|
+| `22`–`27` | Serial A, B and C: data at the even port, mode and command at the odd port | Data at the even port, status at the odd port |
+| `28` | The interrupt mask, which is also the parallel A latch | The J4 lines |
+| `29` | The parallel B latch | The J5 lines. The read also clears the clock latch |
+
+The units are `a`, `b` and `c`. Each one has a `baud` property with the eight values of the switch
+on the board, from 110 to 9600.
+
+The clock is 54.6 Hz, from the 2 MHz clock of the bus. The manual of the real board calls it 55 Hz.
+The clock sets a latch, and only an `IN` from port `29` clears the latch.
+
+Interrupts are jumpers on the real board, so each one is a property, and each is `none` by default.
+`clock_int` is for the clock. `rx_int` and `tx_int` are properties of each unit. Each source also
+has a bit in the mask. Bits 0 to 5 are TxRDY and RxRDY of serial A, B and C. Bit 6 is the clock.
+The board gives no vector, so a Z80 or 8080 runs `RST 7`.
+
+The `j4_d0` property sets what drives bit 0 of `IN 28`. It is `open` by default, and all the bits
+then read 1. OASIS 5.5A needs `clock-latch`, because it reads that bit to tell its clock from a key.
+No Vector Graphic document shows this wire. The value comes from what OASIS does.
+
+No cable can be connected to the parallel channels.
+
+Beside a `vgzcb`, move the ports of the `vgzcb`, as the section on that board shows.
 
 ## Cassette
 
@@ -906,9 +1492,22 @@ The `interrupt` strap selects the line: pin 73 (`int`, the default), a vectored 
 (`vi0` to `vi7`), or `none`. `interrupt_after` is switch SW2 #4 of the board. It sets whether
 the interrupt comes after every character, or only after a CR or LF.
 
-The **`lineprinter`** machine is `default` with one of these boards added. Its output starts on
-`null`. To capture it, type `CONNECT lpt0:prn out:printout.txt`. To see it, connect it to
-`console`, which takes the console from the terminal.
+This machine file is the `default` machine with one of these boards added at `02`:
+
+```toml
+[machine]
+name = "lineprinter"
+base = "default"
+
+[[board]]
+type    = "c700"
+id      = "lpt0"
+port    = 02
+connect = "null"
+```
+
+The output starts on `null`. To capture it, type `CONNECT lpt0:prn out:printout.txt`. To see
+it, connect it to `console`, which takes the console from the terminal.
 
 ### `lpc`: MITS 88-LPC
 
@@ -924,8 +1523,8 @@ commands. For this reason, the output is the printed *page*: the codes changed t
 one text line for each printed line. On this board, the line breaks are commands, not data.
 
 `CONNECT` its `prn` line to an `out:` file, the `console`, a `socket:` or a real `printer:`
-queue. The **`lineprinter-lpc`** machine has one at `02`, with its output on `null` until you
-`CONNECT` it. The board is polled. The interrupt of the real board is not modeled.
+queue. To add one at `02`, use the machine file of the `c700` above with `type = "lpc"`. The
+board is polled. The interrupt of the real board is not modeled.
 
 ## Parallel and analog I/O
 
@@ -947,8 +1546,28 @@ and **the guest sets the direction of each port in software**. Each port is a se
 `jb` and so on), and each section is a line that you can connect. It uses sixteen ports from a
 default base of `20`. It is polled, like the `pio`.
 
-The `pio` has a fixed eight bits each way. The `4pio` can be set up as the software needs. The
-**`parallel`** machine has both boards, and the `pio` sends its output to a file.
+The `pio` has a fixed eight bits each way. The `4pio` can be set up as the software needs. This
+machine file adds both boards to the `default` machine, and the `pio` sends its output to a file:
+
+```toml
+[machine]
+name = "parallel"
+base = "default"
+
+[[board]]
+type = "pio"
+id   = "pio0"
+port = 04
+
+  [board.unit.out]
+  connect = "out:parallel-out.txt"
+
+[[board]]
+type  = "4pio"
+id    = "pio1"
+port  = 20
+ports = 1
+```
 
 ### `d7a`: Cromemco D+7A
 
@@ -976,7 +1595,7 @@ are unchanged: full deflection still gives `7F` or `81`. Dazzle Doodle still dra
 within the middle half of the stick's range. The keyboard controls are unchanged.
 
 A machine that uses the sticks can set its video window to be a **display, not a keyboard**
-(`[display] keyboard = none`). Your keys then move the stick and do not go to a prompt.
+(`[display] keyboard = "none"`). Your keys then move the stick and do not go to a prompt.
 
 The board also plays the **speaker** of each JS-1. A JS-1 has no sound chip. The guest writes a
 waveform to an analog channel, and the speaker plays the voltage. You hear it on the sound
@@ -1009,8 +1628,6 @@ sound:
 altairsim> SET cpu0 clock_hz=4000000
 ```
 
-The `dazzler` machine sets 4 MHz already.
-
 `SHOW <id>` has one line for each speaker. The end of the line tells you the state:
 
 | The line ends with | Meaning |
@@ -1020,6 +1637,17 @@ The `dazzler` machine sets 4 MHz already.
 | `-> silent: the machine has no crystal (clock_hz = 0)` | The machine runs at full speed. Set `clock_hz`. |
 | `-> no sound device` | The program cannot open a sound output on your computer, or this build has no sound. |
 | `-> unwired` | The setting is `none`. |
+
+**The volume.** The `volume` setting sets how loud the board is on your computer, in dB, from
+`-40` to `24`. The default is `0`. One setting is for both speakers. The guest cannot see the
+setting, and the board does not change. For example, to make the sound half as loud:
+
+```
+altairsim> SET d7a0 volume=-6
+```
+
+When a sound is louder than the sound output of your computer can play, altairsim rounds off
+its peaks. A peak that is much too loud stays at full scale for its length.
 
 The timing of the board is not complete. A real D+7A holds the processor for a short time on
 each analog read and write, and the simulated board does not. A guest that makes a tone with a
@@ -1082,8 +1710,100 @@ tells you the state:
 | `-> silent: the machine has no crystal (clock_hz = 0)` | The machine runs at full speed. Set `clock_hz`. |
 | `-> no sound device` | The program cannot open a sound output on your computer, or this build has no sound. |
 
-The amplifier and the volume control of the real board are not modeled. Set the volume on your
-computer.
+The amplifier and the volume control of the real board are not modeled. The `volume` setting
+sets how loud the board is on your computer, in dB, from `-40` to `24`. The default is `0`. The
+guest cannot see the setting.
+
+### `ss100`: PAiA SS-100 speech synthesizer
+
+A **speech board** with a Votrax SC-01-A chip. The guest writes one phoneme at a time, such as
+`H`, `EH1` or `L`. The chip says the phoneme, then asks for the next one with an interrupt. You
+hear the speech on the sound output of your computer.
+
+The board has two output ports. The default base is `30`:
+
+| Port | What a write does |
+|---|---|
+| `30` | Bits 0-5 are the phoneme code. Bits 6 and 7 are the inflection, which sets the pitch. The write starts the phoneme. |
+| `31` | The control word. Bit 7 enables the interrupt. Bits 6-5 set the volume: `00` full, `01` medium, `10` low, `11` off. Bit 4 is the mode: 0 speech, 1 sound effects. Bits 3-0 set the master clock: `8` is the standard 720 kHz, `0` is faster and `F` is slower. |
+
+The board has no input port. The `port` setting is the base, a multiple of `10` from `00` to
+`F0`. The board decodes four ports from the base and uses the first two.
+
+**The interrupt.** When the chip is ready for the next phoneme, and bit 7 of the control word is
+1, the board requests an interrupt. The request stays until the guest writes the next phoneme or
+clears bit 7. The `interrupt` setting is the jumper of the real board: `vi0` to `vi7`, or `int`
+for the processor's interrupt line. The default is `vi0`, which PAiA's software uses. A `vi`
+line needs a board that answers for it, such as the `virtc`. With `int` and no such board, the
+bus reads `FF` when the processor takes the interrupt, and the 8080 does `RST 7`.
+
+**The clock trim.** The real board has a trim pot, R21, that sets the master clock. PAiA's
+booklet says to set it for 720 kHz with the control word `08`. The `r21` setting is the pot, in
+ohms, from `0` to `1000`. The default is `500`, which gives 720 kHz at `08`. A higher value
+gives a lower clock: a lower pitch and slower speech. R21 has an effect only in speech mode.
+For example, `r21=690` gives about 700 kHz with the control word `20`:
+
+```
+altairsim> SET ss0 r21=690
+```
+
+At power-on, the control word is `00`, so the board requests no interrupt. The `RESET` switch
+does not change the board.
+
+**Sound needs a crystal.** At full speed (`clock_hz = 0`, the default), the guest does not keep
+real time, and the board plays nothing. The interrupts still come at the right time. Set the
+speed of the processor:
+
+```
+altairsim> SET cpu0 clock_hz=2000000
+```
+
+This short program says "hello" again and again. It enables the board at full volume and
+720 kHz, then writes the next phoneme on each `RST 7`. The phonemes are at `0060`: `PA1`, `H`,
+`EH1`, `L`, `O1`, `U1`, `PA1`, `PA1`, and `FF` to start again.
+
+```
+altairsim> BOARDS ADD ss100 ss0
+altairsim> SET ss0 interrupt=int
+altairsim> SET cpu0 clock_hz=2000000
+altairsim> DEPOSIT 0000 31 00 10 21 60 00 3E 88 D3 31 FB 76 C3 0A 00
+altairsim> DEPOSIT 0038 7E FE FF C2 42 00 21 60 00 7E D3 30 23 C9
+altairsim> DEPOSIT 0060 3E 1B 02 18 35 37 3E 3E FF
+altairsim> RUN 0000
+```
+
+`SHOW <id>` gives the last phoneme, the control word with the clock in kHz, and the sound:
+
+```
+  phoneme   18 L     inflection 0   A/R low (speaking)
+  control   88  interrupt enabled, volume full, speech mode, XF8 = 720.0 kHz
+  sound     -> playing
+```
+
+The end of the `sound` line tells you the state:
+
+| The line ends with | Meaning |
+|---|---|
+| `-> playing` | The chip spoke in the last half second of machine time. |
+| `-> silent` | The guest does not drive the board now. |
+| `-> silent: the machine has no crystal (clock_hz = 0)` | The machine runs at full speed. Set `clock_hz`. |
+| `-> no sound device` | The program cannot open a sound output on your computer, or this build has no sound. |
+
+**The volume.** Bits 6-5 of the control word are the volume of the real board, and the guest
+sets them. The `volume` setting is different. It sets how loud the speech is on your computer,
+in dB, from `-40` to `24`. The default is `0`, and the guest cannot see it. Speech is quieter
+than most music at the same level, because most of a word is quieter than its peaks. To make
+the speech louder:
+
+```
+altairsim> SET ss0 volume=6
+```
+
+altairsim rounds off a peak that is too loud. At `6`, almost no peak reaches full scale. At
+`10`, about one sample in fifty stays at full scale.
+
+The clock in sound-effects mode is an estimate. It depends on a trim pot of the real board,
+which the documentation does not give.
 
 ## Floppy and disk controllers
 
@@ -1125,6 +1845,279 @@ timing = "real"
 With `real`, the processor must be fast enough for the disk, as on the real machine. On the
 `tarbelldd`, a double-density disk without DMA needs a 4 MHz processor (`clock_hz = 4000000`). At
 2 MHz, the guest loses data and reports a disk error.
+
+### `vgdmdc`: Vector Graphic Dual-Mode Disk Controller
+
+**Four floppy drives behind four ports and a 512-byte RAM.** The board has no commands. A program
+fills the RAM or empties it through a port, and one `OUT` starts the read or the write of one sector.
+The ports are `C0` to `C3` by default, and the `port` property moves them. The hard disk half of the
+real board is not built.
+
+The units are `drive0` to `drive3`. A disk image holds 275-byte slots, 16 on a track, with no file
+header. A file of 677600 bytes has two sides, and a file of 338800 bytes has one side. A file of
+any other size mounts with two sides and grows when a program writes to it.
+
+The `vg3vipt.toml` machine file in the `vgfwii` section has this board, with all the drives
+empty. Monitor 4.3 boots from `drive1`. To boot a disk:
+
+1. Start the machine with `altairsim vg3vipt.toml`.
+2. Press `Ctrl-E` to go to the monitor.
+3. Type `MOUNT dm0:drive1 mydisk.vgi`.
+4. Type `RUN`. Monitor 4.3 continues at its `Mon>` prompt.
+5. Press `B`.
+
+### `vgmdc`: Vector Graphic Micropolis Disk Controller
+
+**Four floppy drives in a 1K block of memory, with a boot PROM.** The board has no ports. The
+processor moves each byte of a sector through a register in the block, and the board holds the
+processor until that byte is under the head. The boot PROM is at the base of the block, and the
+registers are at base + `200`.
+
+| Property | What it sets |
+|---|---|
+| `base` | The start of the 1K block, any 1K boundary from `C000` to `FC00`. The default is `F800`. A 48K Vector machine uses `D800` |
+| `speed` | The processor speed that the board reports to the guest, `4mhz` (the default) or `2mhz`. This setting does not change the processor |
+| `ready` | The drive-ready status. `forced` (the default) is true for any selected drive. `drive` is true only with a disk in the drive |
+| `interrupt` | The interrupt jumper, for the interrupt on each sector. The default is `none`. Vector software does not use it |
+
+The units are `drive0` to `drive3`, and the boot PROM reads `drive0`. A disk image holds 275-byte
+slots, 16 on a track, 77 tracks, with no file header. A file of 338800 bytes has one side. A file up
+to 127 bytes longer also has one side, and these bytes stay as they are. A file of any other size
+mounts with two sides and grows when a program writes to it. You supply the disk image.
+
+**Boot a disk with a `vgzcb` board.** Vector CP/M needs a Vector Monitor at `E000` and RAM up to
+`DFFF`. The `B` key of Monitor 4.3 boots the Dual-Mode board, so use the `G` key for this board. With
+`builtin:vgmon40` in the socket, the `B` key boots this board.
+
+1. Put this machine file next to your disk image, and name the image `mydisk.vgi`:
+
+   ```toml
+   [machine]
+   name    = "vg-micropolis"
+   startup = ["RUN 0"]
+
+   [display]
+   focus    = true
+   keyboard = "console"
+
+   [[board]]
+   type     = "vgzcb"
+   id       = "cpu0"
+   clock_hz = 4000000
+
+     [[board.socket]]
+     at    = E000
+     mount = "builtin:vgmon43"
+
+   [[board]]
+   type = "vgfwii"
+   id   = "fw0"
+
+     [board.unit.keyboard]
+     connect = "console"
+
+   [[board]]
+   type = "memory"
+   id   = "mem0"
+
+     [[board.region]]
+     type = "ram"
+     at   = 0
+     size = "56K"
+
+   [[board]]
+   type = "vgmdc"
+   id   = "mp0"
+
+     [[board.drive]]
+     unit  = 0
+     mount = "mydisk.vgi"
+   ```
+
+2. Start altairsim with this file.
+3. Type `GF800` and press Enter at the `Mon>` prompt. The disk boots to the `A>` prompt.
+
+**Some Vector disks print to serial port A of a Bitstreamer II, at port `02`, and not to the
+Flashwriter.** These disks show nothing on this machine. To boot one, do these steps:
+
+1. Remove the `[board.unit.keyboard]` table from the `vgfwii` board. Only one unit can hold the console.
+2. Add a `vgbsii` board, and set `connect = "console"` on its unit `a`.
+3. Move the ports of the `vgzcb` board, as the section on that board shows.
+4. Put `builtin:vgmon40c` in the socket. This Monitor uses serial port A.
+5. Type `B` at the `Mon>` prompt.
+
+**Put a disk in `drive0` before you boot.** With an empty drive, the boot PROM waits for a sector
+that never comes, and the guest prints nothing.
+
+### `polysd`: PolyMorphic Systems single-density disk controller
+
+**Three 5¼-inch drives for the PolyMorphic 8813, the 8810 and the POLY 88.** The board has no jumpers. Its
+ports are `20` to `2F`, and it interrupts on `VI5` at each sector. The processor moves each byte.
+
+**The built-in `poly8813` machine has this board.** Its `polycpu` board has monitor 4.0 and
+the disk ROMs of version 7.5. The `polyvti` board is at `1800`, and 56K of RAM starts at `2000`. The drives start
+empty, and you supply the disk. With no disk, the screen shows `(Error 0306)`. The machine also has the
+`hostbridge` board, `hb0`, at port `B0`. Its folder is the folder that you started altairsim in.
+
+The units are `drive0` to `drive2`. PolyMorphic's software calls them 1 to 3.
+
+Boot PolyMorphic's Exec. The system disk `EXEC961.PM` is in the PolyMorphic folder for the 8813 on
+[deramp.com](https://deramp.com/downloads/polymorphic/). Save this machine file as `exec.toml`, in the
+folder that has the disk:
+
+```toml
+[machine]
+name = "exec"
+base = "poly8813"
+
+[[board]]
+id = "sd0"
+
+  [[board.drive]]
+  unit  = 0
+  mount = "EXEC961.PM"
+```
+
+1. Type `altairsim exec.toml`. After a few seconds, the screen shows this:
+
+   ```
+   (Exec 96 11/23/82- Top of RAM is FFFF)
+   $
+   ```
+
+2. Type `LIST` and press Enter at the `$` prompt. Exec lists the files. When the screen is full, the
+   list stops. Press a key to continue.
+3. Type `BASIC` and press Enter. BASIC starts and prints its own prompt, `>`.
+
+The machine runs at the speed of the real 8813, 1.8432 MHz. To run it as fast as your computer can, add
+this to the machine file:
+
+```toml
+[[board]]
+id = "cpu0"
+clock_hz = 0
+```
+
+Do not set a faster crystal, such as `4000000`. The disk ROM counts instructions while it waits for a
+sector, so at a faster crystal it prints `(Error 0302)`.
+
+To change the disk while the machine runs:
+
+1. Press `Ctrl-E` to go to the monitor.
+2. Type `MOUNT sd0:drive0 "other.pm"`.
+3. Type `RESET`, and then `RUN 0`. The ROM boots the new disk.
+
+A disk image has 89,600 bytes: 35 tracks, 10 sectors and 256 bytes, on one side. It holds only the data.
+The board makes the sector header and the checksum. An empty file is a blank disk, and it grows as the
+guest writes to it. If a guest writes a header or a checksum that is not the standard one, the board
+keeps the data. The monitor then prints one message for that disk.
+
+The Bootmod ROM also reads this controller, with the command `BO P`. The section on `polycpu` shows how to
+use that ROM.
+
+The 8813 was also sold with a double-density controller. The section on `polydd` describes it, and the
+built-in `poly8813dd` machine has it.
+
+### `polydd`: PolyMorphic Systems 5¼-inch double-density disk controller
+
+**Three 5¼-inch drives for the PolyMorphic 8813 and the 8810.** The real board has its own Z80
+and ROM. The host sees only 768 bytes of the board's memory, at `1C00` to `1EFF`. It writes a command
+there, and the board writes the answer there. The board has no ports and no interrupt.
+
+altairsim does not run the board's Z80. It does what the board's ROM does with each command. Because of
+this, a host program that sends its own Z80 code to the board gets error `0A`.
+
+**The built-in `poly8813dd` machine has this board.** Its `polycpu` board has monitor 8.1 and the disk
+ROMs of version 8.1. These ROMs do not read the single-density board, `polysd`. The `polyvti` board is
+at `1800`, and 56K of RAM starts at `2000`. The drives start empty. With no disk, the screen shows
+`(Error 0306)` after about 20 seconds. The machine also has the `hostbridge` board, `hb0`, at port `B0`.
+
+The units are `drive0` to `drive2`. PolyMorphic's software calls them 1 to 3.
+
+A two-sided disk image has 358,400 bytes: 35 cylinders, 2 sides, and 20 sectors of 256 bytes on each
+track. It holds only the data, in the order of the sector numbers. The board makes the checksum. An image of
+358,400 bytes is a formatted disk. A shorter file of whole sectors also mounts, and it grows as the guest
+writes to it. A sector past its end reads as error `02`.
+
+**Three settings match the board to its drives.** They are straps on the real board, and they apply to all
+three drives.
+
+| Setting | Values | What it does |
+|---|---|---|
+| `sides` | `2` (default) or `1` | Sets the sides of the drives. A one-sided disk has 700 sectors, and its image has 179,200 bytes. |
+| `tracks` | `35` (default) or `77` | Sets the tracks on each side. `77` is for the Micropolis 1015 MOD II, a one-sided drive. Its disk has 1540 sectors, and its image has 394,240 bytes. |
+| `timing` | `slow` (default) or `fast` | Selects the drive table at `1C0D` for two-sided drives with 35 tracks. The disk works at the same speed with each value. |
+
+A real board with no straps has two sides, 35 tracks and fast timing.
+
+Set `sides = 1` for a one-sided disk. With `sides = 2`, its image mounts as a two-sided disk that is not
+full, and it grows when the guest writes past its end.
+
+To use a one-sided disk on the `poly8813dd` machine, put the setting in a machine file:
+
+```toml
+[machine]
+name = "exec-ss"
+base = "poly8813dd"
+
+[[board]]
+id    = "dd0"
+sides = 1
+
+  [[board.drive]]
+  unit  = 0
+  mount = "one-sided.pm"
+```
+
+To change `sides` or `tracks` at the monitor, first remove the disks with `UNMOUNT`. Type `POWER` after
+the change, because the board reads the straps at power-on.
+
+The sectors of a single-density disk are the first 350 sectors of a double-density disk. Make a
+double-density Exec disk from `EXEC961.PM`, the system disk in the section on `polysd`:
+
+1. Copy `EXEC961.PM` to `EXEC961DD.PM`.
+2. Add zeros to the end of `EXEC961DD.PM` until it has 358,400 bytes. On macOS or Linux, type
+   `head -c 268800 /dev/zero >> EXEC961DD.PM`. On Windows, type
+   `fsutil file seteof EXEC961DD.PM 358400`.
+
+Boot Exec from the new disk. Save this machine file as `exec-dd.toml`, in the folder that has the disk:
+
+```toml
+[machine]
+name = "exec-dd"
+base = "poly8813dd"
+
+[[board]]
+id = "dd0"
+
+  [[board.drive]]
+  unit  = 0
+  mount = "EXEC961DD.PM"
+```
+
+1. Type `altairsim exec-dd.toml`. After a few seconds, the screen shows this:
+
+   ```
+   (Exec 96 11/23/82- Top of RAM is FFFF)
+   $
+   ```
+
+2. Type `LIST` and press Enter at the `$` prompt. The list starts with these lines. The disk now
+   has 1400 sectors:
+
+   ```
+   Disk 820292 G has 32 files on it.
+   347 sectors in use, 5 deleted, 1053 sectors free.
+   ```
+
+The machine runs at 1.8432 MHz. Add `clock_hz = 0` to `cpu0`, as in the section on `polysd`, to run it
+as fast as your computer can.
+
+To change the disk while the machine runs:
+
+1. Press `Ctrl-E` to go to the monitor.
+2. Type `MOUNT dd0:drive0 "other.pm"`.
+3. Type `RESET`, and then `RUN 0`. The ROM boots the new disk.
 
 ### `dcdd`: MITS 88-DCDD
 
@@ -1381,7 +2374,48 @@ it at address `0000`. Routine 0, the default, reads track 0 of drive 0 into memo
 It then switches the EPROM off and starts the loader that it read. The `boot` switch turns the
 EPROM off, for a machine that boots in a different way.
 
-The `disk1a` machine has this board, a Z80 processor, 64K of RAM and a **System Support 1**.
+This machine file has this board, a Z80 processor, 64K of RAM and a **System Support 1**.
+Save it as `disk1a.toml`, and start it with `altairsim disk1a.toml`:
+
+```toml
+[machine]
+name    = "disk1a"
+startup = ["RUN 0"]
+
+[[board]]
+type     = "z80"
+id       = "cpu0"
+clock_hz = 0
+
+[[board]]
+type = "ss1"
+id   = "ss1"
+base = 50
+
+  [board.unit.serial]
+  connect = "console"
+
+[console]
+strip7out = true
+bsdel     = "bs"
+
+[[board]]
+type = "disk1a"
+id   = "fd0"
+port = C0
+
+[[board]]
+type           = "memory"
+id             = "mem0"
+fill           = "random"
+honors_phantom = "read"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "64K"
+```
+
 The console is the serial port of the System Support 1. The machine starts the EPROM at once.
 With no disk in drive 0, routine 0 tries again and again. To boot a CompuPro CP/M disk:
 
@@ -1457,8 +2491,61 @@ passes a different console code to the loaded system:
 
 Routines 0–3 are for the 8086 and do not run here.
 
-The `disk1` machine has this board, a Z80 processor, 64K of RAM, a **System Support 1** and an
-Interfacer I console. The console is the first serial port of the Interfacer I, at ports `00`
+This machine file has this board, a Z80 processor, 64K of RAM, a **System Support 1** and an
+Interfacer I console. Save it as `disk1.toml`, and start it with `altairsim disk1.toml`:
+
+```toml
+[machine]
+name    = "disk1"
+startup = ["RUN 0"]
+
+[[board]]
+type     = "z80"
+id       = "cpu0"
+clock_hz = 0
+
+[[board]]
+type = "gsio"
+id   = "if1"
+
+  [board.unit.a]
+  profile = "compupro-if2"
+  connect = "console"
+
+  [board.unit.b]
+  data_port     = 02
+  status_port   = 03
+  dav           = 1
+  tbmt          = 0
+  inverter_gate = false
+
+[console]
+strip7out = true
+bsdel     = "bs"
+
+[[board]]
+type = "ss1"
+id   = "ss1"
+base = 50
+
+[[board]]
+type = "disk1"
+id   = "fd0"
+port = C0
+
+[[board]]
+type           = "memory"
+id             = "mem0"
+fill           = "random"
+honors_phantom = "read"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "64K"
+```
+
+The console is the first serial port of the Interfacer I, at ports `00`
 and `01`, as the CompuPro CP/M 2.2N BIOS expects. To boot a CompuPro CP/M 2.2N disk:
 
 1. Press `Ctrl-E` to get the monitor.
@@ -1517,8 +2604,52 @@ These things are not part of the board:
 
 - **The board runs 8″ drives only.** A Disk 1 ran 5.25″ drives only after a change to the
   board's parts and wiring. The board refuses a 5.25″ disk image.
-- **The M-Drive/H RAM disk is not part of the machine.** The 2.2N BIOS reports
-  `0 M-Drive/H` and continues.
+- **This machine file has no M-Drive/H RAM disk.** The 2.2N BIOS reports `0 M-Drive/H` and
+  continues. To add one, see the `mdriveh` section below.
+
+### `mdriveh`: CompuPro M-Drive/H
+
+The **CompuPro M-Drive/H** (1982) is a RAM disk. Each board holds 512K of RAM. The board
+decodes two I/O ports and no memory. The guest writes a 22-bit address to the address port,
+and then reads or writes bytes at the data port.
+
+| Port | OUT | IN |
+|---|---|---|
+| `C6` | Writes the byte at the address, then adds 1 to the address | Reads the byte at the address, then adds 1 to the address |
+| `C7` | Loads one byte of the address. Three OUTs load it, high byte first | Not decoded. The bus reads `FF` |
+
+The `port` property sets the base, and it must be even. Up to eight boards decode the same two
+ports, and together they make one 4 MB disk. One `mdriveh` entry is the whole set, and
+`boards = N` gives it N boards. An address on a board that is not there reads `FF`. The
+CompuPro BIOS counts the boards with this behavior.
+
+A bus reset keeps the RAM. The files on the RAM disk stay through a `RESET` and a reboot.
+`POWER` fills the RAM again, per `fill` and `seed`, and the files are lost.
+
+CompuPro CP/M 2.2N, on the `disk1` floppy controller, uses the board as drive `M:`. To add
+one board to the `disk1.toml` machine file above, add this entry:
+
+```toml
+[[board]]
+type = "mdriveh"
+id   = "md0"
+```
+
+At cold boot the BIOS counts the boards, and its program `MFORM` formats drive `M:`:
+
+```
+CompuPro Systems 64K CP/M 2.2N
+1 M-Drive/H
+
+FORMATTING MEMORY DRIVE
+
+A>
+```
+
+`M:` is a 508K drive with one board, and a 2016K drive with eight. After a `RESET`, `MFORM`
+finds `M:` formatted and does not format it again. To give the set eight boards, type
+`SET md0 boards=8` and then `POWER`.
+
 
 ### `mdsa` and `mdsad`: North Star MDS-A and MDS-A-D
 
@@ -1549,7 +2680,7 @@ the image. To boot a disk:
 | Drives | 3 | 4 |
 | Density | single | single and double |
 | Sides | 1 | 1 or 2 |
-| The motors stop after (`motor = real`) | 3.2 seconds | 9.6 seconds |
+| The motors stop after (`motor = "real"`) | 3.2 seconds | 9.6 seconds |
 
 **`drive0` is the drive that North Star software calls drive 1.** The units of a board start at
 0, as on every controller. North Star DOS and the boot PROM start at 1.
@@ -1641,6 +2772,183 @@ port `04` (D3). The 64FDC has no such line, so CDOS homes its drive with the dis
 The boards are polled. They deliver no interrupts. The other switches of the boards are fixed:
 the console has a preset baud rate, and RDOS boots from a floppy disk.
 
+### `jadedd`: Jade Double D
+
+The **Jade Double D** (Rev C, 1980) is a double-density floppy controller with its own **Z80**
+processor, 2K of RAM and a **Western Digital FD1791**. The host processor never reaches the
+FD1791. It sees 1K of the board's RAM through a window in its own memory, and it controls the
+board through one port. The host writes a program or a command into the RAM, and the board's Z80
+runs it and does the disk work. Jade's CP/M loads the board's program, DCM2, from the disk.
+
+The board's Z80 runs on the board's own crystal: 4 MHz with 8″ drives, and 2 MHz with 5″ drives.
+It runs only while the host processor runs. At the monitor, with the machine stopped, the board's
+Z80 does not move.
+
+| Setting | Values | What it does |
+|---|---|---|
+| `port` | `40`–`43` | The host port. The default is `43`, the port that the Jade software uses. |
+| `window` | `E000`–`FC00`, on a 1K boundary | Where the host sees the board's RAM. The default is `E000`. |
+| `phantom` | `true`, `false` | With `true`, the board pulls PHANTOM\* while the host reads the window. The window can then be over RAM that obeys PHANTOM\*. The default is `false`. |
+| `interrupt` | `none`, `vi0`–`vi7` | The vectored interrupt line that the board pulls when its Z80 halts. The default is `none`. |
+| `size` | `8`, `5` | The drive size. `8` runs the Z80 at 4 MHz, and `5` runs it at 2 MHz. The default is `8`. |
+
+The host port has these bits:
+
+| Bit | `OUT` | `IN` |
+|---|---|---|
+| D0 | `1`: the host has the RAM. `0`: the board has it. | `0`: the board's Z80 has halted. |
+| D1 | Interrupt the board's Z80. While the host has the RAM, this bit also selects which 1K of the 2K is in the window. | Bit A10 of the window address. |
+| D2, D3 | Not used. | Bits A11 and A12 of the window address. |
+| D4–D6 | Not used. | Always `1`. |
+| D7 | Reset the board's Z80, which starts at `0000`. | Always `1`. |
+
+One `OUT` sets all three bits. `OUT 43 02` gives the RAM to the board and interrupts its Z80.
+`OUT 43 80` gives the RAM to the board and starts its Z80 at `0000`. After a reset, the host has
+the RAM.
+
+`SHOW` gives the PC of the board's Z80, and whether the Z80 runs, has halted, or is stopped
+because the host has the RAM:
+
+```
+altairsim> BOARDS ADD jadedd fd0
+fd0: jadedd added
+altairsim> MOUNT fd0:drive0 CPM22DD.DSK
+fd0:drive0: mounted CPM22DD.DSK
+altairsim> SET fd0 interrupt=vi2
+altairsim> SHOW fd0
+```
+
+`SHOW fd0` prints this line after the settings:
+
+```
+  board Z80  PC 0000  stopped  RAM held by the host
+```
+
+The board has up to four drives. It recognizes a disk by the size of the image:
+
+| Image size | Disk |
+|---|---|
+| 489,728 bytes | A Jade double-density disk. Track 0 is single density, and tracks 1–76 are double density, with 50 sectors. |
+| 259,328 bytes | A Jade single-density disk. Track 0 and tracks 2–76 are single density. Track 1, the system track, is double density. |
+| 256,256 bytes | An IBM 3740 single-density disk. |
+| Smaller | A blank disk. The guest can format it. |
+
+The board refuses an image of any other size. The board checks the density. A read at the wrong
+density gives **Record Not Found**, as on the hardware.
+
+This machine file boots Jade CP/M 2.2. Save it as `jadedd.toml`:
+
+```toml
+[machine]
+name    = "jadedd"
+startup = ["RUN F000"]
+
+[[board]]
+type     = "8080"
+id       = "cpu0"
+clock_hz = 0
+
+[[board]]
+type = "2sio"
+id   = "sio0"
+port = 10
+
+  [board.unit.a]
+  connect = "console"
+  baud    = 9600
+
+  [board.unit.b]
+  connect = "null"
+  baud    = 9600
+
+[[board]]
+type = "fp"
+id   = "fp0"
+
+[[board]]
+type   = "jadedd"
+id     = "fd0"
+port   = 43
+window = E000
+size   = "8"
+
+[[board]]
+type    = "hostbridge"
+id      = "hb0"
+port    = B0
+hostdir = ""
+
+[[board]]
+type = "memory"
+id   = "mem0"
+fill = "random"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "56K"
+
+  [[board.region]]
+  type  = "rom"
+  at    = F000
+  mount = "builtin:ddboot-2sio"
+
+[console]
+bsdel = "bs"
+```
+
+The machine has an 8080 processor, 56K of RAM, an 88-2SIO, this
+board, and a boot PROM, **DDBOOT-2SIO** (`builtin:ddboot-2sio`), at `F000`. The PROM is in the
+host's memory, not on the board. It starts the board's Z80, which reads CP/M from drive 0. The CP/M BIOS on Jade's
+disks uses the PROM's console routines, so the PROM stays in memory while CP/M runs.
+
+The console is channel A of the 88-2SIO at port `10`. Jade's own PROM, `builtin:ddboot`, reads a
+console at ports `00` and `01`. Jade marked those ports as the places to change for the owner's
+console board. `builtin:ddboot-2sio` is Jade's PROM, changed at those places for the 88-2SIO. No
+other byte of the PROM is different. To boot CP/M:
+
+1. Type `altairsim jadedd.toml`. With no disk in drive 0, the PROM prints `INSERT SYSTEM DISKETTE` and
+   waits.
+2. Press `Ctrl-E` to go to the monitor.
+3. Type `MOUNT fd0:drive0 JADE20K.DSK`, with the name of your Jade system disk.
+4. Type `RUN`. The PROM reads the drive again and boots CP/M:
+
+```
+JADE COMPUTER PRODUCTS
+20K CP/M 2.2 DDBIOS2
+
+
+A>
+```
+
+A disk with a 56K system prints `56K CP/M 2.2 DDBIOS2`.
+
+Jade's `FORMAT` program makes a new disk. The CP/M BIOS on the 56K disk has two drives, A: and
+B:, so put the new disk in drive B. `FORMAT` reads each answer as a line, so press Return after
+each one. To make a double-density disk that boots:
+
+1. Press `Ctrl-E` to go to the monitor.
+2. Type `MOUNT fd0:drive1 NEW.DSK CREATE`, with the name of the new disk.
+3. Type `RUN` to go back to CP/M.
+4. Type `FORMAT`.
+5. Type `B` at `Select DRIVE to be FORMATTED:`.
+6. Type `1` at `ENTER Function NUMBER:`. `FORMAT` formats the disk and asks for the next function.
+7. Type `4`, then `A` at `READ System from DRIVE:`. `FORMAT` reads the system tracks of drive A.
+8. Type `5`. `FORMAT` writes the system tracks to drive B.
+9. Press `Ctrl-C` to go back to `A>`.
+
+Function `2` makes a Jade single-density disk, and function `3` makes an IBM 3740 disk. `FORMAT`
+can also reformat a disk to a different layout. The image file then changes to the size of the
+new layout, so the next `MOUNT` reads the disk correctly.
+
+These things are not part of the board:
+
+- **The serial port.** The board's EIA output is not connected. DCM2 sends list output there, and
+  that output is lost.
+- **Two-sided disks.** Each drive has one side.
+- **The 24-bit address mode.** The window is in the 16-bit address space.
+- **The debugger on the board's Z80.** `BREAK`, `STEP` and `REGS` work on the host processor only.
+
 ### `dualsd`: S100Computers Dual SD
 
 A **modern** disk controller among the period boards. The S100Computers Dual SD board puts **two
@@ -1650,10 +2958,60 @@ two ports (default `80`–`81`), and a microcontroller on the board does the car
 card is one CP/M drive. The **socket** of the card gives the drive letter: socket 1 is A:, and
 socket 2 is B:.
 
-**It has no boot PROM.** The monitor on the processor board boots it. For this reason, the
-`dualsd` machine has three boards: a `z80` for the processor, the `v2z80rom` monitor EEPROM,
-whose `I` command reads CP/M 3 from the card, and this controller. Start the machine, type `I`
-at the `->` monitor prompt, and CP/M 3 starts at `A>`.
+**It has no boot PROM.** The monitor on the processor board boots it. For this reason, this
+machine file has three main boards: a `z80` for the processor, the `v2z80rom` monitor EEPROM,
+whose `I` command reads CP/M 3 from the card, and this controller. Save it as `dualsd.toml`:
+
+```toml
+[machine]
+name    = "dualsd"
+startup = ["RUN F000"]
+
+[console]
+bsdel = "bs"
+
+[[board]]
+type     = "z80"
+id       = "cpu0"
+clock_hz = 0
+
+[[board]]
+type = "v2z80rom"
+id   = "rom0"
+
+[[board]]
+type    = "propio"
+id      = "con0"
+connect = "console"
+
+[[board]]
+type = "dualsd"
+id   = "sd0"
+port = 80
+
+[[board]]
+type = "fp"
+id   = "fp0"
+
+[[board]]
+type    = "hostbridge"
+id      = "hb0"
+port    = B0
+hostdir = ""
+
+[[board]]
+type = "memory"
+id   = "mem0"
+fill = "random"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "64K"
+```
+
+Start it with `altairsim dualsd.toml`, type `I` at the `->` monitor prompt, and CP/M 3 starts
+at `A>`.
 
 **Mount a card in both sockets.** The CP/M 3 boot ROM checks that each socket has a card before
 it starts. With a card in socket 1 only, the loader boots and then stops. Put the bootable
@@ -1666,6 +3024,20 @@ hundreds of megabytes on real flash can be a few megabytes here. `MOUNT … CREA
 **blank** data card, an empty `.img` and its `.geo`, for the guest to format. A *bootable* card
 must come from a real image, because nothing can make its system tracks. You supply the images.
 
+**The board refuses an image that has no `.geo`.** The `.geo` has the same name as the image, and
+it is in the same folder. It is a text file. This line in it gives the size of the card in
+512-byte sectors:
+
+```
+sectors 15616
+```
+
+Type this command to make a blank card of that size, with its `.geo`:
+
+```
+altairsim> MOUNT sd0:drive1 blank.img CREATE format=dualsd
+```
+
 ### `dualide`: S100Computers IDE-AB (CompactFlash)
 
 The other half of the same S100Computers board. The Dual SD part drives microSD cards. The
@@ -1674,15 +3046,66 @@ to the IDE bus of a CF card (default ports `30`–`34`). Its two cards are CP/M 
 and it boots the same **CP/M 3**. It stores data on a card in the same layout as the SD part, so
 **a card image works on both boards**.
 
-**It has no boot PROM** either. The `dualide` machine has the `z80`, the `v2z80rom` monitor
-EEPROM and this controller. At the `->` monitor prompt, the **`P` command** (not the `I` of the
-Dual SD) reads CP/M 3 from CompactFlash drive 0, and CP/M starts at `A>`.
+**It has no boot PROM** either. This machine file has the `z80`, the `v2z80rom` monitor EEPROM
+and this controller:
+
+```toml
+[machine]
+name    = "dualide"
+startup = ["RUN F000"]
+
+[console]
+bsdel = "bs"
+
+[[board]]
+type     = "z80"
+id       = "cpu0"
+clock_hz = 0
+
+[[board]]
+type = "v2z80rom"
+id   = "rom0"
+
+[[board]]
+type    = "propio"
+id      = "con0"
+connect = "console"
+
+[[board]]
+type = "dualide"
+id   = "ide0"
+port = 30
+
+[[board]]
+type = "fp"
+id   = "fp0"
+
+[[board]]
+type    = "hostbridge"
+id      = "hb0"
+port    = B0
+hostdir = ""
+
+[[board]]
+type = "memory"
+id   = "mem0"
+fill = "random"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "64K"
+```
+
+At the `->` monitor prompt, the **`P` command** (not the `I` of the Dual SD) reads CP/M 3 from
+CompactFlash drive 0, and CP/M starts at `A>`.
 
 The cards are the same as on the Dual SD board: a raw **`.img` with a `.geo` file beside it**.
+The board refuses an image that has no `.geo`.
 The image can stop after the live file system, with `FF` after its end. `MOUNT … CREATE` makes a
-blank data card, and a bootable card must come from a real image. The **`dualidesd`** machine
-has the **whole board** at once: CompactFlash as A: and B:, and microSD as C: and D:, with one
-CP/M 3 system on all four drives.
+blank data card, and a bootable card must come from a real image. For the **whole board** at
+once, add the `dualsd` board of the Dual SD machine file to this one. CompactFlash is then A: and
+B:, and microSD is C: and D:, with one CP/M 3 system on all four drives.
 
 ## Video and display
 
@@ -1695,10 +3118,17 @@ gets the keyboard, and how the picture looks.
 what `STOP` does. The guest stops at an instruction boundary, and you get the monitor prompt,
 with the machine where it was. `RUN` continues in the same window. `QUIT` leaves the program.
 
+A window that you close at the monitor prompt stays closed until the next `RUN`. The monitor
+command `DISPLAY CLOSE` closes all of altairsim's windows in the same way. It does not change
+the guest.
+
+Under `--mcp`, the close box closes only its window, and the guest does not stop. The window
+stays closed until the next `run`, `start` or `step`.
+
 ### The window size: the `width` property
 
-Every video board (the VDM-1, the Dazzler and the VDB-8024) has a **`width`** property. It sets
-the width of the window in pixels. `auto`, the default, makes the window about **half as wide as
+Every video board, such as the VDM-1, the Dazzler or the PolyMorphic VTI, has a **`width`**
+property. It sets the width of the window in pixels. `auto`, the default, makes the window about **half as wide as
 the screen**. A number such as `width = 1024` asks for that many pixels. **The height follows
 from the shape of the board's picture.** With the default look, the program draws each pixel of
 the board as a whole number of screen pixels, so that the picture stays sharp. A thin dark
@@ -1726,8 +3156,6 @@ results:
 - **The cursor does not blink** while the machine is stopped. To see it blink, use `sol20`,
   where SOLOS runs in a loop and does not halt.
 
-The `vdm1` demo halts after it draws its banner, so its window belongs to a stopped machine.
-
 ### `vdm1`: Processor Technology VDM-1
 
 **Memory-mapped video.** A 1K screen of **16 rows by 64 columns** is in the machine's own
@@ -1742,10 +3170,7 @@ port gives two timing bits. The software uses them to avoid writing while the be
 Bit 7 of each byte is the **cursor and blink** flag, not part of the character. For this reason,
 the board draws 128 characters from a real character ROM, not 256.
 
-Two machines use it:
-
-- **`vdm1`**: an Altair with a VDM-1, and a demo that draws on it
-- **`cuter`**: the period CUTER monitor, with its own VDM-1 driver
+The `sol20` machine uses it, with the SOLOS monitor as its driver.
 
 ### `dazzler`: Cromemco Dazzler
 
@@ -1760,8 +3185,8 @@ where the frame buffer is. The second sets the format: the resolution, the size 
 This gives four modes: **32×32 or 64×64** elements in color or grey, and **64×64 or 128×128**
 on/off elements, in **16 colors** or 16 greys.
 
-The `dazzler` machine is the plain board, for you to build on. A 64×64 picture is very small, so
-the board's `width` property (above) makes the window about the size of a VDM-1 window.
+A 64×64 picture is very small, so the board's `width` property (above) makes the window about the
+size of a VDM-1 window.
 
 ### `dazzler2`: Cromemco Dazzler II
 
@@ -1788,6 +3213,163 @@ shows, and the Dazzler hides these things:
 The board does not model the second color map, the page bit set by the program, or the
 joystick circuit that is also on the real board. The `d7a` board serves the joystick. For the
 Cromemco games, use `dazzler`.
+
+### `edacvs`: EDA Color Video & Sound Generator
+
+A **color video and sound board** from Electronic Design Associates (1980). It has two chips. The
+Texas Instruments **TMS9918A** makes the picture, with 16 colors and 32 sprites. The General
+Instrument **AY-3-8910** makes the sound, with three tone channels, noise and an envelope.
+
+The picture is in 16 KB of RAM on the board. The processor reaches that RAM only through the video
+chip, so the board uses no memory addresses.
+
+The board decodes four ports from `port` (default `80`, a multiple of 4):
+
+| Port | `OUT` | `IN` |
+|---|---|---|
+| `80` | The number of a sound register | The value of that sound register |
+| `81` | The value for that sound register | `FF` |
+| `82` | A byte for the video RAM | A byte from the video RAM |
+| `83` | The video registers and the video RAM address | The video status |
+
+**The video chip.** Two bytes to port `83` set a video register: the value, then `80` plus the
+register number. Two bytes also set the video RAM address: the low byte, then the high byte. Add
+`40` to the high byte before a write. Each `IN` or `OUT` at port `82` then moves to the next address.
+
+| Mode | Picture |
+|---|---|
+| Graphics I | 32×24 characters of 8×8 pixels. Each group of 8 characters has two colors |
+| Graphics II | 256×192 pixels, with two colors for each 8 pixels of a line |
+| Multicolor | 64×48 blocks, each in its own color |
+| Text | 40×24 characters of 6×8 pixels, in two colors, with no sprites |
+
+The `vdp` setting is the chip in the socket: `9918a`, the default, or `9918`. The `9918` is the
+first version of the chip, and it has no Graphics II mode.
+
+**The sound chip.** Write the register number to port `80`, then the value to port `81`.
+
+**The interrupt.** The video chip can interrupt at the end of each picture, about 60 times a
+second. The `interrupt` setting is the jumper of the real board: `none`, the default, or `vi0` to
+`vi7`. The board has no jumper to the processor's interrupt line. A `vi` line needs a board that
+answers for it, such as the `virtc`. The program must also set bit 5 of video register 1. An `IN`
+from port `83` clears the interrupt. A program with no interrupt can read port `83` and test
+bit 7, which is 1 at the end of each picture.
+
+The pictures come 59.92 times a second at every processor speed, and also at full speed.
+
+**The wait state.** `wait=true` adds one wait state to each access to the board. The real board has
+jumpers for this, because it may need the wait state at 4 MHz. The default is `false`.
+
+**Sound needs a crystal.** At full speed (`clock_hz = 0`, the default), the guest does not keep
+real time, and the board plays nothing. The picture works at every speed. This example shows a
+dark yellow screen and plays a tone of 440 Hz:
+
+```
+altairsim> BOARDS ADD edacvs cvs0
+altairsim> SET cpu0 clock_hz=2000000
+altairsim> DEPOSIT 0000 3E 80 D3 83 3E 81 D3 83 3E 0A D3 83 3E 87 D3 83
+altairsim> DEPOSIT 0010 AF D3 80 3E FE D3 81 3E 07 D3 80 3E FE D3 81
+altairsim> DEPOSIT 001F 3E 08 D3 80 3E 0F D3 81 C3 27 00
+altairsim> RUN 0000
+```
+
+Press `Ctrl-E` to stop it. The first line of the program sets the video registers 1 and 7. The
+other two lines set the sound registers 0, 7 and 8, then the program loops.
+
+`SHOW <id>` gives the video mode, the registers of both chips, and the sound:
+
+```
+  video     blank, interrupt disabled
+  vdp regs  00 80 00 00 00 00 00 0A   status 80, address 0000
+  psg regs  FE 00 00 00 00 00 00 FE 0F 00 00 00 00 00 FF FF
+  sound     -> playing
+```
+
+`blank` means that bit 6 of video register 1 is 0, and the window shows one color. The end of the
+`sound` line tells you the state:
+
+| The line ends with | Meaning |
+|---|---|
+| `-> playing` | The board makes a sound, or the guest wrote a sound register in the last half second of machine time. |
+| `-> silent` | There is nothing to hear now. |
+| `-> silent: the machine has no crystal (clock_hz = 0)` | The machine runs at full speed. Set `clock_hz`. |
+| `-> no sound device` | The program cannot open a sound output on your computer, or this build has no sound. |
+
+The `volume` setting sets how loud the board is on your computer, in dB, from `-40` to `24`. The
+default is `0`. The guest cannot see the setting.
+
+**Joysticks.** The sound chip has two parallel ports, A and B, on a connector of the board. The MSX
+home computers use the same chip, and read two joysticks through these ports. The board can have an
+**MSX joystick adapter** on that connector. The adapter is an add-on. It was not an EDA product, and
+software for the board from 1980 does not know of it.
+
+`joystick1` and `joystick2` select the device on your computer for each stick. The default is `none`.
+With `none` for both, there is no adapter, and the two ports read `FF`.
+
+| Value | The stick is |
+|---|---|
+| `none` | Nothing. The stick reads as centered, with no trigger pressed |
+| `auto` | Gamepad 0 for `joystick1`, and gamepad 1 for `joystick2`. If that gamepad is not there, the keyboard |
+| `keyboard` | The arrow keys, with Space for trigger A and `Z` for trigger B |
+| A number | The gamepad with that number. `SHOW JOYSTICKS` lists them |
+
+The keys move the stick only while the board's window has the keyboard. Set `[display] keyboard` to
+`"none"`, or the same keys also go to the guest. In a machine file:
+
+```toml
+[machine]
+base = "default"
+
+[[board]]
+type      = "edacvs"
+id        = "cvs0"
+joystick1 = "auto"
+joystick2 = "1"
+
+[display]
+keyboard = "none"
+```
+
+A program reads a stick in three steps:
+
+1. Write `BF` to sound register 7. This makes port A an input and port B an output, with the sound off.
+   A program that also plays sound must keep bit 7 at 1 and bit 6 at 0 in each write to register 7.
+2. Write `2F` to sound register 15 for joystick 1, or `5F` for joystick 2.
+3. Read sound register 14. A bit is 0 while its switch is closed:
+
+| Bit | 7 | 6 | 5 | 4 | 3 | 2 | 1 | 0 |
+|---|---|---|---|---|---|---|---|---|
+| Switch | Always 1 | Always 1 | Trigger B | Trigger A | Right | Left | Down | Up |
+
+An MSX stick has switches, not a range of positions. A direction is on when a gamepad's stick is more
+than half of the way to that side. Two directions can be on at the same time.
+
+This example reads joystick 1 and gives the four directions to the video chip as a color:
+
+```
+altairsim> BOARDS ADD edacvs cvs0
+altairsim> SET cvs0 joystick1=auto
+altairsim> SET DISPLAY keyboard=none
+altairsim> DEPOSIT 0000 3E 07 D3 80 3E BF D3 81 3E 0F D3 80 3E 2F D3 81
+altairsim> DEPOSIT 0010 3E 0E D3 80 DB 80 E6 0F D3 83 3E 87 D3 83 C3 14 00
+altairsim> RUN 0000
+```
+
+Click in the board's window. The window is white while the stick is centered. It is gray for up,
+magenta for down, light yellow for left and cyan for right. Press `Ctrl-E` to stop the program.
+
+`SHOW <id>` has a line for each stick that is not `none`:
+
+```
+  joystick1 (auto)        -> keyboard  (no gamepad 0)
+  joystick2 (1)           -> gamepad 1  (not present)
+```
+
+At power-on, the picture is blank and the sound is off. The `RESET` switch does not change the
+board, because the real board has no connection to it.
+
+The board does not model the external video input. The only device for the two parallel ports of the
+sound chip is the joystick adapter. A change that a program makes in the middle of a picture shows in the whole picture.
 
 ### `cadzilla`: an HD63484 ACRTC graphics board
 
@@ -1818,12 +3400,24 @@ The ACRTC sends out an 8-bit value for each pixel. The Bt453 changes that value 
 its table. A guest sets its colors when it loads the table. A new table changes the colors of the
 picture with no redraw.
 
-**The monitor is part of the board.** The `mode` property sets a fixed-frequency VESA display:
-`640x480`, `800x600` or `1024x768` (the default). Set it in the machine file or with `SET`. The
-window always has the size of the mode, as the frame of a real monitor does. The timing
-registers of the ACRTC set where the picture is in that frame. A picture that starts where the
-back porch of the mode ends fills the frame. A picture that starts one cycle early or late moves,
-and its edge is cut off.
+**The monitor is part of the board.** The `mode` property sets a fixed-frequency display:
+`640x480`, `800x600` or `1024x768` (the default), with the timing of the real board. 1024x768
+uses a 64 MHz pixel clock. Set the mode in the machine file or with `SET`. The window always
+has the size of the mode, as the frame of a real monitor does. The timing registers of the
+ACRTC set where the picture is in that frame. A picture that starts where the back porch of the
+mode ends fills the frame. A picture that starts one cycle early or late moves, and its edge is
+cut off.
+
+The ACRTC does some things differently from its manual, and the board does what the real chip
+does:
+
+- The chip reads one more fetch than `HDW` says. A picture of W fetches needs `HDW` = W − 2
+  (single access). The tables of the CADzilla libraries are correct.
+- An AREA stop sets CED but not ARD. After a stop, the chip ignores all commands until the
+  guest sets ABT in CCR.
+- PAINT keeps four seeds. It gives each extra seed to the guest through the read FIFO as three
+  words: X, Y and the pattern pointer. PAINT ends only after the guest reads all of them. The
+  guest then paints from each seed again.
 
 The shift register of the board is wired for **8 bits per pixel and 8 words for each fetch**. A
 guest must set the ACRTC to 8 bits per pixel and an address increment of +8. Each fetch reads 8
@@ -1876,6 +3470,17 @@ change the drawing time that the guest sees. At each `clock_hz`, a drawing comma
 same number of processor instructions. With `clock_hz = 0`, the host does not wait, and the
 guest sees no change.
 
+**The raster counter tells a guest where the display is in the frame.** Register `80` of the ACRTC
+counts the rasters of a frame from 0. It starts again at 0 for each frame. It counts at both settings of
+`draw_rate`. At 1024x768 it counts from 0 to 805, and the first raster of the picture is 29.
+
+**A new start address shows from the next picture.** Registers `CC` to `CF` of the ACRTC hold the
+start address of the base screen. The ACRTC takes this address once a frame, immediately before the
+picture starts. A guest that has two buffers writes the address of the new buffer, and then waits for
+the next picture. If the guest draws on the old buffer before that, the picture can tear, as it does
+on the real board. When the machine is stopped at the monitor, a new start address shows after the
+machine runs again.
+
 The `cadzilla` machine is the board alone, with a console for you to type at. The board does
 every drawing command of the ACRTC: lines, rectangles, circles, ellipses, arcs, area paint,
 patterns, and block and area copies.
@@ -1899,14 +3504,62 @@ interrupt to a vectored interrupt line, for the SBC-200's CTC. The SD video CBIO
 
 It runs **`sdmonv21`**, the video version of the SD monitor. It is the same monitor as in the
 serial `sbc200` machine, with the same commands and the same `.` prompt. You **do not press
-Return first**, because the VDB has no serial speed to measure. The prompt is on the screen as
-soon as the machine starts:
+Return first**, because the VDB has no serial speed to measure. Save this machine file as
+`sbc200v.toml`. It is an SBC-200 with the video monitor in its PROM socket and a VDB-8024 as the
+console:
 
-```
-$ altairsim sbc200v
+```toml
+[machine]
+name    = "sbc200v"
+startup = ["RUN"]
+
+[display]
+focus    = true
+keyboard = "console"
+
+[[board]]
+type     = "z80"
+id       = "cpu0"
+clock_hz = 4000000
+
+[[board]]
+type      = "vdb8024"
+id        = "vdb0"
+port      = 00
+interrupt = "vi2"
+
+  [board.unit.keyboard]
+  connect = "console"
+
+[[board]]
+type    = "sbc"
+id      = "sbc0"
+variant = "sbc200"
+port    = 7C
+start   = E000
+
+  [[board.socket]]
+  at    = E000
+  mount = "builtin:sdmonv21"
+
+  [[board.socket]]
+  at    = F000
+  mount = "builtin:ddb200"
+
+[[board]]
+type           = "memory"
+id             = "mem0"
+fill           = "random"
+honors_phantom = "read"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "64K"
 ```
 
-This gives the monitor's `.` prompt **in the video window**.
+Start it with `altairsim sbc200v.toml`. The prompt is on the screen as soon as the machine
+starts. This gives the monitor's `.` prompt **in the video window**.
 
 Like a Sol-20, **the window is the console.** The machine sets `focus=on`, so the window keeps
 the keyboard while the guest runs. Keys typed in the window and at the terminal go to the
@@ -1917,6 +3570,164 @@ The board obeys the same control codes as its firmware: carriage return, line fe
 tab, cursor up and right, clear screen and home, and the `ESC` sequences that move the cursor
 and erase to the end of a line or of the screen. A full line wraps, and a line feed on the
 bottom line scrolls the page up.
+
+### `vgfwii`: Vector Graphic Flashwriter II
+
+An **80-column by 24-line text screen and the keyboard port, on one board.** The screen is **2K
+of the machine's own memory**, at `F000` by default. A program puts a character on the screen
+when it stores a byte, as on the VDM-1. The 24 rows of 80 characters are the first 1920 bytes.
+The last 128 bytes do not show, and they are ordinary RAM.
+
+Bits 0 to 6 of a byte choose one of 128 characters. Codes `00` to `1F` are blocks of graphics.
+Bit 7 shows the cell in reverse video. The board has no cursor, so a program makes one by
+reversing a cell.
+
+Two input ports, `00` and `01` by default, carry the keyboard. **Both ports are read only.** An
+`OUT` to them reaches nothing. Port `00` is the status. Bit 6 is 1 and bit 0 is 0 when a key
+waits, and bit 5 is 0 during the blanking between two pictures. The other bits read 1. A read of
+port `01` gives the key and clears the flag. A read of port `00` leaves the flag as it is.
+
+The `keyboard` unit takes the keys. Connect it to `console` and the keys of the video window
+reach the guest. The `interrupt` property is `int` by default. A waiting key then pulls the
+interrupt line of the bus until the program reads port `01`. The board gives no vector, so a
+Z80 or 8080 runs `RST 7`. Set `interrupt = "none"` for a program that polls.
+
+The `base` property moves the screen to any 2K block from `C000` to `F800`. Vector Graphic's
+Monitor 4.3 expects `F000`. The `port` property moves the two ports to an even address from `00`
+to `0E`. The `fill` property sets the screen RAM at power-on. Real RAM is not zeroed, so the
+default is `random`.
+
+The board does not make a program wait for the picture, as the real board did. The status bit 5
+is a 60 Hz clock. With `clock_hz` set, it follows emulated time. At `clock_hz=0`, it follows host time.
+
+This machine file has this board and Monitor 4.3 in ROM at `E000`. Save it as `vg3vipt.toml`:
+
+```toml
+[machine]
+name    = "vg3vipt"
+startup = ["RUN"]
+
+[display]
+focus    = true
+keyboard = "console"
+
+[[board]]
+type     = "vgzcb"
+id       = "cpu0"
+clock_hz = 4000000
+
+  [[board.socket]]
+  at    = E000
+  mount = "builtin:vgmon43"
+
+[[board]]
+type = "vgfwii"
+id   = "fw0"
+
+  [board.unit.keyboard]
+  connect = "console"
+
+[[board]]
+type = "vgdmdc"
+id   = "dm0"
+
+[[board]]
+type      = "bankmem"
+id        = "ram0"
+card      = "vector"
+window_lo = 0000
+window_hi = DFFF
+banks     = 1
+fill      = "random"
+```
+
+Start it with `altairsim vg3vipt.toml`. The Monitor prints `VECTOR GRAPHIC` and its `Mon>`
+prompt **in the video window**. Press `R` for the registers. Type `DE000E03F` and Return to dump
+the Monitor's first bytes. The window is the console, so the keys go to the Monitor. The drives are empty, so `B` prints `BOOT FLOPPY` and
+returns to the prompt. See `vgdmdc` for how to boot a disk.
+
+Without SDL3 the machine runs the same and shows no window. The command `DUMP F000-F77F` shows
+the screen as bytes.
+
+### `polyvti`: PolyMorphic Systems Video Terminal Interface
+
+A **64-column by 16-line screen with block graphics, and the keyboard port, on one board.** It is
+the screen of the PolyMorphic POLY 88 and System 88, and it also works in an Altair. The screen is
+**1K of the machine's own memory**, at `F800` by default. A program puts a character on the screen
+when it stores a byte, as on the VDM-1. The first byte is the top left corner, and each line is 64
+bytes.
+
+**Bit 7 of a byte selects a character or graphics.** With bit 7 set, the other bits choose one of
+128 characters. ASCII `A` is `41`, so a program stores `C1`. With bit 7 clear, the byte is six
+blocks, two across and three down, and **a 0 bit is a bright block**. For example, `3F` is a blank
+cell and `00` is a full bright one. The whole screen is 128 by 48 blocks. The board has no cursor,
+so a program writes `FF`, a solid block, for one.
+
+**The keyboard ports follow the address of the screen.** The high byte of `base` is the data port,
+and the next port is the status. They are `F8` and `F9` for a screen at `F800`, or `88` and `89`
+for a screen at `8800`. Bit 0 of the status is **0** when a key waits, and the other bits read 1. A
+read of the data port gives the key and clears the flag. Both ports are read only.
+
+The `keyboard` unit takes the keys. Connect it to `console` and the keys of the video window
+reach the guest. These properties set the rest:
+
+| Property | What it does |
+|---|---|
+| `base` | Moves the screen to any 1K block, and the keyboard ports with it. PolyMorphic used `F800` in the POLY 88, `1800` in the System 88 and `8800` in other machines |
+| `interrupt` | The line that a waiting key pulls until the program reads the data port. The default is `vi2`, as the board was shipped. Use `int` for a program that expects `RST 7`, and `none` for a program that polls |
+| `columns` | `32` makes the second half of each line dark. A line is still 64 bytes |
+| `fill` | The screen RAM at power-on. Real RAM is not zeroed, so the default is `random` |
+
+The board needs a free 1K of memory. The `default` machine has RAM at every address, so this
+machine file has its own memory board, with RAM from `0000` to `F7FF`. Its small program waits for a
+key, sets bit 7 and puts the character on the screen. Save the file as `polyvti.toml`:
+
+```toml
+[machine]
+name    = "polyvti"
+startup = [
+  "FILL F800-FBFF 3F",
+  "DEPOSIT 0 21 00 F8 DB F9 0F DA 03 00 DB F8 F6 80 77 23 C3 03 00",
+  "RUN 0",
+]
+
+[display]
+focus    = true
+keyboard = "console"
+
+[[board]]
+type = "8080"
+id   = "cpu0"
+
+[[board]]
+type = "polyvti"
+id   = "vti0"
+
+  [board.unit.keyboard]
+  connect = "console"
+
+[[board]]
+type = "memory"
+id   = "mem0"
+fill = "random"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "62K"
+```
+
+Start it with `altairsim polyvti.toml`. The first startup command clears the screen, the second
+stores the program, and the third runs it. Type in the video window, and the characters appear from
+the top left corner. To go back to the monitor, close the window.
+
+Without SDL3 the machine runs the same and shows no window. The command `DUMP F800-FBFF` shows the
+screen as bytes.
+
+The built-in `poly88` machine also has this board, with the `polycpu` processor board and
+PolyMorphic's monitor. *The processor boards* shows how to use it. The built-in `poly8813` machine has
+the board at `1800`, with the `polysd` disk controller. The built-in `poly8813dd` machine has it at
+`1800`, with the `polydd` disk controller.
 
 ### `sol`: Processor Technology Sol-PC
 
@@ -2083,10 +3894,11 @@ with the mode, count and output of each counter.
 The interrupt system is two **Intel 8259A** controllers at `50`–`53`, cascaded as master and
 slave:
 
-- The master watches the eight vectored interrupt lines of the bus, and drives the processor's
-  interrupt pin.
-- The slave collects the sources on the board, which are the three timer outputs and the UART's
-  transmit-ready and receive-ready signals. It sends them to the master.
+- The master watches seven vectored interrupt lines of the bus, VI0 to VI6, and drives the
+  processor's interrupt pin.
+- The slave watches VI7 and the sources on the board. These are the three timer outputs, the
+  math chip, and the UART's transmit-ready and receive-ready signals. The slave sends them to
+  the master.
 
 A guest sets them up in the usual 8259A way, with the ICW and OCW words, and unmasks the sources
 that it wants. On an interrupt, the controller gives the processor a `CALL` to the vector of the
@@ -2124,8 +3936,8 @@ id   = "ss1"
 math = "9511a"
 ```
 
-The `compupro` machine has one: a stock Altair with the System Support 1 added, and its console
-still on the 2SIO. The clock is at `5A` (command) and `5B` (data). The board reference gives the
+Put that table in a machine file with `base = "default"` to add the board to a stock Altair. The
+console stays on the 2SIO. The clock is at `5A` (command) and `5B` (data). The board reference gives the
 digit map, the read and set sequences and the register layouts.
 
 ### `rtc100`: SciTronics RTC-100
@@ -2151,9 +3963,81 @@ the `RST` that it gives the processor (0 to 7, the INT switch of the board). The
 board says that 0 and 7 are often used by other things. With `interrupt` set to `none`, the
 board never interrupts, and it still keeps the correct time.
 
+## Arithmetic
+
+A board that does arithmetic for the guest. The `ss1` board also has a socket for a math chip.
+
+### `fpb`: North Star FPB-A floating point board
+
+A **floating point board** for North Star BASIC. It adds, subtracts, multiplies and divides
+**decimal** values of 2 to 14 digits. North Star DOS has a version of BASIC for it, `FPBASIC`,
+which works in 8 digits.
+
+The board decodes **16 bytes of memory**, not I/O ports. One setting places it:
+
+| Setting | Values | What it does |
+|---|---|---|
+| `base` | `0FF0`, `1FF0` … `FFF0`. Default `DFF0` | The first address of the 16 bytes. The jumpers of the real board set only the top hex digit, so `base` must end in `FF0`. |
+
+A read of `base+2`, `+6`, `+A` or `+E` starts an operation (RESTART). A read of `base+1`, `+5`,
+`+9` or `+D` gives the status and the result (DATAIN). The FPB-A manual gives only `+2` and
+`+1`. Every copy of `FPBASIC` on the North Star DOS disks reads `EFFE` and `EFFD`, so the
+board answers at all four addresses of each group.
+
+**For the `FPBASIC` of North Star DOS, set `base=EFF0`.**
+
+```
+altairsim> BOARDS ADD fpb fpb0
+altairsim> SET fpb0 base=EFF0
+```
+
+In a machine file:
+
+```toml
+[[board]]
+type = "fpb"
+id   = "fpb0"
+base = 0xEFF0
+```
+
+At `EFF0`, the board is above the 56K of RAM of the `northstar` and `northstardd` machines, so
+you add only the board. Boot North Star DOS, type `GO FPBASIC`, then `PRINT 2/3`. With the
+board, BASIC prints ` .66666667`. With no board, or with the wrong `base`, it prints
+`NUMERIC OV ERROR`.
+
+**No RAM can be in the page of the board.** The `memory` board decodes whole pages of 256
+bytes. RAM in the page of the board also answers the reads of the board, and the guest gets
+wrong results. For `base=DFF0`, RAM must end at `DEFF`. The `northstar` and `northstardd`
+machines have 56K of RAM, to `DFFF`. To put the board at `DFF0` in one of them, replace the
+memory board in your machine file. A `type` with the `id` of the base replaces the whole board.
+A `[[board.region]]` alone adds a region and keeps the 56K region.
+
+```toml
+[[board]]
+type = "memory"
+id   = "mem0"
+fill = "random"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "57088"              # 0000-DEFF
+```
+
+**The board takes its operands from the bus.** A program reads RESTART. After that, the board
+takes the byte of each memory read that is not the first byte of an instruction. The first
+byte is the command, and the next bytes are the two values. The program then reads the status
+and the result from DATAIN. A program written for the board does this for you.
+
+The board gives the answer **at once**. The real board took some microseconds, and a program
+waits for it, so a program written for the board gets the same bytes. A RESET does not change
+the board, because the real board has no reset line. `SHOW <id>` gives the step of the current
+operation, the command byte and the status.
+
 ## Host integration
 
-A board that connects the machine to your computer. It is not period hardware.
+These boards connect the machine to your computer, or to a program that runs on it. They are not
+period hardware.
 
 ### `hostbridge`: our own board, not a period board
 
@@ -2164,14 +4048,138 @@ It moves **files between the guest and your computer**, in both directions. It i
 The guest sees one folder that you choose, and **it cannot leave that folder**. It cannot use
 `..` or an absolute path to leave it. This is a fixed rule, not a setting.
 
-The default port is `B0`. **The utilities are not in the board.** `R`, `W` and `HDIR` are
-ordinary CP/M `.COM` programs. They are on a disk, they run at the `A>` prompt, and they use the
-two ports of the board, as any other CP/M program could. They were assembled *in the machine*,
-with the machine's own assembler, from 8080 source that ships with the package. You can read
-their code.
+The default port is `B0`. **The utilities are not in the board.** `R`, `W`, `HDIR` and
+`SIMCLK` are ordinary CP/M `.COM` programs. They are on a disk, they run at the `A>` prompt,
+and they use the two ports of the board, as any other program in the machine could. They were
+assembled *in the machine*, with the machine's own assembler, from 8080 source that ships with
+the package. You can read their code.
 
-The file-transfer chapter describes this board. It is the fastest way to get your own code into
-CP/M. XMODEM also works, over an ordinary serial line, as it did on real machines.
+`SIMCLK` sets the crystal of the processor board from the guest. *The crystal is on the board*,
+above, describes it. The file-transfer chapter describes the other three utilities. The board is
+the fastest way to get your own code into CP/M. XMODEM also works, over an ordinary serial line,
+as it did on real machines.
+
+### `fujinet`: FujiNet S-100 board
+
+The board gives the machine disk images, a modem and a printer from
+[FujiNet](https://fujinet.online). FujiNet is an open project that makes network devices for old
+computers. The board here connects to `fujinet-pc`, the FujiNet program for macOS, Linux and Windows.
+
+**No real board exists yet.** The FujiNet project has designed the first version, Rev0. This board
+follows that design and its software. Nobody has compared it with hardware.
+
+**The built-in `fujinet` machine has this board.** It is the `default` machine without two
+of its boards: the disk controller `dsk0` and the boot PROM `prom0`. The `fujinet` board answers at their
+addresses. The machine runs at 2 MHz.
+
+#### Boot CP/M from FujiNet
+
+You need the RS232 build of `fujinet-pc`. It is in the *FujiNet-PC Nightly* release on the
+[FujiNet releases page](https://github.com/FujiNetWIFI/fujinet-firmware/releases). The name of the
+file starts with `fujinet-pc-RS232`, and ends with the name of your system. These steps use the CP/M
+disk from the package.
+
+1. Unpack the file. It makes the folder `fujinet-pc-RS232`.
+2. Copy `examples/cpm/cpm22b23-56k.dsk` from the package into the folder `fujinet-pc-RS232/SD`.
+3. Open a second terminal, and go to the folder `fujinet-pc-RS232`.
+4. Type `./run-fujinet`. On Windows, type `.\run-fujinet.bat`. Let the program run. If macOS refuses to run
+   it, type `xattr -dr com.apple.quarantine .` in the same folder, and then type `./run-fujinet` again.
+5. In the first terminal, type `altairsim fujinet`. After about 3 seconds, the screen shows CONFIG, the
+   setup program of FujiNet:
+
+   ```
+    FujiNet CONFIG     Hosts and Devices
+
+    HOST SLOTS
+     1  SD
+     2  fujinet.online
+   ```
+
+6. Press Enter. CONFIG lists the files of host `1`, which is the folder `SD`.
+7. Press the down-arrow key to go to `cpm22b23-56k.dsk`, and press Enter.
+8. Press `1` to select drive slot 1.
+9. Press `W` to let the guest write to the disk. Enter makes the disk read-only.
+10. Press `Esc` to go back to the first screen. Slot 1 now shows `1W cpm22b23-56k.dsk`.
+11. Press `Esc` again. CP/M boots from slot 1:
+
+    ```
+    56K CP/M 2.2b v2.3
+    For Altair 8" Floppy
+
+    A>
+    ```
+
+The guest writes to the image in the folder `SD`. The disk in the package does not change.
+
+FujiNet remembers the slots. The next time, start `fujinet-pc`, type `altairsim fujinet`, and press
+`Esc` when CONFIG appears.
+
+To go back to CONFIG while the guest runs, for example to change a disk:
+
+1. Press `Ctrl-E` to go to the monitor.
+2. Type `RESET`, and then `RUN FF00`.
+
+**If the screen stays empty, FujiNet did not answer.** CONFIG waits 45 seconds, and then shows empty
+slots. altairsim prints this message:
+
+```
+fuji0: no answer from FujiNet at socket:127.0.0.1:1985. The board calls again until it answers
+```
+
+Start `fujinet-pc`. The board connects without a command. After that, type `RESET` and `RUN FF00`.
+
+**`fujinet-pc` listens on port 1985.** To use another port, for example 1986, change the `port` line below
+`[BOIP]` in its file `fnconfig.ini` to `port=1986`. Then give the same port to the board:
+
+```
+$ altairsim fujinet --set "fuji0 connect=socket:127.0.0.1:1986"
+```
+
+#### What is on the board
+
+The board has four parts. Each part has its own switch, except the pipe, which is always on. The switches
+are off when you add the board, and on in the `fujinet` machine.
+
+| Part | Switch | Address | What it does |
+|---|---|---|---|
+| Pipe | none | ports `A0` to `A3` | carries messages between the guest and FujiNet. CONFIG uses it |
+| Disk controller | `fdc` | ports `08` to `0B` | has the same registers as the 88-DCDD. Its drives 0 to 7 are drive slots 1 to 8 of FujiNet |
+| 2SIO | `sio` | ports `14` to `17` | has the same registers as the 88-2SIO. The first channel is the modem, and the second is the printer |
+| Boot page | `rom` | memory `FF00` to `FFFF` | `RUN FF00` starts CONFIG. `RUN FF03` boots the disk in slot 1 without CONFIG |
+
+`SHOW fuji0` shows if FujiNet is connected, and which drives have a disk. `MOUNT` does not work on this
+board, because FujiNet holds the disk images.
+
+#### The disks
+
+FujiNet can mount 8″ Altair images, minidisk images and 8 MB images. An image can be in the folder `SD`, or
+on a TNFS server. In CONFIG, each host slot is one of these places.
+
+- **Keep the processor at 2 MHz.** The CP/M BIOS counts instructions while it waits for a sector. With no
+  speed limit, the wait is only a few milliseconds. If FujiNet is slower than that, CP/M shows
+  `Bdos Err On A: Bad Sector`.
+- **The guest does not see a write that FujiNet refuses.** This happens when a disk is read-only. CP/M shows
+  no error, but altairsim prints a message with the drive, the track and the sector. The real board has
+  the same fault.
+- **Change a disk with CONFIG, and not from the web page of `fujinet-pc`.** The board does not always see a change
+  from the web page. CP/M then writes to the new disk with the directory of the old one, and files are lost.
+  The real board has the same fault.
+- **The boot page stays on after CP/M boots.** It covers the RAM from `FF00`. The CP/M in the steps
+  above does not use that RAM. If your guest needs it, type `OUT A1 10` in the monitor.
+
+#### The modem and the printer
+
+A program for the 88-2SIO works with these ports if you can set its port address. The modem is at `14`, and
+the printer is at `16`. The CP/M in the steps above does not send its printer output to these ports.
+
+- **The printer:** open `http://localhost:8000` in a browser, and select *Download your current
+  print-out*. This is the web page of `fujinet-pc`. A `fujinet-pc` from before 2027
+  can lose a block of 256 bytes that has no line feed. A newer one prints it.
+- **The modem:** to call another computer, the guest sends a command such as `ATDTexample.com:23` and a
+  carriage return. The guest must send the whole command with no pause. `fujinet-pc` does not
+  understand a command that you type one key at a time.
+- **The guest cannot end a call.** `fujinet-pc` sends `+++` and `ATH` to the other computer as data. The other
+  computer must end the call.
 
 ## PROM programmers
 

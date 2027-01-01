@@ -1,5 +1,7 @@
 #include "boards/sd-versafloppy.h"
 
+#include "core/debuglog.h"
+
 #include "core/bus.h"
 #include "core/clock.h"
 #include "core/statefile.h"
@@ -394,16 +396,6 @@ std::vector<UnitDef> VersaFloppyBoard::units() const {
     return u;
 }
 
-static int driveIndex(const std::string& unit, int count) {
-    if (unit.rfind("drive", 0) != 0) return -1;
-    const std::string n = unit.substr(5);
-    if (n.empty()) return -1;
-    for (char ch : n)
-        if (ch < '0' || ch > '9') return -1;
-    int i = std::stoi(n);
-    return (i >= 0 && i < count) ? i : -1;
-}
-
 static const VfFormat* findFormat(const std::string& name) {
     for (const auto& f : vfFormats())
         if (name == f.name) return &f;
@@ -456,7 +448,7 @@ static const VfFormat* probe(uint64_t got, const std::string& forced, const std:
 
 bool VersaFloppyBoard::mount(const std::string& unit, const std::string& path, bool ro,
                              std::string& err) {
-    int i = driveIndex(unit, drives_);
+    int i = driveUnitIndex(unit, drives_);
     if (i < 0) {
         err = "no unit `" + unit + "` on " + id + " (it has drive0.." +
               std::to_string(drives_ - 1) + ")";
@@ -497,6 +489,8 @@ bool VersaFloppyBoard::mount(const std::string& unit, const std::string& path, b
     d.path   = path;
     d.roSaid = false;
     d.drv.mount(d.img.get(), ro);
+    d.drv.setDebug([this] { return (const dbg::Channel*)debugChannel(); }, kFaultDebugBit,
+                   "drive" + std::to_string(i));
     d.drv.setHeadTrack(0);
     // Both VersaFloppy generations format via Write Track (VF-I the four FM codes, VF-II all ten).
     // The recorded density and the per-track byte budget come from the chip's data rate and the
@@ -520,7 +514,7 @@ bool VersaFloppyBoard::mount(const std::string& unit, const std::string& path, b
 }
 
 bool VersaFloppyBoard::unmount(const std::string& unit, std::string& err) {
-    int i = driveIndex(unit, drives_);
+    int i = driveUnitIndex(unit, drives_);
     if (i < 0) { err = "no unit `" + unit + "` on " + id; return false; }
 
     Drive& d = drive_[(size_t)i];
@@ -563,6 +557,7 @@ std::vector<Property> VersaFloppyBoard::subUnitProperties(const std::string& tab
         p.push_back(std::move(x));
     }
     p.push_back(mediaKey());
+    p.push_back(driveFaultsKey());
     return p;
 }
 
@@ -577,14 +572,14 @@ Property VersaFloppyBoard::mediaKey() const {
 }
 
 std::vector<Property> VersaFloppyBoard::mountKeys(const std::string& unit) const {
-    if (driveIndex(unit, drives_) < 0) return {};
+    if (driveUnitIndex(unit, drives_) < 0) return {};
     return {mediaKey()};
 }
 
 // The media goes with the disk: a mount that is refused leaves the old disk and its media.
 bool VersaFloppyBoard::mountWith(const std::string& unit, const std::string& path, bool ro,
                       const KeyValues& keys, std::string& err) {
-    const int i = driveIndex(unit, drives_);
+    const int i = driveUnitIndex(unit, drives_);
     if (i < 0) return mount(unit, path, ro, err);  // mount() names the units
     std::string& forced = drive_[(size_t)i].forced;
     const std::string was = forced;
@@ -602,18 +597,17 @@ bool VersaFloppyBoard::addSubUnit(const std::string& table, const KeyValues& kv,
         return false;
     }
 
-    int         unit = -1;
+    long long   unit = -1;
     std::string path, media;
+    std::string faults;
     bool        ro = false;
 
-    // loadSubUnit() has already refused an undeclared key, a `media` not in vfFormats(), and
-    // a `unit` outside 0..drives-1, and it has VALIDATED every value against the schema. It
-    // hands us the reader's original text, though -- so `readonly` must be parsed the SAME way
-    // the validator accepted it (parseValue, case-insensitively: True/On/YES all mean true).
-    // A hand-rolled `v == "on"` compare would silently mount a disk the operator protected.
+    // loadSubUnit() has already refused an undeclared key and a `media` not in vfFormats(),
+    // and it hands us the values it checked: True, On and YES are all `true` here.
     for (const auto& [k, v] : kv) {
-        if (k == "unit") unit = std::stoi(v);
+        if (k == "unit") unit = std::stoll(v);
         else if (k == "mount") path = v;
+        else if (k == "faults") faults = v;
         else if (k == "readonly") {
             Value bv;
             std::string e;
@@ -631,12 +625,17 @@ bool VersaFloppyBoard::addSubUnit(const std::string& table, const KeyValues& kv,
         return false;
     }
 
+    if (path.empty() && !faults.empty()) {
+        err = "`faults` needs a disk: give `mount` in the same table";
+        return false;
+    }
     if (path.empty()) {
         drive_[(size_t)unit].forced = media;
         return true;
     }
     // Always passed, empty too: a table with no `media` is a disk the size decides.
-    return mountWith("drive" + std::to_string(unit), path, ro, {{"media", media}}, err);
+    if (!mountWith("drive" + std::to_string(unit), path, ro, {{"media", media}}, err)) return false;
+    return applyDriveFaults(drive_[(size_t)unit].drv, faults, err);
 }
 
 std::vector<Board::SubUnit> VersaFloppyBoard::subUnits() const {
@@ -652,6 +651,7 @@ std::vector<Board::SubUnit> VersaFloppyBoard::subUnits() const {
         if (d.img) {
             su.fields.push_back({"mount", d.path, true});
             if (d.img->readOnly()) su.fields.push_back({"readonly", "true", false});
+            if (!d.drv.faults().empty()) su.fields.push_back({"faults", d.drv.faults().toText(), true});
         }
         out.push_back(std::move(su));
     }
@@ -668,7 +668,10 @@ void VersaFloppyBoard::serialize(StateWriter& w) const {
     Board::serialize(w);
     w.u8(control_);
     w.u32((uint32_t)drive_.size());
-    for (const Drive& d : drive_) w.u32((uint32_t)d.drv.headTrackRaw());
+    for (const Drive& d : drive_) {
+        w.u32((uint32_t)d.drv.headTrackRaw());
+        d.drv.faults().serialize(w);  // the bad sectors and their counts (#966)
+    }
     chip_->serialize(w);
 }
 
@@ -677,13 +680,27 @@ void VersaFloppyBoard::deserialize(StateReader& r) {
     control_ = r.u8();
     uint32_t n = r.u32();
     for (uint32_t i = 0; i < n; ++i) {
-        int head = (int)r.u32();
-        if (i < drive_.size()) drive_[i].drv.setHeadTrack(head);
+        int        head = (int)r.u32();
+        DiskFaults spare;
+        if (i < drive_.size()) {
+            drive_[i].drv.setHeadTrack(head);
+            drive_[i].drv.faults().deserialize(r);
+        } else {
+            spare.deserialize(r);
+        }
     }
     chip_->deserialize(r);
     selectFromControl();  // re-attach the selected drive and re-apply side/density
     refresh();            // re-drive pin 73 from the restored chip state
 }
+
+bool VersaFloppyBoard::takesFaults(const std::string& unit) const { return driveUnitIndex(unit, drives_) >= 0; }
+
+DiskFaults* VersaFloppyBoard::faults(const std::string& unit) {
+    const int i = driveUnitIndex(unit, drives_);
+    return (i >= 0 && drive_[(size_t)i].img) ? &drive_[(size_t)i].drv.faults() : nullptr;
+}
+
 
 } // namespace altair
 

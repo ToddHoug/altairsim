@@ -16,7 +16,9 @@
 // tell you plainly when it meets something it does not.
 
 #include "core/machine.h"
+#include "core/value.h"
 
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -36,7 +38,32 @@ bool loadToml(const std::string& path, Machine& m, std::string& err,
 bool loadTomlText(const std::string& text, const std::string& source, Machine& m,
                   std::string& err, std::vector<std::string>* notes = nullptr);
 
-bool saveToml(const std::string& path, Machine& m, std::string& err);
+// THE HOST SETTINGS ARE PROCESS-WIDE, and the scratch machine that makes a load all or
+// nothing does not hold them: [console], [display] and [terminal] are not boards. So a load
+// saves them, resets them, and puts them back if the file fails. A load that succeeds gives
+// the same settings at the monitor as it does at startup.
+//
+// resetHostSettings() resets the keys that CONFIG SAVE writes. stop, base, history and log
+// stay, because they are the operator's. saveHostSettings() walks the property lists, so a
+// new key is covered with no second list, and it holds every key so a failed load puts
+// those four back too.
+struct SavedHostSetting {
+    Property property;
+    Value    value;
+};
+using HostSettings = std::vector<SavedHostSetting>;
+
+HostSettings saveHostSettings();
+void         restoreHostSettings(const HostSettings& saved);
+void         resetHostSettings();
+
+// Who holds the console, for a session that keeps it on a line of its own (--mcp, issue #873).
+// That line is the session's, not the machine's, so the unit is saved as `console`. Empty on
+// the command line, where a unit's `connect` already says so.
+using SaveConsoleHolds = std::function<bool(Board& b, const std::string& unit)>;
+
+bool saveToml(const std::string& path, Machine& m, std::string& err,
+              const SaveConsoleHolds& holds = {});
 
 // ...and the same text, without a file in the way. The round trip is then something a
 // test can just DO -- saveTomlText() into loadTomlText() and compare -- which is how
@@ -47,6 +74,6 @@ std::string saveTomlText(Machine& m);
 // ...and the same, reporting a value it could not write. A text value holding BOTH ' and "
 // has no form the reader takes back (issue #538); the first such value is named in `*err`,
 // and saveToml() refuses rather than write a file that will not load.
-std::string saveTomlText(Machine& m, std::string* err);
+std::string saveTomlText(Machine& m, std::string* err, const SaveConsoleHolds& holds = {});
 
 } // namespace altair

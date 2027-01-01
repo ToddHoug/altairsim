@@ -14,8 +14,10 @@ cheatsheet.md            the same reference as plain text, for an AI assistant t
 LICENSE                  the MIT license of altairsim.
 LICENSE-SDL3             the license of SDL3, which is built into the program.
 LICENSE-MAME-HD63484     the notice for the source of the HD63484 model's structure (MAME).
+LICENSE-MAME-VOTRAX      the notice for the source of the Votrax SC-01 data (MAME).
+LICENSE-FUJINET          the license of the FujiNet programs that are built into the program.
 examples/                machines that boot, with their media.
-hostbridge/              the file-transfer utilities: source, HEX and COM.
+hostbridge/              the host bridge utilities: source, HEX and COM.
 tools/                   scripts that show a mirror, and scripts that open LBR files.
 skills/                  the AI briefing again, and the rules for guest programs, as Agent Skills.
 ```
@@ -42,7 +44,10 @@ a fault from that prompt. Each document tells you at the top where to start.
 to open the window for the video boards. SDL3 is built into the program, so its license is in
 the package as `LICENSE-SDL3`. `LICENSE-MAME-HD63484` is in the package for a similar reason. The
 model of the HD63484 video controller uses the structure of the MAME model, and the MAME license
-tells you to keep its notice with that code.
+tells you to keep its notice with that code. `LICENSE-MAME-VOTRAX` is there because the Votrax SC-01
+speech chip uses data from the MAME model: the contents of the chip's ROM and the values that
+only the chip's die shows. `LICENSE-FUJINET` is the GNU General Public License. It covers three
+programs of the FujiNet project that run on the simulated machine, and it tells you where their source is.
 
 The **Developer Guide** is not in the package. It is with the source, at the address in
 [What is not in the package: the source](#what-is-not-in-the-package-the-source). You need it
@@ -98,9 +103,19 @@ same TOML format that you would write yourself. `CONFIG SAVE mine.toml` saves an
 machine to a file that you can edit.
 
 **Some built-in machines have their software in ROM and need nothing else.** Examples are
-`altmon`, `amon`, `sol20`, `vdm1`, `rombasic`, and the SD Systems `sbc200` and `sbc200v`. The
+`altmon`, `amon`, `sol20`, `rombasic`, `vg3vip`, `vg3sb`, `poly88`, and the SD Systems `sbc200`. The
 other machines have at most a boot PROM, and they start with empty drives. They need media,
 which the next section is about. The machines chapter gives the full detail.
+
+**The `poly88` machine has no disk.** It is a PolyMorphic POLY 88 with 56K of RAM and its monitor in ROM. It
+loads programs from a tape file. The boards chapter shows how, in the section on `polycpu`. The `poly8813`
+machine is a PolyMorphic 8813, with three disk drives. It needs a system disk. The section on `polysd`
+shows how to boot one. The `poly8813dd` machine is the 8813 with the double-density controller. The
+section on `polydd` shows how to make its disk.
+
+**The `fujinet` machine needs another program.** It gets its disks from `fujinet-pc`, the FujiNet program for
+your computer, which is not in the package. The boards chapter shows how to get it and boot CP/M, in the
+section on `fujinet`.
 
 ## The examples, media included
 
@@ -123,11 +138,12 @@ it to another person. The machines chapter tells you how the paths in a machine 
 The examples chapter describes some of the examples in detail. More examples, with their
 documentation, are at https://altairsim.com.
 
-## The file-transfer utilities
+## The host bridge utilities
 
-`hostbridge/` contains `R`, `W` and `HDIR`. The file-transfer chapter uses these programs to
-move files between CP/M and your computer. The folder has the 8080 **source**, and the assembled
-`.HEX` and `.COM` files.
+`hostbridge/` contains `R`, `W`, `HDIR` and `SIMCLK`. The file-transfer chapter uses `R`, `W`
+and `HDIR` to move files between CP/M and your computer. `SIMCLK` sets the processor's crystal.
+*The crystal is on the board*, in the boards chapter, describes it. The folder has the 8080
+**source**, and the assembled `.HEX` and `.COM` files.
 
 You do not need this folder to use the utilities on the CP/M disk in the package. That disk
 already has the `.COM` files. The folder is for a disk that does not have the utilities. The
@@ -179,7 +195,7 @@ the MIT license. You can get the source here:
 
 **<https://github.com/deltecent/altairsim>**
 
-The only source in the package is in `hostbridge/`. That is the 8080 source of the file-transfer
+The only source in the package is in `hostbridge/`. That is the 8080 source of the host bridge
 utilities, not the source of the simulator.
 
 You do not need the source to use anything in this manual. If you want to **build a board of

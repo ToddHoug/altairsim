@@ -35,10 +35,10 @@ public:
     explicit TcpStream(std::string spec) : spec_(std::move(spec)) {}
     ~TcpStream() override { dropGreeting(); }
 
-    std::string describe() const override { return spec_; }
+    std::string doDescribe() const override { return spec_; }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     bool readable() const override { return !rx_.empty(); }
 
@@ -46,6 +46,8 @@ public:
     // -- it does not make us drop a byte (DESIGN.md 7.1: never manufacture data loss
     // the transport does not have).
     bool writable() const override { return tx_.size() < kTxCap; }
+    size_t rxPending() const override { return rx_.size(); }
+    size_t txPending() const override { return tx_.size(); }
 
     void flush() override;
     void pump() override;

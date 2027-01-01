@@ -4,21 +4,30 @@ name: CI
 # The ~10-min 8080 exerciser (label "slow") is NOT run here -- see cpu-exerciser.yml,
 # which runs it only when CPU/ISA code changes.
 #
-# A PR RUNS THREE LEGS ONLY WHEN IT TOUCHES CORE. MASTER RUNS THREE AFTER EVERY CODE MERGE.
+# A PR BUILDS ON WINDOWS ONLY WHEN IT TOUCHES src/platform/win32/. MASTER BUILDS ALL THREE
+# PLATFORMS AFTER EVERY CODE MERGE.
 #
 #   change (tools/ci-changed-code.sh)   pull request    push to master
 #   docs                                Linux           Linux, or nothing if the PR tested it
 #   code  (boards, cli, mcp, tests...)  Linux           Linux + macOS + Windows
-#   core  (core, cpu, platform, host,   Linux + macOS   Linux + macOS + Windows -- build only,
-#          build, CI, anything new)     + Windows       no tests, if the PR tested it
+#   core  (core, cpu, platform, host,   Linux + macOS   Linux + macOS + Windows -- a leg that
+#          build, CI, anything new)                     the PR tested builds only, no tests
+#   windows  (src/platform/win32/)      Linux + macOS   the same as core
+#                                       + Windows
 #
 # Most PRs are a board, a monitor command or a test: portable C++ above the platform layer.
 # Building those on three operating systems before the merge made every PR wait on the
-# slowest leg (Windows, ~5 min) to learn what Linux had already said. They now build on Linux,
+# slowest leg (Windows) to learn what Linux had already said. They now build on Linux,
 # and the run on master after the merge builds all three. Nobody waits on that run, and an
 # MSVC- or Clang-only warning in a board shows up minutes after the merge, not at release.
 # A change to the core -- the bus, the CPU, the platform layer, the SDL host, the build --
-# is where the platforms really differ, so it still builds three before the merge.
+# is where the platforms really differ, so it builds on a second compiler before the merge.
+#
+# WINDOWS IS NOT THAT SECOND COMPILER. It took 8m46s on PR #1110 where macOS took 2m17s, and in
+# 68 three-leg runs it was never the only leg to fail. So a core PR leaves it to the master run,
+# which always TESTS on Windows when the PR did not. A red Windows leg there is an issue to fix
+# before the next release, and it must be green before a tag (the release-coordinator skill).
+# For a Windows answer on a branch: gh workflow run ci.yml --ref <branch>
 #
 # The fast suite VALIDATES the documentation -- docs-manual (the User Manual names nothing
 # outside the shipped package) and docs-reference (the committed docs/manual/ref/*.md matches
@@ -41,9 +50,10 @@ on:
 # sees that (tools/ci-merge-already-tested.sh) and `build` is skipped (issue #543). A CODE merge
 # builds three legs even then: its PR may have built only Linux, and master's cache needs it.
 #
-# A CORE MERGE THAT CHANGED NO FILES BUILDS BUT DOES NOT TEST AGAIN. Its PR passed the suite on
-# all three platforms with these exact files, so the tests would prove nothing new (issue #641).
-# The build still runs, on all three, because it is what saves master's compiler cache.
+# A CORE MERGE THAT CHANGED NO FILES DOES NOT TEST AGAIN WHERE ITS PR DID. The PR passed the
+# suite on Linux and macOS with these exact files, so the tests would prove nothing new there
+# (issue #641). Windows does test, unless the PR built it. The build runs on all three, because
+# it is what saves master's compiler cache.
 #
 # A NEWER PUSH TO A PR CANCELS THE OLDER RUN, which nobody will read. Pushes to master are
 # grouped by commit instead, so no master run ever cancels or queues behind another.
@@ -61,11 +71,11 @@ jobs:
       matrix: ${{ steps.pick.outputs.matrix }}
       level: ${{ steps.pick.outputs.level }}
       tested: ${{ steps.pick.outputs.tested }}
-      build_only: ${{ steps.pick.outputs.build_only }}
     steps:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0            # need the base commit present to diff against it
+          filter: blob:none         # ...but not every old version of every file (see build)
 
       - id: pick
         shell: bash
@@ -73,7 +83,7 @@ jobs:
           set -euo pipefail
 
           # The legs.
-          #   macos-14 is the Apple-Silicon runner. This leg BUILDS NATIVE arm64 and is the
+          #   macos-15 is the Apple-Silicon runner. This leg BUILDS NATIVE arm64 and is the
           #   one leg with SDL3 installed, so it is the only place display_sdl.cpp is
           #   compiled at all -- see the Configure step. It used to cross-build a universal
           #   x86_64+arm64 binary, back when CI artifacts WERE the release. They are not any
@@ -86,14 +96,14 @@ jobs:
           #   with that same MSVC. Named outright so a moved -latest label cannot quietly put CI
           #   and the release on different compilers again -- the 2022/2026 split let a warning
           #   through that only the release compiler reported.
-          linux='{"name":"linux-x86_64","os":"ubuntu-latest","artifact":"altairsim-linux-x86_64","binary":"build/altairsim"}'
-          macos='{"name":"macos-arm64","os":"macos-14","artifact":"altairsim-macos-arm64","binary":"build/altairsim"}'
-          windows='{"name":"windows-x86_64","os":"windows-2025-vs2026","artifact":"altairsim-windows-x86_64","binary":"build/altairsim.exe"}'
-          full="{\"include\":[$linux,$macos,$windows]}"
-          linuxonly="{\"include\":[$linux]}"
+          #
+          # Each leg also gets a "test" flag, added below: false means build only.
+          linux='"name":"linux-x86_64","os":"ubuntu-latest","artifact":"altairsim-linux-x86_64","binary":"build/altairsim"'
+          macos='"name":"macos-arm64","os":"macos-15","artifact":"altairsim-macos-arm64","binary":"build/altairsim"'
+          windows='"name":"windows-x86_64","os":"windows-2025-vs2026","artifact":"altairsim-windows-x86_64","binary":"build/altairsim.exe"'
 
-          # What kind of change? The path rule lives in tools/ci-changed-code.sh (docs, code or
-          # core), so it can be run against any commit locally.
+          # What kind of change? The path rule lives in tools/ci-changed-code.sh (docs, code,
+          # core or windows), so it can be run against any commit locally.
           #   - a PR: everything the PR adds to its base.
           #   - a pushed merge: what the merge added to master, HEAD^1..HEAD. A docs PR cut from
           #     an old master is still docs this way, because master already has the rest.
@@ -124,29 +134,37 @@ jobs:
           # empty -- so hand over the one-leg one. A code merge is never skipped: its PR may have
           # built Linux only, and the master run is what refreshes master's compiler cache.
           #
-          # A core merge of such a tree is not skipped either, but it builds only: its PR ran the
-          # suite on all three platforms, so the build job leaves out the tests and the binary
-          # upload and keeps the build, which saves the cache (issue #641).
+          # A core merge of such a tree is not skipped either, but a leg that its PR ran builds
+          # only: the build saves the cache, and the tests would repeat (issue #641). A core PR
+          # ran Linux and macOS. Only a windows PR ran Windows too, so after a core merge the
+          # Windows leg is the first test on that platform and it keeps its tests.
           tested=false
-          build_only=false
+          test_unix=true
+          test_windows=true
           if [ "$level" = "docs" ]; then
             tested=$(bash tools/ci-merge-already-tested.sh "$event")
-          elif [ "$level" = "core" ]; then
-            build_only=$(bash tools/ci-merge-already-tested.sh "$event")
+          elif [ "$level" = "core" ] || [ "$level" = "windows" ]; then
+            if [ "$(bash tools/ci-merge-already-tested.sh "$event")" = "true" ]; then
+              test_unix=false
+              [ "$level" = "core" ] || test_windows=false
+            fi
           fi
           echo "tested=$tested" >> "$GITHUB_OUTPUT"
-          echo "build_only=$build_only" >> "$GITHUB_OUTPUT"
-          if [ "$build_only" = "true" ]; then
-            echo "core merge of a tree its PR already tested -- build only, no tests"
-          fi
 
-          if [ "$level" = "core" ] || { [ "$event" != "pull_request" ] && [ "$level" = "code" ]; }; then
-            echo "$level change on $event -- Linux, macOS and Windows"
-            echo "matrix=$full" >> "$GITHUB_OUTPUT"
-          else
-            echo "$level change on $event -- Linux only (master builds all three after a code merge)"
-            echo "matrix=$linuxonly" >> "$GITHUB_OUTPUT"
+          legs="{$linux,\"test\":$test_unix}"
+          names="Linux (tests: $test_unix)"
+          if [ "$level" = "core" ] || [ "$level" = "windows" ] ||
+             { [ "$event" != "pull_request" ] && [ "$level" = "code" ]; }; then
+            legs="$legs,{$macos,\"test\":$test_unix}"
+            names="$names, macOS (tests: $test_unix)"
           fi
+          if [ "$level" = "windows" ] ||
+             { [ "$event" != "pull_request" ] && [ "$level" != "docs" ]; }; then
+            legs="$legs,{$windows,\"test\":$test_windows}"
+            names="$names, Windows (tests: $test_windows)"
+          fi
+          echo "$level change on $event -- $names"
+          echo "matrix={\"include\":[$legs]}" >> "$GITHUB_OUTPUT"
 
   build:
     needs: scope
@@ -173,10 +191,9 @@ jobs:
     # every new PR starts cold.
     env:
       SCCACHE_CACHE_SIZE: 1G
-    # All legs that run are required to pass. Windows was advisory (continue-on-error) while
-    # src/platform/win32/ was being brought up; it now compiles, links, and passes the full
-    # suite on MSVC, so a Windows regression blocks a PR like any other. fail-fast is off so
-    # one platform's failure does not cancel the others.
+    # All legs that run are required to pass, and none is advisory (continue-on-error): a Windows
+    # failure on master must show as a red run, or nobody fixes it before the release. fail-fast
+    # is off so one platform's failure does not cancel the others.
     strategy:
       fail-fast: false
       matrix: ${{ fromJSON(needs.scope.outputs.matrix) }}
@@ -187,16 +204,29 @@ jobs:
       # tag is reachable -- so every CI artifact reported a bare short sha instead of
       # v0.1.0-N-gsha. Both are traceable; only one is legible in a bug report, and these
       # are the binaries handed to people to try (tools/fetch-ci-binaries.sh pulls them).
+      #
+      # `blob:none` LEAVES OUT THE OLD FILE VERSIONS, NOT THE HISTORY. Every commit, tree and tag
+      # still arrives, which is all `git describe` and the two scope scripts read. The old
+      # versions of the PDFs and disk images are most of the repository: a clone fetched 722 MB
+      # with them and 31 MB without. A diff that needs an old file version fetches that one.
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
+          filter: blob:none
 
       # The compiler cache. Installs the sccache binary; SCCACHE_DIR is where it keeps objects
       # (set here because the runner context is not available in job-level env), and the
       # restore below fills that directory from the newest entry for this leg. The Configure
       # step points CMake's compiler launcher at it on every leg.
+      #
+      # ITS OWN ANNOTATION IS OFF, BECAUSE IT COULD ONLY SAY 0%. The action reads the counters
+      # when the job ends, and the "Stop sccache" step below has ended the server by then: every
+      # run page said "0% - 0 hits, 0 misses", on a 99% run too. The "sccache stats" step posts
+      # the rate instead, while the server still has it.
       - name: Set up sccache
         uses: mozilla-actions/sccache-action@v0.0.9
+        with:
+          disable_annotations: true
 
       - name: Compiler cache directory
         shell: bash
@@ -213,10 +243,10 @@ jobs:
       # first turned out to be the one that pays: Ninja is simply faster than MSBuild here (leg
       # 258s->188s). The second was the original motive -- sccache hooks in through CMake's
       # COMPILER_LAUNCHER, which the VS/MSBuild generator ignores while Ninja and Makefiles
-      # honor it -- but MSVC+sccache gets 0% against the Actions cache today, so on this leg
-      # the launcher is wired and waiting rather than helping. Ninja is a single-config
-      # generator, which is why the Windows binary is build/altairsim.exe (no Release/ subdir)
-      # above. msvc-dev-cmd puts cl.exe and the MSVC environment into GITHUB_ENV so every later
+      # honor it. With the cache in a local directory, this leg gets the same hit rate as the
+      # others (it got 0% from the Actions-cache backend). Ninja is a single-config generator,
+      # which is why the Windows binary is build/altairsim.exe (no Release/ subdir) above.
+      # msvc-dev-cmd puts cl.exe and the MSVC environment into GITHUB_ENV so every later
       # step -- Configure, Build, Test -- sees the toolchain without a vcvars dance of its own.
       - name: Set up MSVC (Windows)
         if: runner.os == 'Windows'
@@ -280,20 +310,34 @@ jobs:
           }
 
       - name: Build
+        id: build
         run: cmake --build build --config Release --parallel
 
       # What the cache actually did this run. A near-100% hit rate on a warm run is the
       # payoff; a run that shows all misses (a new compiler image, a cache eviction) is the
       # cold case this is meant to make rare, and this line is where you see which you got.
+      # The full table goes to the log, and the rate goes to the run page. A low rate is not a
+      # fault: a change to a header that most files include compiles most files again.
       - name: sccache stats
-        run: sccache --show-stats
+        shell: bash
+        run: |
+          sccache --show-stats | tee sccache-stats.log
+          awk -v leg="${{ matrix.name }}" '
+            /^Cache hits  /      { h = $NF }
+            /^Cache misses  /    { m = $NF }
+            /^Cache hits rate  / { r = ($NF == "%") ? $(NF-1) "%" : "no compiles" }
+            END { printf "::notice title=sccache %s::%s (%s hits, %s misses)\n", leg, r, h, m }
+          ' sccache-stats.log
 
       # Stop the server so every object is on disk, then save. Saved after the build, not at
-      # the end of the job, so a red test still leaves the next push a warm cache.
+      # the end of the job, so a red test still leaves the next push a warm cache. A red build
+      # saves too: the files that did compile are not compiled again by the push that fixes it.
       - name: Stop sccache
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
         run: sccache --stop-server
 
       - name: Save the compiler cache
+        if: ${{ !cancelled() && steps.build.outcome != 'skipped' }}
         uses: actions/cache/save@v4
         with:
           path: ${{ env.SCCACHE_DIR }}
@@ -314,19 +358,22 @@ jobs:
       # so the line reads the same everywhere. serial-hw self-skips (exit 77); disk-gated tests
       # are not registered without the (non-git) CP/M images.
       #
-      # IN PARALLEL. One at a time the suite took 130s on Linux and 152s on macOS, while its
-      # longest test (`unit`) takes 18-36s. Every acceptance script works in its own scratch
-      # folder under the build tree, so the tests do not share files. A test that fails only
-      # when run beside others has a real bug, and gets it fixed -- never RUN_SERIAL to hide it.
+      # IN PARALLEL. One at a time the suite took 130s on Linux and 152s on macOS. The step can be
+      # no shorter than its longest test, and that was `unit`: all 66s of it on macOS, all 52s on
+      # Windows. CMakeLists.txt now gives its slowest suites a test each. Every acceptance script
+      # works in its own scratch folder under the build tree, so the tests do not share files. A
+      # test that fails only when run beside others has a real bug, and gets it fixed -- never
+      # RUN_SERIAL to hide it.
       #
-      # NOT ON A BUILD-ONLY RUN (see the scope job): the PR run passed this suite on this
-      # platform with the same files, and it holds the binary.
+      # NOT ON A BUILD-ONLY LEG (see the scope job): the PR run passed this suite on this
+      # platform with the same files.
       - name: Test (fast)
-        if: needs.scope.outputs.build_only != 'true'
+        if: matrix.test
         run: ctest --test-dir build -C Release -LE slow --output-on-failure --parallel 4
 
+      # On every leg, tested here or on the PR, so a master run after a code merge always holds
+      # all three binaries (tools/fetch-ci-binaries.sh). A core PR has no Windows one.
       - name: Upload binary
-        if: needs.scope.outputs.build_only != 'true'
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}

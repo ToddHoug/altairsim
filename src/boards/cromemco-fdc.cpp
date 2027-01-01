@@ -1,5 +1,7 @@
 #include "boards/cromemco-fdc.h"
 
+#include "core/debuglog.h"
+
 #include "core/bus.h"
 #include "core/clock.h"
 #include "core/roms.h"
@@ -25,16 +27,6 @@ EndpointResolver g_resolver;
 Clock& deadCard() {
     static Clock stopped;
     return stopped;
-}
-
-int driveIndex(const std::string& unit, int count) {
-    if (unit.rfind("drive", 0) != 0) return -1;
-    const std::string n = unit.substr(5);
-    if (n.empty()) return -1;
-    for (char ch : n)
-        if (ch < '0' || ch > '9') return -1;
-    int i = std::stoi(n);
-    return (i >= 0 && i < count) ? i : -1;
 }
 
 } // namespace
@@ -112,9 +104,9 @@ bool CromemcoFdcBoard::decodes(const BusCycle& c) const {
         return false;
     }
 
-    // The RDOS PROM answers memory reads in its window while armed. It is a PLAIN memory
-    // decode the board owns outright -- NOT the Tarbell's low-memory PHANTOM* shadow -- so
-    // there is no assertsPhantom/snoop here. A write falls through to RAM (an EPROM socket
+    // The RDOS PROM answers memory reads in its window while armed. OUT 40H banks it out, not
+    // an address as on the Tarbell, so there is no snoop() here; assertsPhantom() below keeps
+    // the RAM underneath off the same reads. A write falls through to RAM (an EPROM socket
     // ignores writes), so we do not decode MemWrite.
     if (c.type == Cycle::MemRead) return inRomWindow(c.addr);
     return false;
@@ -128,6 +120,13 @@ bool CromemcoFdcBoard::decodes(const BusCycle& c) const {
 // (armed_ = false) or `bootstrap = off` drops the shadow in lockstep with the decode.
 bool CromemcoFdcBoard::assertsPhantom(const BusCycle& c) const {
     return c.type == Cycle::MemRead && inRomWindow(c.addr);
+}
+
+// Asks decodes(), as the bus does for a read, so the two cannot disagree.
+bool CromemcoFdcBoard::peek(uint16_t addr, uint8_t& out) const {
+    if (!decodes(BusCycle{Cycle::MemRead, addr, 0, false})) return false;
+    out = rom_[addr - kRomBase];
+    return true;
 }
 
 uint8_t CromemcoFdcBoard::read(const BusCycle& c) {
@@ -653,7 +652,7 @@ std::vector<UnitDef> CromemcoFdcBoard::units() const {
     return u;
 }
 
-std::vector<Property> CromemcoFdcBoard::unitProperties(const std::string& unit) {
+std::vector<Property> CromemcoFdcBoard::boardUnitProperties(const std::string& unit) {
     if (unit != "tty") return {};
     // The 5501's own `connect` property setter opens the endpoint, so it must rebase a
     // relative in:/out: PATH from a machine file, exactly as the card's connect() does.
@@ -672,11 +671,9 @@ bool CromemcoFdcBoard::connect(const std::string& unit, const std::string& ep, s
         return false;
     }
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(ep, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, ep, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;
@@ -701,7 +698,7 @@ bool CromemcoFdcBoard::disconnect(const std::string& unit, std::string& err) {
 // ---------------------------------------------------------------------------
 bool CromemcoFdcBoard::mount(const std::string& unit, const std::string& path, bool ro,
                              std::string& err) {
-    int i = driveIndex(unit, drives_);
+    int i = driveUnitIndex(unit, drives_);
     if (i < 0) {
         err = "no unit `" + unit + "` on " + id + " (it has drive0.." +
               std::to_string(drives_ - 1) + ", and the serial console 'tty')";
@@ -731,6 +728,8 @@ bool CromemcoFdcBoard::mount(const std::string& unit, const std::string& path, b
     d.img  = std::move(img);
     d.path = path;
     d.drv.mount(d.img.get(), ro);
+    d.drv.setDebug([this] { return (const dbg::Channel*)debugChannel(); }, kFaultDebugBit,
+                   "drive" + std::to_string(i));
     d.drv.setHeadTrack(0);
     d.drv.setFormatting(true);        // both densities format via Write Track
     d.drv.setRevsPerSecond(revsPerSec);  // 8" = 6 rev/s, 5.25" = 5 -- the Write-Track budget
@@ -748,7 +747,7 @@ bool CromemcoFdcBoard::mount(const std::string& unit, const std::string& path, b
 }
 
 bool CromemcoFdcBoard::unmount(const std::string& unit, std::string& err) {
-    int i = driveIndex(unit, drives_);
+    int i = driveUnitIndex(unit, drives_);
     if (i < 0) { err = "no unit `" + unit + "` on " + id; return false; }
 
     Drive& d = drive_[(size_t)i];
@@ -790,6 +789,7 @@ std::vector<Property> CromemcoFdcBoard::subUnitProperties(const std::string& tab
         x.aliases = {"writeprotect"};
         p.push_back(std::move(x));
     }
+    p.push_back(driveFaultsKey());
     return p;
 }
 
@@ -799,12 +799,14 @@ bool CromemcoFdcBoard::addSubUnit(const std::string& table, const KeyValues& kv,
         return false;
     }
 
-    int         unit = -1;
+    long long   unit = -1;
     std::string path;
+    std::string faults;
     bool        ro = false;
     for (const auto& [k, v] : kv) {
-        if (k == "unit") unit = std::stoi(v);
+        if (k == "unit") unit = std::stoll(v);
         else if (k == "mount") path = v;
+        else if (k == "faults") faults = v;
         else if (k == "readonly") {
             Value bv;
             std::string e;
@@ -818,8 +820,13 @@ bool CromemcoFdcBoard::addSubUnit(const std::string& table, const KeyValues& kv,
         return false;
     }
 
-    if (path.empty()) return true;
-    return mount("drive" + std::to_string(unit), path, ro, err);
+    if (path.empty()) {
+        if (faults.empty()) return true;
+        err = "`faults` needs a disk: give `mount` in the same table";
+        return false;
+    }
+    if (!mount("drive" + std::to_string(unit), path, ro, err)) return false;
+    return applyDriveFaults(drive_[(size_t)unit].drv, faults, err);
 }
 
 std::vector<Board::SubUnit> CromemcoFdcBoard::subUnits() const {
@@ -833,6 +840,7 @@ std::vector<Board::SubUnit> CromemcoFdcBoard::subUnits() const {
         su.fields.push_back({"unit", std::to_string(i), false});
         su.fields.push_back({"mount", d.path, true});
         if (d.img->readOnly()) su.fields.push_back({"readonly", "true", false});
+        if (!d.drv.faults().empty()) su.fields.push_back({"faults", d.drv.faults().toText(), true});
         out.push_back(std::move(su));
     }
     return out;
@@ -864,7 +872,10 @@ void CromemcoFdcBoard::serialize(StateWriter& w) const {
     w.u8(control_);
     w.boolean(armed_);
     w.u32((uint32_t)drive_.size());
-    for (const Drive& d : drive_) w.u32((uint32_t)d.drv.headTrackRaw());
+    for (const Drive& d : drive_) {
+        w.u32((uint32_t)d.drv.headTrackRaw());
+        d.drv.faults().serialize(w);  // the bad sectors and their counts (#966)
+    }
     chip_->serialize(w);
     uart_.serialize(w);
 }
@@ -879,8 +890,14 @@ void CromemcoFdcBoard::deserialize(StateReader& r) {
     armed_    = r.boolean();
     uint32_t n = r.u32();
     for (uint32_t i = 0; i < n; ++i) {
-        int head = (int)r.u32();
-        if (i < drive_.size()) drive_[i].drv.setHeadTrack(head);
+        int        head = (int)r.u32();
+        DiskFaults spare;
+        if (i < drive_.size()) {
+            drive_[i].drv.setHeadTrack(head);
+            drive_[i].drv.faults().deserialize(r);
+        } else {
+            spare.deserialize(r);
+        }
     }
     chip_->deserialize(r);
     uart_.deserialize(r);
@@ -888,5 +905,13 @@ void CromemcoFdcBoard::deserialize(StateReader& r) {
     refresh();         // re-drive the wires from the restored chip state
     decodeChanged();   // armed_ may have changed the ROM decode
 }
+
+bool CromemcoFdcBoard::takesFaults(const std::string& unit) const { return driveUnitIndex(unit, drives_) >= 0; }
+
+DiskFaults* CromemcoFdcBoard::faults(const std::string& unit) {
+    const int i = driveUnitIndex(unit, drives_);
+    return (i >= 0 && drive_[(size_t)i].img) ? &drive_[(size_t)i].drv.faults() : nullptr;
+}
+
 
 } // namespace altair

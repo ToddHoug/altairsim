@@ -29,7 +29,7 @@ The interface a card actually uses:
 
 ```cpp
 virtual size_t read(uint8_t* buf, size_t n) = 0;   // NON-BLOCKING
-virtual size_t write(const uint8_t* buf, size_t n) = 0;
+size_t write(const uint8_t* buf, size_t n);         // NOT virtual: counts, then doWrite()
 virtual bool readable() const = 0;  // -> drives RDRF / RxRDY
 virtual bool writable() const = 0;  // -> drives TDRE / TxRDY
 virtual std::string describe() const = 0;   // round-trips the operator's spec
@@ -53,10 +53,32 @@ Two more methods complete the contract, and both exist so a board stays pure:
   `read()`/`write()` is pure computation over its own state; anything that touches the outside
   world happens here, at a known point in emulated time. That seam is what would let a recorded
   session replay identically.
-- **`drainLog()`** is what the far end wants said out loud — a print job that could not be
-  spooled, a serial port that cannot do the baud it was asked for. The board drains it off its
-  units' streams (the default `Board::drainLog()` does exactly this) and the monitor prints it
-  after every command and run.
+- **`drainLog()`** is what the far end wants said out loud. Examples are a print job that
+  could not be spooled and a serial port that cannot do the baud it was asked for.
+  `Machine::drainBoardLog()` drains it from the stream of every unit, and the monitor prints
+  it after every command and run. A board never drains a stream itself.
+
+A stream implements `doWrite()`, not `write()`. `write()` is non-virtual: it calls `doWrite()`
+and adds what it took to `txBytes()`. The idle nap reads that count (next section).
+
+### The idle nap counts on every line
+
+At full speed with the CPU board's `idle` on, the run loop naps when the guest is waiting
+(`DESIGN.md` §8). It judges that from three counts, all summed over the backplane:
+
+- **Bytes sent**: `ByteStream::txBytes()` on the outermost stream of each serial unit
+  (`Machine::lineActivity()`). Only the outermost stream is read, so a decorator that forwards
+  to an inner stream is not counted twice.
+- **Bytes received**: `Board::rxBytes()` (`Machine::rxBytes()`).
+- **Empty status reads**: `Board::emptyPolls()` (`Machine::lineActivity()`). This is a status
+  read by the guest that found no byte, counted at the chip or board the guest addressed.
+
+`emptyPolls()` is counted at the status read, not in `readable()`, because a chip also calls
+`readable()` for itself. `Sio2Port::refresh()` brings both 6850s up to date after any access to
+the board, and that is not the guest waiting on the other port. Each chip counts in its status
+read: `Mc6850`, `Intel8251`, `Sig2651` and `Tms5501` in `readStatus()`, `BitSerialLine::rx()`
+for an idle wire, and `Uart1602::statusRead()`, which each 1602 board calls from its status
+port. A board with no chip (88-PIO, VDB-8024, FWII, VTI) counts in its own status read.
 
 ### The unconnected line is not a special case
 
@@ -64,7 +86,7 @@ Two more methods complete the contract, and both exist so a board stays pure:
 class NullStream : public ByteStream {
     bool readable() const override { return false; }
     bool writable() const override { return true; }   // TDRE set forever
-    size_t write(const uint8_t*, size_t n) override { return n; }  // consumed, gone
+    size_t doWrite(const uint8_t*, size_t n) override { return n; }  // consumed, gone
 };
 ```
 
@@ -191,11 +213,12 @@ stays up and `write()` discards the bytes, so a board with wired CTS does not st
 that nobody reads. The name of the link reaches the operator two ways: `CONNECT` prints
 `takeNote()` at once, and a machine file gets it through `drainLog()`.
 
-**`Machine::drainBoardLog()` drains each serial line too.** A board that overrides
-`drainLog()`, as the 2SIO does, returns the messages of its chips and never asks the stream.
-The machine therefore walks `units()` and `unitStream()` after each board, and prints what the
-stream has to say as `id:unit: message`. A board that uses the default `Board::drainLog()` has
-already taken those messages, and the walk finds none.
+**`Machine::drainBoardLog()` is the only place that drains a line.** After it calls a board's
+`drainLog()`, it walks `units()` and `unitStream()` and prints what each stream has to say as
+`id:unit: message`. It does this for every board. A board's `drainLog()` returns only the
+messages of the board and of its chips, and the default `Board::drainLog()` returns nothing.
+When a board drained a stream itself, the board took the message first and printed it with
+its own prefix (issue #893). The `boardlog` test suite checks this path.
 
 **The pseudo-terminal has three traps, all in `platform/posix/pty_posix.cpp`.** (1) A master
 whose slave was never opened reads `EAGAIN`, the same as "open and quiet", so `openPty()` opens
@@ -212,6 +235,13 @@ simulators cannot take the same `/tmp/altairsim{n}`. A test reaches the slave si
 block in `cv.wait`, and nothing called `pump()`: the tail of a long listing stayed in the
 mirror's queue until the next `run`. With `--mirror` it now wakes every 10 ms and calls
 `m.pump()` on the worker thread. Without a mirror the wait is unchanged.
+
+**`--tool-log` is a mirror over `null`, owned by the session.** `openToolLog` in
+`mcp/server.cpp` resolves `null|<sink>?ro` for a pty, socket or serial sink, and
+`null|FILE?fmt=text&append` for a file. It reuses `MirrorStream` and `TeeStream` and has no sink
+code of its own. `NullStream` takes every byte, so the mirror copies all of it to the watcher.
+The stream lives in `McpSession`, not on a board, so a CONFIG LOAD does not rebuild it. The 10 ms
+idle tick also pumps it, and the free-run loop pumps it after each slice.
 
 ### Installing the resolver — in both mains
 
@@ -317,12 +347,43 @@ and the whole serial mechanism comes with it.
 ### TDRE is a deadline, not a flag
 
 A UART does not know a character has finished going out because the guest asked — it knows because
-*time passed*. So a serial section sets a `Clock` deadline for the moment the byte clears the
-shift register, and `writable()`/TDRE reflects that deadline, not an instantaneous flag. `pump()`
-takes an arriving byte off the line; if the line has not yet had time to deliver it, the deadline
-covers the gap. This is the single most common thing a naive UART gets wrong — read §4.4.1 of
-DESIGN.md before you put any work inside `assertsInt()` (theory.md explains why the poll must
-never be doing the card's clocking).
+*time passed*. Because of this, a serial section keeps `Clock` deadlines, and TDRE is a comparison against the
+clock, not a stored flag. `pump()` takes an arriving byte off the line; if the line has not yet
+had time to deliver it, the deadline covers the gap. This is the single most common thing a naive
+UART gets wrong — read §4.4.1 of DESIGN.md before you put any work inside `assertsInt()`
+(theory.md explains why the poll must never be doing the card's clocking).
+
+Every UART chip here has two transmit registers. The guest writes the holding register, and the
+shift register sends the byte onto the line. `TwoStageTx` (`src/chips/twostagetx.h`) keeps
+one deadline for each register:
+
+| Deadline | Status bit |
+|---|---|
+| `holdFreeAt()`: the holding register is empty | TBMT (1602), TDRE (6850), TxRDY (8251, 2651), TBE (5501) |
+| `lineFreeAt()`: the shift register is empty too | TEOC (1602), TxEMPTY (8251), TxEMT (2651) |
+
+A byte written to an idle transmitter moves into the shift register after a short transfer
+delay. Until the transfer, the holding register is full and the ready bit is clear. The
+end-of-character bit stays set, because the shift register has not started. Each chip gives its
+own delay to `TwoStageTx::load()`:
+
+| Chip | Transfer delay | Source |
+|---|---|---|
+| 1602 | One period of the 16x clock (1/16 bit time) | `reference/com2502.md` |
+| 6850 | One bit time | `reference/6850.md` |
+| 8251, 2651, 5501 | 0 | Our references give no figure. |
+
+The 1602 and 6850 values are the upper limits in the data sheets. Measurements on a real 8800c
+came close (issue #899). After a write to an idle line, a 6850 set TDRE 0.6 to 1.5 bit times
+later. A COM2502 set TBMT within two poll loops. The real delay changes with the phase of the bit clock. The model does
+not keep that phase, so it uses one fixed value.
+
+A byte written while another byte is in the shift register waits in the holding register until
+that byte is sent. Because of this, output written as fast as the guest can goes at the line
+rate: one character time for each byte. A chip with one register clears TDRE for one character
+time after each write. Each byte then also costs the guest's poll time, and output is slower
+than the line rate (issue #899). Use `TwoStageTx` in a new UART chip, and give its `txFreeAt()`
+the holding register's deadline.
 
 ## Interrupts
 
@@ -437,6 +498,9 @@ The general playbook is `adding-a-board.md`; the serial-specific steps on top of
    in the constructor. Or embed a `Sio2Port` and let it hold the streams.
 2. **`readable()`→RDRF, `writable()`→TDRE.** Synthesize your status byte from those; apply your
    card's polarity here, in true sense at the pins.
+   Count each guest status read that finds no byte, and return the total from
+   `Board::emptyPolls()`. A chip in `src/chips/` already counts it; return the chip's count.
+   `tests/test_lines.cpp` walks the registry and fails for a serial board that does not count.
 3. **Expose one serial unit** per channel (`units()` → `UnitKind::Serial`), wire
    `connect`/`disconnect`/`unitStream`, and route `pump()` to the stream.
 4. **Install the resolver in both mains** — `src/main.cpp` and `tests/main.cpp` — via your

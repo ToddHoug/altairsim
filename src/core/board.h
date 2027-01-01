@@ -15,12 +15,15 @@
 #include "core/value.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <ostream>
 #include <string>
 #include <vector>
 
 namespace altair {
+
+class DiskFaults;
 
 class ByteStream;  // host/stream.h -- a serial unit's connector, borrowed by unitStream()
 class StateWriter; // core/statefile.h -- SNAPSHOT/RESTORE
@@ -213,6 +216,29 @@ public:
     // with Bus::setVerify(true) and it stops being quiet.
     virtual bool decodes(const BusCycle&) const { return false; }
 
+    // DO I TAKE THIS READ FROM MY OWN CHIPS, WITH MY DATA-IN BUFFERS OFF?
+    //
+    // A CPU board with on-board memory or ports can answer its own processor's
+    // read without the bus: it shuts off its data-in buffers and the processor
+    // takes the byte from the chip on the board. What any other board drives on
+    // the data-in lines is then not seen by anyone. One board driving DI is not
+    // contention, so the bus counts this board as the only answer to the read.
+    // The Vector Graphic ZCB is the case (reference/ZCB CPU Manual.md section 5).
+    //
+    // Asked only of a board that decodes() the cycle, and only for MemRead and
+    // IoRead. Pure and combinational, the same contract as decodes(). A board
+    // whose answer here changes calls decodeChanged(), as for decodes().
+    virtual bool readsOnBoard(const BusCycle&) const { return false; }
+
+    // DO MY OWN CHIPS TAKE THIS MEMORY WRITE IN snoop(), WITHOUT A DECODE?
+    //
+    // The RAM on such a board takes the byte and the write still goes out to the
+    // bus, so the board does not decode it (two decodes would be contention). With
+    // no memory board under it, the bus would then count the byte as lost, and
+    // DEPOSIT would say so of a byte that landed. Asked only when no board decodes
+    // the write, and only of a board that snoops. Pure, like decodes().
+    virtual bool latchesWrite(const BusCycle&) const { return false; }
+
     // IS MY MEMORY DECODE THE SAME FOR EVERY ADDRESS IN A 256-BYTE PAGE?
     //
     // Nearly always yes: S-100 memory decoding comes off the HIGH address lines,
@@ -230,7 +256,10 @@ public:
     // uncached two-pass path -- combinational PHANTOM* settle and all. You lose
     // nothing but the cache, and only on the pages you actually touch.
     //
-    // ---- NO SHIPPING BOARD OVERRIDES THIS TODAY. See the note under wantsSnoop(). ----
+    // THREE SHIPPING BOARDS SAY NO: the Tarbell (A5 inside page 0), the Turnkey Module
+    // (its Auto-Start jam decodes A1-A0 inside page 0) and the North Star FPB-A (16 bytes,
+    // xFF0-xFFF, of one page). The TarbellBoot fixture in tests/test_phantom.cpp tests
+    // the hook on its own.
     virtual bool decodeIsPageUniform() const { return true; }
 
     // Do I WATCH cycles I do not answer? Almost no card does, so this is false and
@@ -245,39 +274,46 @@ public:
     // used to say that no shipping board overrode this, and the front panel had been
     // overriding it since the day it was written. Corrected 2026-07-14.
     //
-    // ---------------------------------------------------------------------------
-    // NO SHIPPING BOARD OVERRIDES decodeIsPageUniform(), AND THAT IS SAID OUT LOUD ON
-    // PURPOSE.
-    //
-    // The only card that needs it is the TARBELL, and the Tarbell is DEFERRED
-    // (Patrick, 2026-07-12 -- see docs/boards/tarbell-sd.md, which says why). The only
-    // thing overriding it today is `TarbellBoot`, a fixture in tests/test_phantom.cpp.
-    //
-    // So: is that dead machinery? DiskImage's own header lays down the rule --
-    // "a virtual left in place for a possibility the owner has RULED OUT is not
-    // extensibility; it is a hook that will never be pulled" -- and that is why
-    // readSector() is not virtual. The test here is RULED OUT, not merely absent:
-    //
-    //   - IMD needs no hook HERE. It is supported now (Patrick, 2026-08-01), but by
-    //     converting to a raw sibling `.DSK` at the MOUNT layer (src/host/imd.cpp), so
-    //     the in-image sector-map hook is still deleted and readSector() stays non-virtual.
-    //   - The Tarbell is DEFERRED, which is a different word. The card exists, the
-    //     hardware does this, the behaviour is fully sourced from its manual, and both
-    //     hooks are EXECUTED by a test that fails if you break them.
-    //
-    // A hook that is specified, sourced and tested is not speculation -- it is a
-    // feature whose only consumer is currently on the shelf. Deleting it would delete
-    // the only executable description we have of how a card that shadows low memory
-    // actually behaves, and we would have to rediscover the combinational-release trap
-    // (DESIGN.md 4.2.1) from scratch. That trap cost a day the first time.
-    //
-    // If the Tarbell is ever ruled OUT rather than deferred, delete both, and delete
-    // tests/test_phantom.cpp with them. Not before.
-    // ---------------------------------------------------------------------------
+    // (A block here used to say that no shipping board overrode decodeIsPageUniform(),
+    // because the Tarbell was deferred. The Tarbell and the Turnkey Module both ship and
+    // both override it. Corrected 2026-12-21.)
     virtual bool wantsSnoop() const { return false; }
+
+    // Of the cycles I watch, do I keep only the LAST one?
+    //
+    // Asked only of a board whose wantsSnoop() is true. Say true if your snoop() does
+    // nothing but overwrite a latch, and nobody reads the latch until a run slice ends --
+    // pump(), the monitor and a snapshot all come after that. The bus then calls snoop()
+    // once for each slice, with its last cycle, in place of once for each cycle. That is
+    // the difference between a card that costs nothing and one that costs a call on every
+    // cycle. Outside a run you still get every cycle.
+    //
+    // Say false if a cycle in the middle can change what you do: a flip-flop that one
+    // address releases, a byte you store, a count. False too if the guest can read what
+    // you latched, if you override latchesWrite(), or if your snoop() reads Bus::hlda():
+    // the cycle is over by then, and only the BusCycle is as it was.
+    //
+    // The front panel is the one board that says true: its lamps show the last cycle.
+    virtual bool snoopsLastCycleOnly() const { return false; }
 
     virtual uint8_t read(const BusCycle&) { return 0xFF; }
     virtual void write(const BusCycle&) {}
+
+    // MY 64K STORE, IF A MEMORY CYCLE TO ME IS ONLY A BYTE IN IT. Null if it is not.
+    //
+    // While the guest runs, the bus moves the byte itself for a page that such a board
+    // answers alone, and calls neither read() nor write() (Bus::memRead). That is most of
+    // the speed of the simulator, so a plain RAM board should offer it.
+    //
+    // It is a promise about EVERY memory cycle I decode, on every page:
+    //   - a read gives store[addr], and a write puts the byte in store[addr];
+    //   - neither one does anything else: no latch, no wait state, no message;
+    //   - the store does not move for as long as I exist. Not at POWER, not at RESTORE.
+    //
+    // decodes() still says which pages are mine, and ROM is still a page that I do not
+    // decode for a write. A board with banks, or one that counts or watches its accesses,
+    // returns null. Bus::setVerify(true) checks the promise on every cycle.
+    virtual uint8_t* flatStore() { return nullptr; }
 
     // LOOK WITHOUT TOUCHING. Not a bus cycle: no strobe, no side effect, no snoop.
     //
@@ -299,8 +335,9 @@ public:
     // whether or not it answers.
     //
     // This is the CLOCKED half of the interface -- called exactly once per cycle,
-    // after it completes -- and it is the ONLY place a board may latch what it
-    // saw. assertsPhantom() and decodes() are combinational and must stay pure.
+    // after it completes (a snoopsLastCycleOnly() board excepted, during a run) -- and it
+    // is the ONLY place a board may latch what it saw.
+    // assertsPhantom() and decodes() are combinational and must stay pure.
     //
     // The Tarbell single-density disk controller releases PHANTOM* here,
     // permanently, the first time it sees a memory read with A5 high. That is not
@@ -338,6 +375,17 @@ public:
     // The board does NOT supply a vector here. If it wants to drive one, it claims
     // the IntAck cycle like any other cycle (DESIGN.md 4.4).
     virtual bool assertsInt() const { return false; }
+
+    // ---- NMI*. ONE MORE WIRE, AND THE SAME RULES. ----
+    //
+    // Am I pulling the non-maskable interrupt line right now? A LEVEL, exactly like
+    // assertsInt(), and announced the same way (nmiChanged()). It is the Z80 that
+    // turns the level into an event: NMI is negative-edge triggered, so the core
+    // acts on the moment the wire goes from released to pulled, once (cpuZ80.cpp).
+    // A board with its own Z80 (the Jade Double D) pulls it on that Z80's private bus.
+    // No board pulls it on the machine's bus; a later S-100 CPU board may take it from
+    // a bus pin (the CCS 2810's jumper W29 names pin 12), within the Altair bus (§4.0).
+    virtual bool assertsNmi() const { return false; }
 
     // ---- VI0-VI7 (S-100 pins 4-11). EIGHT MORE WIRES, AND THE SAME RULES. ----
     //
@@ -379,6 +427,10 @@ public:
     // same state. A SHOW command must not perturb the machine it is describing.
     virtual int intWinner() const { return -1; }
 
+    // Which RST a board that watches the VI lines gives for VI`line`. An 88-VI gives
+    // RST n for VIn. The PolyMorphic processor board is wired the other way round.
+    virtual int viRst(int line) const { return line; }
+
     // "MY INTERRUPT PIN MAY HAVE MOVED." The exact analogue of decodeChanged(),
     // and for the same reason: the bus CACHES the wire -- it keeps a running
     // wire-OR count, so intPending() is one integer test per instruction instead of
@@ -415,6 +467,20 @@ public:
 
     // ...and the same, for the eight VI lines.
     uint8_t viWire() const { return viWire_; }
+
+    // "MY NMI* PIN MAY HAVE MOVED." The counterpart of intChanged() for NMI*, and
+    // for the same reason: the bus keeps the wire-OR as a count (Bus::nmiAsserted()).
+    // A MISSING call loses the edge, and the NMI never happens.
+    void nmiChanged() {
+        bool now = enabled_ && assertsNmi();
+        if (now != nmiWire_) {
+            nmiWire_ = now;
+            if (bus_) bus_->nmiWireChanged(now);
+        }
+    }
+
+    // What this card is ACTUALLY driving onto NMI* -- the latched wire.
+    bool nmiWire() const { return nmiWire_; }
 
     // ---- pHOLD / pHLDA (S-100 pins 74/26). BUS MASTERING / DMA. (DESIGN.md 4.5) ----
     //
@@ -491,6 +557,7 @@ public:
         enabled_ = e;
         decodeChanged();
         intChanged();   // a card that is out of the machine is not pulling pin 73
+        nmiChanged();   // ...nor NMI*
         holdChanged();  // ...and it is not asking for the bus either
     }
 
@@ -522,7 +589,7 @@ public:
     // The base handles enabled_ (a boot ROM that switched itself out must travel).
     // An override CHAINS to the base and adds its own fields. After every board has
     // read its state, Machine::restore rebuilds what is derived: the bus decode
-    // cache and the interrupt/hold wires (intChanged()/holdChanged()), so a board
+    // cache and the interrupt/NMI/hold wires (intChanged()/nmiChanged()/holdChanged()), so a board
     // does not serialize those either.
     virtual void serialize(StateWriter& w) const;
     virtual void deserialize(StateReader& r);
@@ -577,11 +644,24 @@ public:
     // jumpers. Folding them into the board's properties() as `a_baud`/`b_baud`
     // would work for a 2SIO and fall apart on the first card with eight ports.
     //
-    // Empty for a board whose units have no settings, which is most of them.
-    virtual std::vector<Property> unitProperties(const std::string& unit) {
+    // This is the board's own list (boardUnitProperties) plus the keys every unit of a kind
+    // shares, which the base adds: a SERIAL unit has `title`, the name of a terminal window
+    // on it (issue #940). Every caller -- SET, SHOW, CONFIG SAVE, the machine-file loader,
+    // the MCP tools -- reads this one list, so a shared key needs no line in any board.
+    std::vector<Property> unitProperties(const std::string& unit);
+
+    // The board's OWN unit properties. Empty for a board whose units have no settings,
+    // which is most of them.
+    virtual std::vector<Property> boardUnitProperties(const std::string& unit) {
         (void)unit;
         return {};
     }
+
+    // THE NAME OF A SERIAL UNIT'S WINDOW: what a `terminal:` on it shows in the host title
+    // bar and on its own title bar (ByteStream::setTitle, handed down by Machine::pump). The
+    // `title` property when it is set, else the unit's address, "sio0:a". It belongs to the
+    // unit, not the stream, so it survives a reconnect.
+    std::string unitTitle(const std::string& unit) const;
 
     // ---- Host services ----
 
@@ -643,6 +723,17 @@ public:
     // happens to have a UART.
     virtual uint64_t rxBytes() const { return 0; }
 
+    // TIMES THE GUEST ASKED THIS CARD FOR A BYTE AND THERE WAS NONE, since power-on, across
+    // every line it carries, monotonic. Zero for a card with no serial line.
+    //
+    // The run loop sums this over the backplane to know whether the guest is WAITING on a
+    // line -- any line, not only the host terminal (issue #948). It is counted where the
+    // guest reads a status bit (data available, RDRF, RxRDY, DAV) and finds it clear. It is
+    // NOT counted in the stream: a chip also checks its line to keep its own receiver current
+    // (a 2SIO brings both of its 6850s up to date after any register access), and that is not
+    // the guest asking.
+    virtual uint64_t emptyPolls() const { return 0; }
+
     // A ONE-LINE PROGRESS LABEL FOR SOMETHING SLOW THE OPERATOR IS WATCHING, or "" for a
     // card with nothing to report -- which is nearly all of them, on nearly every cycle.
     // A tape deck loading in wall-clock time returns its counter here; the run loop paints
@@ -661,6 +752,18 @@ public:
     // device event lands this generalises to takeDeviceEvent(kind); one boolean is the
     // deliberate first cut.
     virtual bool takeAutoStop() { return false; }
+
+    // A GUEST ASKS FOR A NEW CRYSTAL (#918) -- the Host Bridge's SET_CLOCK. A board may
+    // not write the Clock itself: the crystal is on the CPU board, and a second writer is
+    // how `SHOW cpu0` and the clock came to disagree (#34). So the board only RECORDS the
+    // request, and the debugger applies it at the end of Debugger::run() through the CPU
+    // board's own `clock_hz` property -- the range check and publishPolicy() included --
+    // then reports back. True hands over `hz` (0 = flat out); the debugger answers with
+    // clockRequestDone() in the same call, and that answer ends the request. Default: no
+    // board asks.
+    virtual bool takeClockRequest(long long& hz) { (void)hz; return false; }
+    // The answer to a request taken above. `err` is the property's own words on refusal.
+    virtual void clockRequestDone(bool ok, const std::string& err) { (void)ok; (void)err; }
 
     // The machine's clock, set when the card goes into the backplane (DESIGN.md
     // 7.5). A card with nothing time-dependent on it never looks at this, and
@@ -701,15 +804,14 @@ public:
     // channel or teach the machine about a second board type. Both are the same bug:
     // a general facility with one card's name compiled into it.
     //
-    // THE DEFAULT DRAINS THE FAR END OF EVERY LINE. A card that overrides this (a
-    // memory or disk controller with something to say about its own hardware) speaks
-    // for itself; a card that does not -- the 88-C700, and every printer/serial card
-    // that connects an endpoint -- has the STREAM'S log pulled up through here, so a
-    // print job that could not be spooled reaches the operator with NO per-board code
-    // (docs/printing.md 4). The board forwards opaque strings it never inspects, the
-    // same way Machine::drainBoardLog forwards these up to the monitor: it knows it
-    // has a line, not what is on the far end of it. (Body in board.cpp -- ByteStream
-    // is only forward-declared here.)
+    // THE DEFAULT IS SILENCE, AND A BOARD NEVER DRAINS ITS LINES. An override returns
+    // the board's own messages and its chips' (a bad sector, a baud the cable cannot
+    // do). What the far end of a line has to say -- a print job that could not be
+    // spooled, the name of a `pty:` link -- is drained by Machine::drainBoardLog(),
+    // which walks units() and unitStream() for every board, so it reaches the operator
+    // with NO per-board code and with one prefix, `id:unit: message`. A board that
+    // drained a stream itself took the message first and printed it its own way
+    // (issue #893). (Body in board.cpp.)
     virtual std::vector<std::string> drainLog();
 
     // THERE IS NO "BEHIND THE BUS" ON A BOARD, and there was: rawSize/rawRead/rawWrite
@@ -794,8 +896,8 @@ public:
     // zero-padded to four places, `size = "48K"` carries a suffix; Value::text(16)
     // produces neither, and a writer that tried to guess would be a second, worse
     // copy of knowledge the board already has. So a field hands back the EXACT string
-    // that addSubUnit() will parse back, and the round trip is then something a test
-    // can just... do: feed subUnits() straight into addSubUnit() and compare.
+    // that loadSubUnit() will parse back, and the round trip is then something a test
+    // can just... do: feed subUnits() straight into loadSubUnit() and compare.
     //
     // `quoted` is the one thing the board cannot leave to the writer, because TOML
     // cannot tell a string from a literal by looking: `type = "rom"` must have its
@@ -804,7 +906,7 @@ public:
     // into the board -- it is the board saying which of its values are text.
     struct SubUnitField {
         std::string key;
-        std::string text;      // exactly what addSubUnit() will parse back
+        std::string text;      // exactly what loadSubUnit() will parse back
         bool        quoted = false;
     };
     struct SubUnit {
@@ -851,6 +953,20 @@ public:
         (void)unit;
         err = type() + " has nothing to unmount";
         return false;
+    }
+
+    // THE BAD SECTORS OF THE DISK IN `unit` (host/diskfaults.h, #966). FAULT and the MCP
+    // disk_fault_* tools reach a drive's fault table through these two. takesFaults() says the
+    // unit is a drive that can have bad sectors; faults() is its table, or null when no disk is
+    // in it. Both default to no: a card opts in for each drive it can make fail the way its
+    // own hardware does.
+    virtual bool takesFaults(const std::string& unit) const {
+        (void)unit;
+        return false;
+    }
+    virtual DiskFaults* faults(const std::string& unit) {
+        (void)unit;
+        return nullptr;
     }
 
     // The character-device half. No board implements these yet -- the serial cards
@@ -921,25 +1037,34 @@ public:
 
     // The backplane this card is plugged into, or null on the bench. Set by
     // Bus::attach().
-    void attachBus(Bus* b) { bus_ = b; }
+    void attachBus(Bus* b, int16_t handle = -1) {
+        bus_ = b;
+        busHandle_ = handle;
+    }
+
+    // This board's number in the bus's name table (Bus::boardHandles()), or -1 when it is
+    // on no bus. HISTORY records the number, so it needs no lookup for each cycle.
+    int16_t busHandle() const { return busHandle_; }
 
     // ---- WHERE A RELATIVE PATH IS RELATIVE TO (core/paths.h) ------------------
     //
     // A path written INSIDE a machine file is relative to that file; a path TYPED
-    // at the prompt is relative to the shell. A board cannot tell the two apart --
-    // `MOUNT` is one verb and it arrives by both roads -- so it does not try. It is
-    // TOLD which window it is in, and the window is the only thing that differs.
+    // at the prompt is relative to the machine's own folder (Machine::dir), so
+    // `MOUNT scratch.dsk` finds the disk beside the machine file. A board cannot tell
+    // the two apart -- `MOUNT` is one verb and it arrives by both roads -- so it does
+    // not try. It is TOLD which folder it is in, and the folder is the only thing
+    // that differs.
     //
-    // The TOML loader sets this while it is applying a file, and the monitor sets
-    // it while it is running that file's `startup` list. It is EMPTY the rest of
-    // the time, and empty means "the shell's working directory", which is what the
-    // operator standing at the prompt meant. So resolvePath() is the identity
-    // function for everything a human types, and that is the point of it.
+    // The TOML loader sets this while it is applying a file, the monitor sets it
+    // while it is running a command file, and the monitor stamps Machine::dir on
+    // every board before each typed command. Empty means "the shell's working
+    // directory": a machine with no file behind it.
     //
     // Boards that hold a path call resolvePath() when they OPEN one. What they
     // STORE is what the operator wrote, because that is what SHOW must print and
     // what CONFIG SAVE must write back -- a machine file that saved out a path
     // re-based against some other file's directory would not load from its own.
+    // An endpoint follows the same rule through openEndpoint() (host/endpoint.h).
     void setConfigDir(const std::string& d) { configDir_ = d; }
     const std::string& configDir() const { return configDir_; }
     std::string resolvePath(const std::string& p) const { return resolveFrom(configDir_, p); }
@@ -957,6 +1082,7 @@ public:
     // resolved against -- so it is the only place that can name the rule that applied.
     // APPEND IT TO AN ERROR; never build a message out of it alone.
     std::string pathNote(const std::string& p) const {
+        if (std::string t = tildeNote(p); !t.empty()) return t;
         if (configDir_.empty()) return {};    // a built-in with no directory of its own:
                                               // the launch dir stood, and nothing was re-based.
         if (resolvePath(p) == p) return {};   // absolute, or a `builtin:` scheme -- the rule
@@ -1020,6 +1146,10 @@ protected:
     // rejected a table this card does not have, a key it did not declare, and a value
     // that does not fit the kind, the choices or the range it declared it with.
     //
+    // `kv` HOLDS THE VALUES THAT WERE CHECKED, as Value::text() writes them in the
+    // property's own radix, whatever spelling the file used: a Bool is `true` or `false`,
+    // an Int is decimal or `0x...`, an Enum is the declared choice. A Str is as written.
+    //
     // So what is left in here is CONSTRUCTION, and what a board still owns is what only
     // it can know: that a region needs a `type`, that a drive needs a `unit`, that a
     // 2048-track image will not fit a 77-track drive. What is gone is the chain of
@@ -1047,16 +1177,29 @@ private:
     // ...and onto VI0-VI7. Same reason, eight more wires.
     uint8_t viWire_ = 0;
 
+    // ...and onto NMI*. Maintained by nmiChanged().
+    bool nmiWire_ = false;
+
     // ...and onto pHOLD. Latched for the same reason: the run loop reads the wire, it
     // does not poll us for it. Maintained by holdChanged().
     bool holdWire_ = false;
+
+    // Our number in the bus's name table -- see busHandle().
+    int16_t busHandle_ = -1;
 
     // This card's diagnostic channel (core/debuglog.h), created on demand by
     // ensureDebugChannel() when the card carries debugFlags() and enters a backplane.
     // Null for the many cards that declare no flags. Owned here, so it registers for
     // exactly the card's lifetime -- destructing it unregisters from the dbg registry.
     std::unique_ptr<dbg::Channel> dbg_;
+
+    // The `title` of each serial unit that has one set (unitTitle), by lowercase unit name.
+    std::map<std::string, std::string> unitTitles_;
 };
+
+// The property that `key` names in `props`, or null: in any case, and by an alias too. The
+// pointer is into `props`.
+const Property* findProperty(const std::vector<Property>& props, const std::string& key);
 
 // ---------------------------------------------------------------------------
 // The ONE path by which any property is ever set.

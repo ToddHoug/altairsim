@@ -1,5 +1,6 @@
 #include "cli/commands.h"
 
+#include <algorithm>
 #include <cctype>
 
 namespace altair {
@@ -57,6 +58,8 @@ static const std::vector<CommandDef> kCommands = {
      "\n"
      "  altairsim> DEPOSIT 0 3E 05 06 0A 80 76  ; MVI A,5 / MVI B,0A / ADD B / HLT\n"
      "  altairsim> EX 0\n"
+     "  0000  3E  >  00111110\n"
+     "  C0Z0M0E0I0 A=00 BC=0000 DE=0000 HL=0000 SP=0000 IE=0 PC=0000  MVI A,05\n"
      "  altairsim> S 3\n"
      "  C0Z0M0E0I0 A=05 BC=0000 DE=0000 HL=0000 SP=0000 IE=0 PC=0002  MVI B,0A\n"
      "  C0Z0M0E0I0 A=05 BC=0A00 DE=0000 HL=0000 SP=0000 IE=0 PC=0004  ADD B\n"
@@ -88,7 +91,7 @@ static const std::vector<CommandDef> kCommands = {
     // every session, and it is the one that costs nothing if you did not mean it --
     // whereas a bare `R` that resets is a machine you have to set up again. RESET
     // pays the letters: `RES`.
-    {"RUN", true, nullptr, "RUN [addr]",  // R
+    {"RUN", true, nullptr, "RUN [addr] [UNTIL \"text\"] [TIMEOUT=<seconds>]",  // R
      "Start the machine. `RUN <addr>` is EXAMINE + RUN -- it loads the PC first,\n"
      "exactly as you would on the panel.\n"
      "\n"
@@ -120,8 +123,26 @@ static const std::vector<CommandDef> kCommands = {
      "nothing can end. It continues a HLT that waits for an interrupt (EI, then HLT),\n"
      "and the interrupt ends the halt.\n"
      "\n"
-     "  RUN F800  ; boot the monitor PROM\n"
-     "  RUN       ; carry on from wherever the PC is"},
+     "UNTIL \"text\" stops the run when the guest prints the text and then waits for\n"
+     "a key. The guest must do both. A CP/M SUBMIT job prints A> before each of its\n"
+     "lines, but it does not wait for a key there. UNTIL \"A>\" thus stops at the\n"
+     "A> after the last line. The text can use the escapes of TYPE, such as \\r.\n"
+     "UNTIL watches the console, so a unit must hold the console.\n"
+     "\n"
+     "TIMEOUT=<seconds> stops the run after that many seconds of real time. The\n"
+     "number is decimal. A timeout is a failure, so QUIT then exits with status 1.\n"
+     "Without UNTIL, a run from a pipe stops when its input ends. With UNTIL, it\n"
+     "continues until the text, the timeout, or another stop.\n"
+     "\n"
+     "A machine file can run a CP/M job with these. In a TOML \"...\" string the\n"
+     "backslash doubles:\n"
+     "\n"
+     "  startup = [\"RUN FF00 UNTIL \\\"A>\\\"\", \"TYPE \\\"SUBMIT JOB\\\\r\\\"\",\n"
+     "             \"RUN UNTIL \\\"A>\\\" TIMEOUT=600\", \"QUIT\"]\n"
+     "\n"
+     "  RUN F800             ; boot the monitor PROM\n"
+     "  RUN                  ; carry on from wherever the PC is\n"
+     "  RUN FF00 UNTIL \"A>\"  ; boot CP/M and stop at its prompt"},
     {"HISTORY", true, nullptr, "HISTORY [BUS|CPU] [n]",
      "The last n INSTRUCTIONS the machine ran, oldest first -- a flight recorder that\n"
      "is always running while the machine runs, so it already holds the run-up to a\n"
@@ -186,7 +207,7 @@ static const std::vector<CommandDef> kCommands = {
      "  MOUNT dsk0:drive1 new.dsk CREATE      ; a blank disk to FORMAT from the guest\n"
      "  MOUNT fd0:drive1 new.dsk CREATE media=8ds ; a blank 8\" two-sided disk\n"
      "  MOUNT dsk0:drive1 tnfs://fileserver/cpm/games.dsk ; an image on a TNFS server\n"
-     "  MOUNT mem0:rom0 roms/monitor.bin\n"
+     "  MOUNT prom0:rom0 roms/monitor.bin\n"
      "  MOUNT ACR tape.bin                    ; the one cassette, its one tape: acr0:tape\n"
      "  MOUNT ACR new.wav CREATE mode=record  ; a blank tape, in and recording\n"
      "  MOUNT sol0:tape1 TRK80.WAV extract    ; mount a WAV and split it into .TAP files\n"
@@ -215,10 +236,11 @@ static const std::vector<CommandDef> kCommands = {
      "is written with a leading zero (0A is ten, A is the accumulator). == != < > <= >=\n"
      "compare; && || combine; & | mask.\n"
      "\n"
-     "IF works on EVERY kind. On a plain BREAK <addr> it is the PC-arrival state. On a\n"
-     "MEM or IO breakpoint it is judged at the instruction BOUNDARY, against the state\n"
-     "the instruction began with -- its inputs -- so a conditional cycle breakpoint\n"
-     "stops just AFTER the access, where an unconditional one stops just before it.\n"
+     "IF works on every kind but TAPE STOP. On a plain BREAK <addr> it is the\n"
+     "PC-arrival state. On a MEM or IO breakpoint it is judged at the instruction\n"
+     "BOUNDARY, against the state the instruction began with -- its inputs -- so a\n"
+     "conditional cycle breakpoint stops just AFTER the access, where an unconditional\n"
+     "one stops just before it.\n"
      "\n"
      "BREAK IO R also takes LOADS <expr>: like IF, but judged AFTER the IN retires, so\n"
      "it sees the byte the port just delivered. IF gates on the inputs; LOADS on the\n"
@@ -291,14 +313,17 @@ static const std::vector<CommandDef> kCommands = {
      "                  memory, and it is a separate file for a reason.\n"
      "  the registers   PC included, so a LOADed machine has not started.\n"
      "  breakpoints     nor tracepoints, nor where TRACE was pointed.\n"
-     "  CONSOLE         stop and the transforms are the console's, not a board's in\n"
-     "                  the backplane. They survive CONFIG LOAD untouched.\n"
+     "  CONSOLE         stop, base, history and log belong to the person at the\n"
+     "                  keyboard. LOAD keeps them, unless the file names them.\n"
      "A SAVE IS A READ: it asks every property for its value and writes to nothing.\n"
      "\n"
      "LOAD IS THE WHOLE MACHINE, so it REPLACES the one you have: the boards you had\n"
      "are out of the backplane, the new ones are in, and it is powered up and running\n"
      "its startup list -- a file whose startup says RUN comes up running. Naming that\n"
      "same file on the command line does the identical thing; there is one road.\n"
+     "\n"
+     "THE FILE ALSO SETS THE HOST. SAVE writes [display], [terminal] and the transforms\n"
+     "of [console]. LOAD sets these keys to their defaults, then applies the file.\n"
      "\n"
      "AND IT IS ALL OR NOTHING. The machine is built off to one side first, so a file\n"
      "that will not load -- a key that does not parse, a disk image that is not there\n"
@@ -325,6 +350,10 @@ static const std::vector<CommandDef> kCommands = {
      "the same file at startup and exits with its status. FILE is named from where you\n"
      "launched, and the paths in it are relative to it, as in a DO file.\n"
      "\n"
+     "A LINE THAT FAILS DOES NOT STOP A DO FILE. The lines after it run, as in a\n"
+     "machine's startup list. `-x` and `-s` stop at the first line that fails. A DO\n"
+     "given as an `-x` line fails if any of its lines failed, so `-x` stops after it.\n"
+     "\n"
      "It is a LINE RUNNER, not SIMH's scripting language: no arguments, no IF or GOTO.\n"
      "For conditional or interactive automation, drive a live guest over --mcp.\n"
      "\n"
@@ -344,7 +373,7 @@ static const std::vector<CommandDef> kCommands = {
      "built-in's startup: like `base =`, it gives you the HARDWARE, and the lines after it\n"
      "do the MOUNTing and RUNning. For a machine from a FILE, use CONFIG LOAD.\n"
      "\n"
-     "  MACHINE default  ; the 56K CP/M Altair, DBL PROM at FF00\n"
+     "  MACHINE default  ; the 64K CP/M Altair, DBL PROM at FF00\n"
      "  MACHINE none     ; an empty backplane: BOARDS ADD 8080 cpu0, ..., POWER, RUN 0"},
 
     // ---- everything else, ranked by how often you type it ----
@@ -380,9 +409,11 @@ static const std::vector<CommandDef> kCommands = {
      "  SET BUS UNCLAIMED=WARN     ; warn on a cycle no board answered\n"
      "                             ; (also CONTENTION=WARN|ERROR|SILENT, UNCLAIMED=WARN|HALT|SILENT)"},
     {"SHOW", true, nullptr,
-     "SHOW <id>|BOARDS|BOARD <type> [UNITS]|MACHINES|MACHINE [<name>]|BUS [MAP|IO|IRQ|CONTENTION]|"
+     "SHOW <id>[:<unit>]|BOARDS|BOARD <type> [UNITS]|MACHINES|MACHINE [<name>]|BUS [MAP|IO|IRQ|CONTENTION]|"
      "ROMS|MOUNTS|PATHS|CONSOLE|DISPLAY|TERMINAL|JOYSTICKS|SERIAL|DEBUG|SYMBOLS|CLOCK|VERSION",
      "  SHOW mem0           ; regions and properties\n"
+     "  SHOW sio0:b         ; one unit: what it holds, its properties, and for a serial\n"
+     "                      ; unit the bytes waiting for the guest (rx) and the host (tx)\n"
      "  SHOW BOARDS         ; the board types you can add\n"
      "  SHOW BOARD sol      ; one type's description and properties (add UNITS for just those)\n"
      "  SHOW MACHINES       ; the built-in machines you can boot\n"
@@ -404,7 +435,7 @@ static const std::vector<CommandDef> kCommands = {
      "  SHOW CLOCK          ; emulated time: T-states since POWER, and what they are in seconds\n"
      "  SHOW ROMS           ; the ROM images built into this binary, and where each came from\n"
      "  SHOW VERSION        ; which build this is, and the commit it was built from"},
-    {"DEPOSIT", true, nullptr, "DEPOSIT <byte> | DEPOSIT NEXT <bytes...> | DEPOSIT <addr> <bytes...>",  // DE
+    {"DEPOSIT", true, nullptr, "DEPOSIT <byte> [ROM] | DEPOSIT NEXT <bytes...> [ROM] | DEPOSIT <addr> <bytes...> [ROM]",  // DE
      "The front-panel switches DEPOSIT and DEPOSIT NEXT. The PC is the address, as\n"
      "on the panel:\n"
      "\n"
@@ -418,8 +449,9 @@ static const std::vector<CommandDef> kCommands = {
      "RUN <addr>, or EX <addr> and then RUN.\n"
      "\n"
      "Each write is a REAL bus write. If no board decodes the address, the byte is\n"
-     "gone, and DEPOSIT says so. A byte is 00-FF. A larger value is an error, and\n"
-     "DEPOSIT writes nothing.\n"
+     "gone, and DEPOSIT says so. With ROM, DEPOSIT burns the bytes into the ROM at\n"
+     "that address instead. A byte is 00-FF. A larger value is an error, and DEPOSIT\n"
+     "writes nothing.\n"
      "\n"
      "DEPOSIT needs a CPU, as the panel does. On a machine with no CPU, use EDIT,\n"
      "FILL or LOAD. While the processor is halted, DEPOSIT does nothing. RESET ends\n"
@@ -436,8 +468,8 @@ static const std::vector<CommandDef> kCommands = {
      "jams the address into the PROGRAM COUNTER, just like the panel switch, so\n"
      "`EX <addr>` also shows the register line and the disassembled instruction the\n"
      "PC now points at -- what the next STEP will execute. Bare EXAMINE is the\n"
-     "panel's EXAMINE NEXT -- it steps one byte, quietly. Its cursor is its own; a\n"
-     "DUMP does not move it.\n"
+     "panel's EXAMINE NEXT -- it adds 1 to the PC and shows the byte there, without\n"
+     "the register line. A DUMP does not move the PC.\n"
      "\n"
      "  altairsim> EX 100\n"
      "  0100  C3  .  11000011\n"
@@ -506,30 +538,56 @@ static const std::vector<CommandDef> kCommands = {
      "  LOAD prog.hex AT 100          ; relocate: first record goes to 0100\n"
      "  LOAD odd.txt AT 0 FORMAT=HEX  ; it IS hex, whatever it is called\n"
      "  LOAD mon.txt FORMAT=SREC      ; read it as Motorola S-records"},
-    {"SAVE", true, nullptr, "SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL|PRN]",
+    {"SAVE", true, nullptr, "SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL|PRN|ASM] [ENTRY=<addr>,...] [CPU=8080]",
      "Memory to a file, through the bus -- so what you get is what the CPU would\n"
      "read, ROM included. The range is what to save; a byte nobody drives reads FF.\n"
      "\n"
      "THE NAME DECIDES THE FORMAT, and this is the other half of LOAD's rule rather\n"
      "than the same one: LOAD can open the file and see what it IS, and SAVE cannot\n"
      "-- the file does not exist yet. So a name ending .HEX writes Intel HEX, .OCT an\n"
-     "octal listing, .PRN (or .LST) a disassembly listing, and anything else a flat\n"
-     "binary. FORMAT= says it outright when the name would guess wrong, and wins.\n"
+     "octal listing, .PRN (or .LST) a disassembly listing, .ASM 8080 source, and\n"
+     "anything else a flat binary. FORMAT= says it outright when the name would guess\n"
+     "wrong, and wins.\n"
      "\n"
      "OCTAL and PRN are LISTINGS, not load formats: OCTAL is split-octal addresses\n"
      "and octal bytes, the way the MITS manuals and front panel showed memory; PRN\n"
      "is the DISASM listing -- address, object bytes, mnemonic and any SYMBOLS labels\n"
-     "-- written to a file for reading and marking up. Both follow the console base.\n"
+     "-- written to a file for reading and marking up. OCTAL is always in octal.\n"
+     "PRN uses the console base, so a console in hex gives a listing in hex.\n"
      "LOAD does not read either back: BIN and HEX round-trip, OCTAL and PRN do not.\n"
      "\n"
-     "  SAVE out.hex 0-FFF             ; Intel HEX, by its name\n"
-     "  SAVE out.bin F800-FFFF         ; a flat binary, by its name\n"
-     "  SAVE out.oct 100-1FF           ; an octal listing, by its name\n"
-     "  SAVE out.prn 100-1FF           ; a disassembly listing, by its name\n"
-     "  SAVE out.dat 0-FFF FORMAT=HEX  ; hex, though it is not called .hex"},
-    {"FILL", true, nullptr, "FILL <range> <byte>",
-     "  FILL 0-3FF 00"},
+     "ASM is source that Digital Research ASM assembles to the same bytes. SAVE\n"
+     "follows the jumps and calls from the ENTRY= addresses, or from the start of the\n"
+     "range. It writes the bytes that it reaches as instructions, and all other bytes\n"
+     "as DB. It then prints the DB ranges, and each PCHL, which it cannot follow. If a\n"
+     "DB range is code, add its address to ENTRY= and save again.\n"
+     "\n"
+     "The source is for the 8080 only. With another CPU, or no CPU, add CPU=8080.\n"
+     "SYMBOLS names become labels. An LXI operand is always a number, because it can\n"
+     "be an address or a count.\n"
+     "\n"
+     "To keep new names, put them in the .ASM file, assemble it, SYMBOLS LOAD the .PRN\n"
+     "from ASM, and SAVE again. SAVE writes a new file: your comments are not in it.\n"
+     "\n"
+     "  SAVE out.hex 0-FFF                  ; Intel HEX, by its name\n"
+     "  SAVE out.bin F800-FFFF              ; a flat binary, by its name\n"
+     "  SAVE out.oct 100-1FF                ; an octal listing, by its name\n"
+     "  SAVE out.prn 100-1FF                ; a disassembly listing, by its name\n"
+     "  SAVE out.asm 100-1FF ENTRY=100,180  ; 8080 source, by its name\n"
+     "  SAVE out.dat 0-FFF FORMAT=HEX       ; hex, though it is not called .hex"},
+    {"FILL", true, nullptr, "FILL <range> <byte> [ROM]",
+     "Write <byte> to each address in <range>. FILL writes through the bus, so an\n"
+     "address in ROM does not change. With ROM, FILL burns the byte into ROM, as\n"
+     "MOVE, EDIT and DEPOSIT do. The byte must be 00-FF.\n"
+     "\n"
+     "  FILL 0-3FF 00         ; clear the first 1K\n"
+     "  FILL FF00-FFFF FF ROM ; burn FF into the ROM at FF00"},
     {"SEARCH", true, nullptr, "SEARCH <range> <bytes...>|\"str\"",  // SEA
+     "Find each place in <range> where the pattern starts. The pattern is one or more\n"
+     "bytes (00-FF), or a quoted string, or both. SEARCH prints the address of each\n"
+     "match, then the number of matches. A match must end inside the range. SEARCH\n"
+     "changes nothing.\n"
+     "\n"
      "  SEA 0-FFFF C3\n"
      "  SEA 0-FFFF \"CP/M\""},
     // Memory-to-memory only. A `COMPARE <range> <file>` form was advertised here for a
@@ -538,8 +596,9 @@ static const std::vector<CommandDef> kCommands = {
     // than no help: it sends you looking for the typo in your own command.
     {"COMPARE", true, nullptr, "COMPARE <range> <addr>",  // COM
      "Byte for byte, a <range> against the SAME LENGTH starting at <addr> -- memory to\n"
-     "memory, both in the machine's address space. Every mismatch prints both\n"
-     "addresses and their bytes; then a total. It changes nothing and runs no cycle.\n"
+     "memory, both in the machine's address space. The first 32 mismatches print both\n"
+     "addresses and their bytes; then the total of all of them. COMPARE writes nothing.\n"
+     "It reads through the bus, as DUMP does.\n"
      "\n"
      "  COMPARE 0-FF 200        ; page 0 against page 2\n"
      "  COMPARE FF00-FFFF E000  ; the boot PROM against a copy up at E000"},
@@ -585,13 +644,18 @@ static const std::vector<CommandDef> kCommands = {
      "  SET REG A=3F\n"
      "  SET REG PC=FF00\n"
      "  SET REG IX=8000  ; Z80 only"},
-    {"REGION", true, nullptr, "REGION ADD <id> type=ram|rom at=<addr> [size=|mount=]",  // REGI
+    {"REGION", true, nullptr, "REGION ADD <id> type=ram|rom at=<addr> [<key>=<value>...]",  // REGI
      "A region is a POPULATED part of a board. What is not covered by one is an\n"
      "empty socket: it decodes nothing and floats to FF. `at` is an address, so it\n"
      "is hex; `size` is a size, so it is decimal, and K/M work.\n"
      "\n"
      "  REGI ADD mem0 type=ram at=0 size=48K\n"
-     "  REGI ADD mem0 type=rom at=FF00 mount=builtin:dbl"},
+     "  REGI ADD mem0 type=rom at=FF00 mount=builtin:dbl\n"
+     "\n"
+     "REGION ADD takes these keys. A [[board.region]] table in a machine file\n"
+     "takes the same keys.\n"
+     "\n"
+     "{region-keys}"},
     {"DISASM", true, nullptr, "DISASM [<addr>|<range>] [n] [CPU=8080]",  // DI
      "It needs an INSTRUCTION SET, not a CPU -- so it works on an empty backplane.\n"
      "You normally never type CPU=: the active core says what it speaks, and DISASM\n"
@@ -619,14 +683,18 @@ static const std::vector<CommandDef> kCommands = {
      "  .PRN / .LST   an assembler LISTING -- CP/M ASM, Microsoft M80, DR MAC. It marks\n"
      "                an EQU, so a constant is told apart from a program label.\n"
      "  .SYM          the CP/M symbol file DR MAC/RMAC write and SID reads. A flat list\n"
-     "                of name=value, no label/constant distinction. (L80 writes no .SYM.)\n"
+     "                of name=value, no label/constant distinction. DR LINK writes\n"
+     "                one too, and so does L80 with /N/Y: global names only.\n"
      "\n"
      "ADDRESSES MUST BE ABSOLUTE. A relocatable M80 listing is refused, by the line --\n"
-     "link it and load the .SYM, or assemble to an absolute origin.\n"
+     "link it and load the .SYM, or assemble to an absolute origin. The .PRN and .SYM\n"
+     "from RMAC have addresses from before the link, but nothing marks them, so they are\n"
+     "NOT refused. Load the .SYM that the linker writes.\n"
      "\n"
      "LOAD merges (the newest of a clashing name wins, and it says how many); REPLACE\n"
-     "clears first; CLEAR empties the table. A file named in a machine's startup is\n"
-     "reloaded on CONFIG LOAD and round-trips through CONFIG SAVE.\n"
+     "clears first, unless the file is refused; CLEAR empties the table. A file named\n"
+     "in a machine's startup is reloaded on CONFIG LOAD and round-trips through\n"
+     "CONFIG SAVE.\n"
      "\n"
      "  SYMBOLS LOAD prog.SYM\n"
      "  SYMBOLS LOAD roms/ALTMON/ALTMON.PRN\n"
@@ -661,6 +729,33 @@ static const std::vector<CommandDef> kCommands = {
      "with no chip in the socket.\n"
      "\n"
      "  U dsk0:drive0"},
+    // FAULT, for a bad sector (#966). FA: FILL already answers to F and FI.
+    {"FAULT", true, nullptr,
+     "FAULT [<id>:<u> [LIST | ADD <t>/<h>/<s> <kind> [count=N] | CLEAR <t>/<h>/<s> [<kind>] | CLEAR ALL]]",  // FA
+     "Makes a sector of a mounted disk bad. Use it to test the retry code of a guest.\n"
+     "The disk image does not change. The faults are in the drive, and UNMOUNT removes\n"
+     "them.\n"
+     "\n"
+     "<t>/<h>/<s> is the track, the head and the sector. The sector is the number that\n"
+     "the guest asks for. Use * for all tracks, heads or sectors.\n"
+     "<kind> is one of these:\n"
+     "  data     The data field has a CRC error. The guest still gets the data.\n"
+     "  id       The ID field has a CRC error. The controller does not find the sector.\n"
+     "  missing  The sector has no ID field. The controller does not find the sector.\n"
+     "  write    The drive does not write the sector. The controller reports a fault.\n"
+     "With no count, the sector fails each time. With count=N, the sector fails N\n"
+     "times. After that, the sector is good.\n"
+     "\n"
+     "FAULT with no unit lists the faults of all the drives. HITS is the number of\n"
+     "times that a fault occurred. LEFT is the number of failures before the sector is\n"
+     "good. SET <id> DEBUG=fault writes a line each time that a fault occurs.\n"
+     "\n"
+     "  FAULT fdc0:drive0 ADD 2/0/1 data count=2  ; two CRC errors, then good\n"
+     "  FAULT fdc0:drive0 ADD 5/*/* id            ; all of track 5, each time\n"
+     "  FAULT fdc0:drive0                         ; the faults of one drive\n"
+     "  FAULT fdc0:drive0 CLEAR 2/0/1\n"
+     "  FAULT fdc0:drive0 CLEAR ALL\n"
+     "  SET fdc0 DEBUG=fault                      ; a line for each fault"},
     {"DISCONNECT", true, nullptr, "DISCONNECT <id>:<u>",  // DISC
      "A shortcut for CONNECT <id>:<u> null.\n"
      "\n"
@@ -674,10 +769,11 @@ static const std::vector<CommandDef> kCommands = {
     // CPU because you asked to look at a setting is a trap.
     {"CONSOLE", true, nullptr, "CONSOLE [<k>=<v>...]",  // CONS
      "A shortcut for SET CONSOLE. CONSOLE k=v is SET CONSOLE k=v, and CONSOLE alone\n"
-     "is SHOW CONSOLE. The help for SET CONSOLE follows.\n"
+     "is SHOW CONSOLE. CONSOLE takes more than one setting. SET CONSOLE takes one.\n"
+     "The help for SET CONSOLE follows.\n"
      "\n"
      "  CONSOLE                        ; the settings, and which board unit holds the console\n"
-     "  CONSOLE upper=on strip7out=on  ; the same as SET CONSOLE upper=on strip7out=on\n"
+     "  CONSOLE upper=on strip7out=on  ; two settings in one command\n"
      "\n"
      "{topic:SET CONSOLE}"},
     // `{endpoints}` is expanded by the HELP printer from endpointHelp(), which is the
@@ -852,8 +948,8 @@ static const std::vector<CommandDef> kCommands = {
      "This is how a machine file starts a program the monitor cannot reach. `startup`\n"
      "runs MONITOR commands; `XE TRK80` is input to SOLOS, a program INSIDE the machine.\n"
      "Put TYPE before the RUN that starts the guest and the guest reads it at its first\n"
-     "prompt -- in a TOML the backslash doubles (\\\\r), because the config parser keeps\n"
-     "one for the command:\n"
+     "prompt -- in a TOML \"...\" string the backslash doubles (\\\\r), because the\n"
+     "config parser keeps one for the command:\n"
      "\n"
      "  startup = [\"MOUNT sol0:tape1 \\\"TRK80.WAV\\\"\", \"TYPE \\\"XE TRK80\\\\r\\\"\", \"RUN C000\"]\n"
      "  TYPE \"XE TRK80\\r\"  ; type it now, at a running guest\n"
@@ -888,6 +984,16 @@ static const std::vector<CommandDef> kCommands = {
      "read is dropped, with any TYPE that waited behind it, and the count is shown.\n"
      "\n"
      "  NOPASTE"},
+    // Low in the table on purpose: DISASM keeps DIS, DISCONNECT keeps DISC, and DISPLAY
+    // starts at DISP.
+    {"DISPLAY", true, nullptr, "DISPLAY CLOSE",  // DISP (DISASM has DIS)
+     "Close every video window now. The guest does not stop or change. The windows\n"
+     "stay shut until the guest runs again (RUN, or run, start or step under --mcp),\n"
+     "even if a board draws. While the guest is stopped, and always under --mcp, a\n"
+     "window's close box does the same for that one window. Picture settings are\n"
+     "SET DISPLAY, not this.\n"
+     "\n"
+     "  DISPLAY CLOSE"},
     {"HELP", true, nullptr, "HELP [<command>]",  // HE (HISTORY has H)
      "Bare HELP lists the commands and nothing else -- the whole set on a few\n"
      "lines, which is what you want when you are hunting for the name. HELP with a\n"
@@ -913,7 +1019,7 @@ const std::vector<CommandDef>& commands() { return kCommands; }
 // the primary spelling of the console settings (SET is the one settings grammar, and
 // --set takes SET's text), so the text is here and CONSOLE's help pulls it in.
 static const std::vector<HelpTopic> kHelpTopics = {
-    {"SET", "CONSOLE", "SET CONSOLE <k>=<v>...",
+    {"SET", "CONSOLE", "SET CONSOLE <k>=<v>",
      "The console is the window you started altairsim in. These settings shape how\n"
      "bytes cross it. SHOW CONSOLE lists them with their values, and which board unit\n"
      "holds the console. CONSOLE is a shortcut for both.\n"
@@ -943,7 +1049,8 @@ static const std::vector<HelpTopic> kHelpTopics = {
      "disable it -- and that is why it must not be a key the guest needs.\n"
      "\n"
      "  SET CONSOLE stop=1D                ; make it ^]  (hex: it is a byte on the wire; attn= also works)\n"
-     "  SET CONSOLE upper=on strip7out=on  ; two at once, the classic MITS BASIC pair\n"
+     "  SET CONSOLE upper=on               ; fold typed input to uppercase\n"
+     "  SET CONSOLE strip7out=on           ; with upper=on, the classic MITS BASIC pair\n"
      "  SET CONSOLE DEBUG=dbg.log          ; the diagnostic channels print to dbg.log\n"
      "\n"
      "This does NOT choose which board is the console -- CONNECT does that\n"
@@ -966,11 +1073,62 @@ const HelpTopic* findHelpTopic(const std::string& verb, const std::string& typed
     return nullptr;
 }
 
-std::string expandHelp(const std::string& detail, const std::string& endpoints) {
+// The keys, one entry each: the name and its legal values on one line, the key's help
+// wrapped under it. The legal text is the one SHOW prints for a property -- choices, a range
+// in the key's own radix, true|false, or a Str's own grammar.
+std::string keyListHelp(const std::vector<Property>& keys) {
+    size_t wKey = 0;
+    for (const auto& k : keys) wKey = std::max(wKey, k.name.size());
+    const size_t indent = 2 + wKey + 2;
+    const size_t width  = 76;  // HELP indents every line by two more
+
+    std::string out;
+    for (const auto& k : keys) {
+        std::string legal;
+        if (k.kind == Kind::Enum) {
+            for (const auto& c : k.choices) legal += (legal.empty() ? "" : "|") + c;
+        } else if (k.kind == Kind::Int && !(k.min == 0 && k.max == 0)) {
+            legal = Value::ofInt(k.min).text(k.radix) + ".." + Value::ofInt(k.max).text(k.radix);
+        } else if (k.kind == Kind::Bool) {
+            legal = "true|false";
+        }
+        if (legal.empty() && !k.values.empty()) legal = k.values;
+
+        std::string line = "  " + k.name + std::string(wKey - k.name.size() + 2, ' ') + legal;
+        while (!line.empty() && line.back() == ' ') line.pop_back();
+        out += line + "\n";
+
+        // The help, word-wrapped under the legal column.
+        std::string cur;
+        size_t      pos = 0;
+        while (pos < k.help.size()) {
+            size_t sp = k.help.find(' ', pos);
+            if (sp == std::string::npos) sp = k.help.size();
+            std::string word = k.help.substr(pos, sp - pos);
+            pos              = sp + 1;
+            if (word.empty()) continue;
+            if (!cur.empty() && indent + cur.size() + 1 + word.size() > width) {
+                out += std::string(indent, ' ') + cur + "\n";
+                cur.clear();
+            }
+            cur += (cur.empty() ? "" : " ") + word;
+        }
+        if (!cur.empty()) out += std::string(indent, ' ') + cur + "\n";
+    }
+    if (!out.empty()) out.pop_back();  // the help text supplies the line end after the token
+    return out;
+}
+
+static void replaceToken(std::string& d, const std::string& token, const std::string& with) {
+    for (size_t at = d.find(token); at != std::string::npos; at = d.find(token, at + with.size()))
+        d.replace(at, token.size(), with);
+}
+
+std::string expandHelp(const std::string& detail, const std::string& endpoints,
+                       const std::string& regionKeys) {
     std::string d = detail;
-    const std::string ep = "{endpoints}";
-    for (size_t at = d.find(ep); at != std::string::npos; at = d.find(ep, at + endpoints.size()))
-        d.replace(at, ep.size(), endpoints);
+    replaceToken(d, "{endpoints}", endpoints);
+    replaceToken(d, "{region-keys}", regionKeys);
 
     // {topic:VERB WORD}. A name that matches no topic is left as written, so a typo
     // shows in the output (and in the reference) instead of vanishing.

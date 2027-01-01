@@ -51,6 +51,12 @@ public:
     // for and why it is on Board and no longer on the memory card.
     virtual bool readOnlyForced() const { return false; }
 
+    // IS size() ONLY THE LENGTH OF THE FILE? True when nothing DECLARED the size. A floppy
+    // controller does not care: it finds the format from the length. A flash card's image can
+    // be shorter than the card, so for a card the length says nothing about the real size, and
+    // a card board must refuse such a medium (requireCardGeometry, host/cardimg.h).
+    virtual bool sizeIsFileLength() const { return false; }
+
     // Both are all-or-nothing: a partial read is a failure, not a short count.
     // A sector is a unit; half of one is not a smaller sector, it is a bad disk.
     virtual bool readAt(uint64_t off, uint8_t* buf, size_t n) = 0;
@@ -70,15 +76,15 @@ public:
     // SHRINK (or grow) THE MEDIUM. False if this medium cannot -- which is the
     // default, and the honest answer for anything fixed.
     //
-    // Only a TAPE needs it, and only one that re-encodes itself: recording four
-    // hundred bytes over a tape that held four thousand rewrites the file SHORTER,
-    // and without a truncate the tail of the old recording survives past the end and
-    // the next mount decodes it back as trailing garbage. writeAt() may extend a
-    // medium but has no way to end one.
+    // A TAPE that re-encodes itself needs it: recording four hundred bytes over a tape
+    // that held four thousand rewrites the file SHORTER, and without a truncate the tail
+    // of the old recording survives past the end and the next mount decodes it back as
+    // trailing garbage. writeAt() may extend a medium but has no way to end one.
     //
-    // A DISK NEVER CALLS THIS, and could not use it if it did: a platter is a fixed
-    // geometry, and DiskImage bounds every access against it before the medium is
-    // ever reached (disk.h).
+    // A SOFT-SECTOR DISK needs it when the guest's Write Track changes a track's size:
+    // DiskImage moves the bytes after the track and resizes the medium to match, because
+    // the next mount reads the layout from the size (disk.h, setTrackFormat). Every
+    // other disk access is bounded by the geometry and never reaches this.
     virtual bool resize(uint64_t) { return false; }
 
     // THE TRANSPORT STOPPED -- finish the medium, and say whether it worked.
@@ -181,6 +187,7 @@ public:
     uint64_t size() const override { return bytes_.size(); }
     bool     readOnly() const override { return readOnly_; }
     bool     readOnlyForced() const override { return forced_; }
+    bool     sizeIsFileLength() const override { return true; }
     bool     readAt(uint64_t off, uint8_t* buf, size_t n) override;
     bool     writeAt(uint64_t off, const uint8_t* buf, size_t n) override;
     bool     resize(uint64_t n) override;

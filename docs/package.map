@@ -67,20 +67,21 @@ DIR  examples/debugger   <=  examples/debugger
 DIR  examples/ai-mcp     <=  examples/ai-mcp
 
 # NOT AN EXAMPLE, and the one DIR here not under examples/. hostbridge/ is the SOURCE of the
-# file-transfer utilities the file-transfer chapter sends across the host bridge -- R/W/HDIR as
-# 8080 source, the assembled .HEX, and the .COM. It ships because a package holder moving files
-# in and out should not have to clone the repository to get them (issue #380): the disk in
+# host bridge utilities -- R/W/HDIR, which the file-transfer chapter uses, and SIMCLK, which sets
+# the crystal -- as 8080 source, the assembled .HEX, and the .COM. It ships because a package
+# holder moving files in and out should not have to clone the repository to get them (issue
+# #380): the disk in
 # examples/cpm already carries the .COM, but the loose source and .HEX -- what you paste into a
 # fresh disk to bootstrap the utilities onto it -- lived only in the repo. A DIR, not FILEs: the
 # FILE loop runs token-substitution sed over each file and would corrupt a binary .COM; the DIR
 # copy is a plain cp -R. build-package.sh strips README.md from it, and keeps the .ASM/.PRN
 # because this DIR ships no disk or tape image (that strip is conditional on one).
 #
-# IT SHIPS AT THE ROOT, not under cpm/. A new user opening the archive reads `cpm/` as "CP/M
+# IT SHIPS AT THE ROOT, as hostbridge/. A new user opening the archive reads `cpm/` as "CP/M
 # lives here" and goes looking for the operating system; the utilities are their own thing, so
-# they get their own top-level folder. The repo path is unchanged -- cpm/hostbridge/ in the
-# tree, hostbridge/ in the zip.
-DIR  hostbridge          <=  cpm/hostbridge
+# they get their own top-level folder. In the tree they are hostbridge/cpm/, beside
+# hostbridge/exec/ (the Exec programs, which do not ship); in the zip, hostbridge/.
+DIR  hostbridge          <=  hostbridge/cpm
 # ALSO NOT AN EXAMPLE: the tools a package holder runs. tools/user/ is the ONE part of the
 # repository's tools/ that ships -- everything else there builds the documents, the package and
 # the media, and is no use to someone holding a release. Keeping the shipped tools in their own
@@ -159,6 +160,8 @@ FILE  cheatsheet.md        <=  docs/manual/ref/cheatsheet.md
 FILE  LICENSE              <=  LICENSE
 FILE  LICENSE-SDL3         <=  LICENSE-SDL3
 FILE  LICENSE-MAME-HD63484 <=  LICENSE-MAME-HD63484
+FILE  LICENSE-MAME-VOTRAX  <=  LICENSE-MAME-VOTRAX
+FILE  LICENSE-FUJINET      <=  LICENSE-FUJINET
 
 # The cheatsheet ALSO ships as a rendered PDF, altairsim-cheatsheet.pdf -- the same content a
 # person can open in a file manager. It is NOT a FILE line: like altairsim-manual.pdf and
@@ -175,6 +178,14 @@ FILE  LICENSE-MAME-HD63484 <=  LICENSE-MAME-HD63484
 # LICENSE-MAME-HD63484 is the BSD-3-Clause notice MAME's hd63484.cpp carries. The ACRTC
 # model in src/chips/hd63484.cpp took that file's structure (docs/sources.md records the
 # terms), and BSD-3 asks that the notice travel with any redistribution -- so it ships.
+#
+# LICENSE-MAME-VOTRAX is the same notice from MAME's votrax.cpp. The SC-01-A model in
+# src/chips/votrax-sc01.cpp read that file for die facts and copied no code, and its ROM table
+# is the decap image MAME distributes (docs/sources.md) -- so it ships too.
+#
+# LICENSE-FUJINET is the GPL-3.0, for the three FujiNet programs that are embedded in the binary
+# (roms/FUJI-*). It names the commits and gives the addresses of their source, which GPL-3.0
+# asks of whoever passes on the compiled form.
 
 # ---------------------------------------------------------------------------
 # TOKENS -- a machine/media reference, no longer written into prose.

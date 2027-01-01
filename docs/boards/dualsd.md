@@ -1,7 +1,8 @@
 # Dual SD — S100Computers microSD card controller
 
 **Status:** done (2026-08-16). Boots **CP/M 3** (non-banked) to `A>` off a microSD card image,
-through the V2 Z80 CPU board's MASTER monitor. `altairsim dualsd`.
+through the V2 Z80 CPU board's MASTER monitor. The *User Manual* shows the machine file, and
+`tests/acceptance/machines/dualsd.toml` is the copy that the test boots.
 
 ## The real hardware
 
@@ -78,7 +79,8 @@ See `reference/dual-sd-card.md` for the complete command tables and firmware fra
   `openMedia(resolvePath(mount), ro, err)` — a **directory card** (`src/host/cardimg.{h,cpp}`):
   a raw `.img` plus a sibling `.geo` sidecar that declares the full card's `sector_size` and
   `sectors`. The board addresses the medium **directly by byte offset** (`readAt/writeAt(lba·512,…)`),
-  never wrapping it in `DiskImage` — the card owns its own geometry.
+  never wrapping it in `DiskImage` — the card owns its own geometry. `mount()` refuses a medium
+  with no declared size (`requireCardGeometry`), because an image can be shorter than its card.
 - **Does not master the bus; no interrupts** — programmed I/O only, as the firmware is.
 - `sync()` after each WRITE (per-sector durability, like the other controllers).
 - `properties()`: `port` (radix 16, default `80`), `drives` (default 2). Drives are a
@@ -106,7 +108,7 @@ See `reference/dual-sd-card.md` for the complete command tables and firmware fra
 - **The report/utility commands (`90`–`97`) are modeled only as far as the boot needs.** FWVER,
   TYPE, CAP, CID, CSD, DISP and ECHO return plausible fixed answers; no period boot path reads a
   real card's CID/CSD, so nothing exercises them for real.
-- **A bootable card cannot be blank-created.** `MOUNT … CREATE` authors a blank *data* card (an
+- **A bootable card cannot be blank-created.** `MOUNT … CREATE format=dualsd` authors a blank *data* card (an
   empty `.img` + its `.geo`); the CP/M 3 system tracks come only from a real image written by
   `WR_BOOT.COM` on hardware. This is the same limitation the hard-sector and iCOM cards carry.
 - **The banked CP/M 3 build is not exercised.** We ship and test the non-banked SD image; the

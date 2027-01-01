@@ -67,6 +67,7 @@ SdlDisplay::~SdlDisplay() {
 // whenever a Window's renderer is null, so the next frame the board draws opens a fresh window.
 // SDL itself is not torn down (inited_ stays true), so a rebuild needs no re-init.
 void SdlDisplay::destroyWindow(Window& win) {
+    if (win.window) drainTicks_ = kDrainTicks;  // the event loop must turn to take it away
     if (win.texture)  { SDL_DestroyTexture(win.texture);   win.texture  = nullptr; }
     if (win.renderer) { SDL_DestroyRenderer(win.renderer); win.renderer = nullptr; }
     if (win.window)   { SDL_DestroyWindow(win.window);     win.window   = nullptr; }
@@ -74,18 +75,52 @@ void SdlDisplay::destroyWindow(Window& win) {
     win.pendingClose = false;
 }
 
-// Tear down only the windows the operator clicked shut at a stopped prompt (host/display.h),
-// and drop them from the map so their Owner starts fresh if that board draws again. A machine
-// with two video boards keeps the other picture up. Cheap and reversible: the next frame a
-// board draws re-opens its window with no SDL re-init.
+// Whether any board's window is up. A slot can sit in the map with no window: closed until the
+// next run (closedWhileStopped), or one whose SDL_CreateWindowAndRenderer failed. Ask the handles.
+bool SdlDisplay::hasWindow() const {
+    for (const auto& [owner, win] : windows_)
+        if (win.window) return true;
+    return false;
+}
+
+// Tear down only the windows the operator clicked shut at a stopped prompt (host/display.h).
+// A machine with two video boards keeps the other picture up. The slot stays, marked, so the
+// window stays shut while the machine is stopped: if the slot were erased, the board's next
+// frame (a terminal's cursor blink) would open the window again at once. The next run
+// re-opens it (reopenClosed). Cheap: no SDL re-init.
 void SdlDisplay::closeWindow() {
-    for (auto it = windows_.begin(); it != windows_.end();) {
-        if (it->second.pendingClose) {
-            destroyWindow(it->second);
-            it = windows_.erase(it);
-        } else {
-            ++it;
+    for (auto& [owner, win] : windows_) {
+        if (win.pendingClose) {
+            destroyWindow(win);
+            win.closedWhileStopped = true;
         }
+    }
+}
+
+// DISPLAY CLOSE: every window goes now, and each slot stays, marked, so a board that draws
+// again (a terminal's cursor blink) does not open its window before the next run
+// (reopenClosed).
+void SdlDisplay::closeUntilRun() {
+    for (auto& [owner, win] : windows_) {
+        destroyWindow(win);
+        win.closedWhileStopped = true;
+    }
+}
+
+// The guest is about to run: the windows closed at the prompt or by DISPLAY CLOSE open again
+// now, with the last frame their board drew. A board draws only when its picture changes, so
+// a guest that waits for a key (a static picture) would otherwise leave its window shut. The
+// slot kept the board's surface and palette (destroyWindow frees only the SDL objects).
+void SdlDisplay::reopenClosed() {
+    for (auto& [owner, win] : windows_) {
+        if (!win.closedWhileStopped) continue;
+        win.closedWhileStopped = false;
+        win.pendingClose       = false;  // a close request for the window that is already shut
+        if (!win.surface) continue;  // closed before its board ever drew: its next frame opens it
+        const Surface& last = *win.surface;
+        if (Surface* s = acquire(owner, win.label, last.width(), last.height(), last.format(),
+                                 win.targetWidthPx))
+            present(owner, s);
     }
 }
 
@@ -433,6 +468,8 @@ void SdlDisplay::setTitle(const std::string& name) {
 // up by ensureWindow() on one not yet open. One machine, one run state -- so all windows agree.
 void SdlDisplay::setRunning(bool running) {
     running_ = running;
+    // RUN brings back the windows closed at the prompt (closeWindow) or by DISPLAY CLOSE.
+    if (running) reopenClosed();
     for (auto& [owner, win] : windows_) applyTitle(win);
 }
 
@@ -480,6 +517,8 @@ Surface* SdlDisplay::acquire(Owner owner, const std::string& label, int w, int h
         win.label = label;
         applyTitle(win);
     }
+    win.targetWidthPx = targetWidthPx;
+    if (win.closedWhileStopped) return nullptr;  // closed until the next run (reopenClosed)
     if (!ensureWindow(win, w, h, targetWidthPx)) return nullptr;
 
     if (!win.surface || win.surface->width() != w || win.surface->height() != h ||
@@ -523,6 +562,7 @@ void SdlDisplay::pollEvents() {
     // before SDL_Init. The run loop asks every slice, including on machines that have
     // no video board at all and will never open one.
     if (!inited_) return;
+    if (drainTicks_ > 0) --drainTicks_;  // this turn takes a destroyed window off the screen
 
     // Windows whose picture must be put back after the drain (one entry each, deduped). A raw
     // Window* is stable -- the map node does not move -- and only closeWindow()/closeAllWindows()
@@ -550,6 +590,32 @@ void SdlDisplay::pollEvents() {
         return Display::keyboardToConsole();
     };
 
+    // The owner of the window an event names: which line its keys belong to (a terminal's
+    // window types on that terminal, src/main.cpp). Null when no window of ours matches.
+    auto ownerOf = [&](SDL_WindowID id) -> Owner {
+        for (auto& [owner, win] : windows_)
+            if (win.window && SDL_GetWindowID(win.window) == id) return owner;
+        return nullptr;
+    };
+
+    // A mouse position in the window, as a pixel of the PICTURE the owner drew: SDL undoes the
+    // letterbox scaling (window -> logical frame), then we take off the bezel and undo the
+    // crt=on height stretch (fitWindow builds the logical frame from crtDisplayHeight). The
+    // owner, or null when no window of ours matches or nothing has been drawn yet.
+    auto toPicture = [&](SDL_WindowID id, float wx, float wy, Pointer& p) -> Owner {
+        for (auto& [owner, win] : windows_) {
+            if (!win.window || SDL_GetWindowID(win.window) != id) continue;
+            if (!win.renderer || win.picW <= 0 || win.picH <= 0) return nullptr;
+            float rx = 0, ry = 0;
+            SDL_RenderCoordinatesFromWindow(win.renderer, wx, wy, &rx, &ry);
+            const int hDisp = crtDisplayHeight(win.picW, win.picH);
+            p.x = (int)std::floor(rx - (float)win.border);
+            p.y = (int)std::floor((ry - (float)win.border) * (float)win.picH / (float)hDisp);
+            return owner;
+        }
+        return nullptr;
+    };
+
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         switch (e.type) {
@@ -557,8 +623,12 @@ void SdlDisplay::pollEvents() {
             // App-level quit (Cmd-Q, or the platform's last-window signal): stop the guest, and
             // if already stopped, mark every window to go. No windowID -- it is the whole app.
             quitRequested_ = true;
+            // Only the windows still open. SDL sends this after the close box of the LAST window
+            // too, and it can come after that window is gone: a mark on the closed slot would
+            // close the window again as soon as the next run opens it (reopenClosed).
             if (!running_)
-                for (auto& [owner, win] : windows_) win.pendingClose = true;
+                for (auto& [owner, win] : windows_)
+                    if (win.window) win.pendingClose = true;
             break;
 
         // One window's close box. SDL sends SDL_EVENT_QUIT only when the LAST window closes, so
@@ -579,15 +649,36 @@ void SdlDisplay::pollEvents() {
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             markRepaint(windowById(e.window.windowID));
             break;
+        // THE LEFT BUTTON, for selecting text in a terminal window (Display::Pointer). Down
+        // starts a selection, motion with the button held extends it, up ends it. Other
+        // buttons and plain motion mean nothing here.
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (e.button.button == SDL_BUTTON_LEFT) {
+                Pointer p;
+                p.kind = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? Pointer::Kind::Down
+                                                               : Pointer::Kind::Up;
+                if (Owner o = toPicture(e.button.windowID, e.button.x, e.button.y, p))
+                    emitPointer(o, p);
+            }
+            break;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (e.motion.state & SDL_BUTTON_LMASK) {
+                Pointer p;
+                p.kind = Pointer::Kind::Drag;
+                if (Owner o = toPicture(e.motion.windowID, e.motion.x, e.motion.y, p))
+                    emitPointer(o, p);
+            }
+            break;
         case SDL_EVENT_TEXT_INPUT:
             // Printable characters, already shift/layout-resolved. The guest is a
-            // 7-bit machine, so pass ASCII only; Ctrl-combos come via KEY_DOWN. Which window
-            // has focus does not route (one operator, one Console); it only decides whether
-            // the window is a keyboard at all (keysFrom).
+            // 7-bit machine, so pass ASCII only; Ctrl-combos come via KEY_DOWN. The window
+            // with focus decides where the keys go: its owner travels with them (ownerOf),
+            // so a terminal window types on its own line.
             if (!keysFrom(e.text.windowID)) break;  // display-only: keys are the joystick's
             for (const char* p = e.text.text; p && *p; ++p) {
                 uint8_t c = (uint8_t)*p;
-                if (c < 0x80) emitKeys(&c, 1);
+                if (c < 0x80) emitKeys(ownerOf(e.text.windowID), &c, 1);
             }
             break;
         case SDL_EVENT_KEY_DOWN: {
@@ -600,6 +691,29 @@ void SdlDisplay::pollEvents() {
             if (!keysFrom(e.key.windowID)) {
                 if ((e.key.mod & SDL_KMOD_CTRL) && k == 'e')
                     requestClose(windowById(e.key.windowID));
+                break;
+            }
+            const Owner from = ownerOf(e.key.windowID);
+            // COPY: Cmd-C on a Mac, Ctrl-Shift-C elsewhere (a bare Ctrl-C is ^C, the guest's).
+            // The window's owner -- a terminal -- puts its selection on the clipboard.
+            if (k == 'c' && ((e.key.mod & SDL_KMOD_GUI) ||
+                             ((e.key.mod & SDL_KMOD_CTRL) && (e.key.mod & SDL_KMOD_SHIFT)))) {
+                emitCopy(from);
+                break;
+            }
+            // PASTE: Cmd-V on a Mac, Ctrl-Shift-V elsewhere (as terminal programs do -- a bare
+            // Ctrl-V is ^V, a key the guest may want). The clipboard goes down this window's
+            // line as keystrokes, into the same queue typed keys use: the guest reads them at
+            // its own pace and none is lost (host/display.h pasteKeys for the conversion).
+            if (k == 'v' && ((e.key.mod & SDL_KMOD_GUI) ||
+                             ((e.key.mod & SDL_KMOD_CTRL) && (e.key.mod & SDL_KMOD_SHIFT)))) {
+                if (SDL_HasClipboardText()) {
+                    char* clip = SDL_GetClipboardText();
+                    const std::string keys = pasteKeys(clip ? clip : "");
+                    SDL_free(clip);
+                    if (!keys.empty())
+                        emitKeys(from, reinterpret_cast<const uint8_t*>(keys.data()), keys.size());
+                }
                 break;
             }
             uint8_t c = 0;
@@ -623,23 +737,23 @@ void SdlDisplay::pollEvents() {
                 // The keys ASCII has no code for. What byte each is worth is the
                 // guest's business, so the table is on Display, not here -- this
                 // back end only says which key the operator pressed.
-                case SDLK_UP:    emitSpecialKey(SpecialKey::Up);    break;
-                case SDLK_DOWN:  emitSpecialKey(SpecialKey::Down);  break;
-                case SDLK_LEFT:  emitSpecialKey(SpecialKey::Left);  break;
-                case SDLK_RIGHT: emitSpecialKey(SpecialKey::Right); break;
-                case SDLK_HOME:  emitSpecialKey(SpecialKey::Home);  break;
+                case SDLK_UP:    emitSpecialKey(from, SpecialKey::Up);    break;
+                case SDLK_DOWN:  emitSpecialKey(from, SpecialKey::Down);  break;
+                case SDLK_LEFT:  emitSpecialKey(from, SpecialKey::Left);  break;
+                case SDLK_RIGHT: emitSpecialKey(from, SpecialKey::Right); break;
+                case SDLK_HOME:  emitSpecialKey(from, SpecialKey::Home);  break;
 
                 // The three no-ASCII Sol-20 keys a modern keyboard cannot supply and the
                 // arrows do not cover -- function keys stand in for them (issue #59). Same
                 // seam as the arrows: this only names the key, the byte is on Display.
-                case SDLK_F1:    emitSpecialKey(SpecialKey::Mode);  break;  // MODE SELECT
-                case SDLK_F2:    emitSpecialKey(SpecialKey::Clear); break;  // CLEAR
-                case SDLK_F3:    emitSpecialKey(SpecialKey::Load);  break;  // LOAD (inert in SOLOS)
+                case SDLK_F1:    emitSpecialKey(from, SpecialKey::Mode);  break;  // MODE SELECT
+                case SDLK_F2:    emitSpecialKey(from, SpecialKey::Clear); break;  // CLEAR
+                case SDLK_F3:    emitSpecialKey(from, SpecialKey::Load);  break;  // LOAD (inert in SOLOS)
 
                 default:             break;
                 }
             }
-            if (c) emitKeys(&c, 1);
+            if (c) emitKeys(from, &c, 1);
             break;
         }
         default:
@@ -753,6 +867,11 @@ void SdlDisplay::present(Owner owner, Surface* s) {
 
     SDL_UpdateTexture(win.texture, nullptr, win.rgba.data(), s->width() * 4);
     drawLastFrame(win);
+}
+
+void SdlDisplay::setClipboardText(const std::string& text) {
+    if (!inited_) return;  // no window has opened: there is no clipboard of ours to set
+    SDL_SetClipboardText(text.c_str());
 }
 
 } // namespace altair

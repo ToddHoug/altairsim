@@ -159,7 +159,9 @@ uint8_t StrapSerialBoard::read(const BusCycle& c) {
         return b;
     }
     // The status/control port. A read is the synthesized status byte; the data port took
-    // the branch above, so anything reaching here is the status port.
+    // the branch above, so anything reaching here is the status port. The guest asking with
+    // nothing on the line is the guest waiting (Board::emptyPolls).
+    if (!ch.stream->readable()) ++ch.emptyPolls;
     return statusByte(ch);
 }
 
@@ -215,11 +217,16 @@ void StrapSerialBoard::configChanged() {
 }
 
 std::vector<std::string> StrapSerialBoard::drainLog() {
+    // The far end of each line is the machine's to drain (Machine::drainBoardLog).
     auto out = std::move(log_);
     log_.clear();
-    for (auto& ch : chans_)
-        for (auto& s : ch.stream->drainLog()) out.push_back(id + ":" + ch.name + " " + std::move(s));
     return out;
+}
+
+uint64_t StrapSerialBoard::emptyPolls() const {
+    uint64_t n = 0;
+    for (const auto& ch : chans_) n += ch.emptyPolls;
+    return n;
 }
 
 uint64_t StrapSerialBoard::rxBytes() const {
@@ -394,7 +401,7 @@ std::vector<Property> StrapSerialBoard::properties() {
     return {};
 }
 
-std::vector<Property> StrapSerialBoard::unitProperties(const std::string& unit) {
+std::vector<Property> StrapSerialBoard::boardUnitProperties(const std::string& unit) {
     if (boardLevelProps_) return {};
     int idx = channelIndex(unit);
     if (idx < 0) return {};
@@ -431,15 +438,12 @@ bool StrapSerialBoard::connect(const std::string& unit, const std::string& endpo
         err = "no endpoint resolver installed";
         return false;
     }
-    // A machine-file in:/out: PATH is relative to the machine file; rebase the copy the
-    // resolver opens (rebaseEndpointPaths knows the grammar). describe() still echoes the
-    // operator's original spec, so we rebase only the resolver's copy.
+    // A machine-file in:/out: PATH is relative to the machine file. openEndpoint() rebases
+    // the copy it opens, and the line still describes itself as typed (issue #953).
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(endpoint, [&](const std::string& pth) {
-        paths.push_back(pth);
-        return resolvePath(pth);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, endpoint, [this](const std::string& pth) { return resolvePath(pth); }, err,
+        &paths);
     if (!s) {
         for (const std::string& pth : paths) err += pathNote(pth);
         return false;

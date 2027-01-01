@@ -124,12 +124,13 @@ public:
     // through properties().
     const FilterStream& filter() const { return filter_; }
 
-    std::string describe() const override { return "console"; }
+    std::string doDescribe() const override { return "console"; }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
     bool   readable() const override;
     bool   writable() const override { return true; }
+    size_t rxPending() const override { return pending(); }  // type-ahead and paste
     void   flush() override;
     void   pump() override { poll(); }
 
@@ -216,6 +217,14 @@ public:
     // knows the guest has finished answering and it is safe to leave.
     uint64_t written() const { return written_; }
 
+    // WATCH THE SCREEN FOR A STRING (RUN ... UNTIL, #1041). armMatch() starts a new watch
+    // and forgets any earlier match; from then on matched() is true once `text` has gone
+    // to the screen, even when the guest wrote it in two pieces. The watch is on what
+    // writeRaw() sends, so it sees what the operator sees. An empty text disarms it.
+    void armMatch(const std::string& text);
+    void disarmMatch() { armMatch(std::string()); }
+    bool matched() const { return matched_; }
+
     // Is the cursor past column 0? True after any byte but a newline. The debug log reads
     // it so a report line does not start in the middle of the guest's, and sets it back
     // with atLineStart() when its own line ends (core/debuglog.h, Terminal).
@@ -236,14 +245,15 @@ public:
     uint64_t starved() const { return starved_; }
 
     // How many times the guest has come to the keyboard and FOUND IT EMPTY -- whether or
-    // not the input has ended, so unlike starved() this one MOVES ON A TERMINAL. It is
-    // the live idle signal, and it is what lets the run loop tell a machine that is
-    // WORKING from one that is merely WAITING FOR YOU (DESIGN.md 8, `idle`).
+    // not the input has ended, so unlike starved() this one MOVES ON A TERMINAL. The
+    // --mcp `run` reads it to stop when the guest is WAITING FOR THE CALLER TO TYPE.
     //
-    // Every guest status-register read reaches it: readStatus() -> poll() ->
-    // stream_->readable() (chips/mc6850.cpp), and readable() is right below. A CP/M
-    // prompt polls once every three instructions; a program that checks for an abort key
-    // once a thousand does not, and that gap is the whole discrimination.
+    // It is NOT the nap's signal any more (#948). It saw only the console, so a guest
+    // waiting on another port never napped, and one spinning on the console while a
+    // transfer ran elsewhere napped through it. The run loop's nap now counts the
+    // guest's own empty status reads on EVERY board (Board::emptyPolls) and the bytes
+    // sent on every line (ByteStream::txBytes) -- Machine::lineActivity(), DESIGN.md 8.
+    // This counter also moves when a chip refreshes its receiver, which is not the guest.
     //
     // IT IS NOT starved(), AND THEY MUST NOT BE MERGED. starved() means empty AND ENDED
     // -- a guest BEGGING at a pipe that is never going to answer -- and a scripted run
@@ -261,10 +271,26 @@ public:
     // early draft of the run loop napped straight through one. Bytes arriving is the
     // difference -- but this counter only ever saw the CONSOLE'S bytes, so a transfer on
     // any other line still napped (bug #6). The nap now consults Machine::rxBytes(), the
-    // same signal summed over every UART. This remains the console's own tally.
+    // same signal summed over every UART, and Machine::lineActivity() for the rest (#948).
+    // This remains the console's own tally.
     uint64_t consumed() const { return consumed_; }
 
+    // Add what the guest printed to the `log=` file, if one is open. writeRaw() calls it, and
+    // under --mcp, where nothing goes to the screen, the session's line calls it instead.
+    // flushLog() hands the file to the host, so a reader sees it now.
+    void logOutput(const uint8_t* buf, size_t n);
+    void flushLog();
+
     std::vector<Property> properties();
+
+    // The terminal's transform chain only (upper, strip7in, strip7out, crlf, echo, bell,
+    // bsdel). These describe the Teletype a machine was written for, so CONFIG SAVE writes
+    // them to [console]. stop, base, history and log are the operator's own, and are not.
+    std::vector<Property> transformProperties();
+
+    // The transform chain back to its defaults, for a load (config/toml.h). stop, base,
+    // history and log stay: a load does not reset the operator's own settings.
+    void resetTransforms() { filter_.resetSettings(); }
 
 private:
     Console() = default;
@@ -279,11 +305,12 @@ private:
     class Raw : public ByteStream {
     public:
         explicit Raw(Console* c) : c_(c) {}
-        std::string describe() const override { return "console"; }
+        std::string doDescribe() const override { return "console"; }
         size_t      read(uint8_t* b, size_t n) override { return c_->readRaw(b, n); }
-        size_t      write(const uint8_t* b, size_t n) override { return c_->writeRaw(b, n); }
+        size_t      doWrite(const uint8_t* b, size_t n) override { return c_->writeRaw(b, n); }
         bool        readable() const override { return !c_->in_.empty() || c_->pasteReady(); }
         bool        writable() const override { return true; }
+        size_t      rxPending() const override { return c_->pending(); }
         void        flush() override { c_->flushRaw(); }
 
     private:
@@ -310,9 +337,9 @@ private:
     // reaches the screen through writeRaw() -- guest output AND echoed keystrokes --
     // is copied here when the file is open. It is a transcript of the terminal, not of
     // the monitor's own REPL, because writeRaw() is the ONE screen-output seam and the
-    // REPL prints past it (std::cout). The path is resolved relative to the process cwd,
-    // which is the shell cwd the operator typed at. Opened for APPEND: a transcript you
-    // meant to keep is not worth truncating on a second SET. Empty path / `off` closes.
+    // REPL prints past it (std::cout). The path arrives already rooted at the machine's
+    // directory (Monitor::setConsoleKey, config/toml.cpp). Opened for APPEND: a transcript
+    // you meant to keep is not worth truncating on a second SET. Empty path / `off` closes.
     std::string   logPath_;
     std::ofstream logFile_;
     bool     raw_      = false;
@@ -323,6 +350,11 @@ private:
     int      rawDepth_ = 0;
     uint64_t written_  = 0;
     bool     midLine_  = false;
+    // The watch of armMatch(). `matchTail_` keeps only the last text.size()-1 bytes
+    // written, which is all a match that started in an earlier write can need.
+    std::string match_;
+    std::string matchTail_;
+    bool        matched_ = false;
     uint64_t consumed_ = 0;
     uint64_t dropped_  = 0;
     mutable uint64_t starved_ = 0;  // counted in readable(), which is const -- see below
@@ -363,14 +395,45 @@ private:
 // A non-owning handle to the one Console, so it can be handed to a FilterStream
 // (which owns what it wraps) without the console being destroyed when a unit is
 // disconnected. Unplugging a terminal does not set fire to the terminal.
+//
+// THE STAND-IN. Under --mcp there is no terminal: stdin and stdout are the JSON-RPC channel,
+// and the console is a line that the session owns. A unit on a bare `console` is re-wired to
+// that line. A unit on `console|FILE` is not, because the tap is already open around this
+// handle and is part of what the operator asked for (issue #1098). So the session gives the
+// handle a stream to use in place of the host console, and the tap never knows. It belongs
+// to the handle, so it goes when the unit is re-wired or its machine is replaced.
 class ConsoleRef : public ByteStream {
 public:
-    std::string describe() const override { return "console"; }
-    size_t read(uint8_t* b, size_t n) override { return Console::instance().read(b, n); }
-    size_t write(const uint8_t* b, size_t n) override { return Console::instance().write(b, n); }
-    bool   readable() const override { return Console::instance().readable(); }
-    bool   writable() const override { return true; }
-    void   flush() override { Console::instance().flush(); }
+    void        standIn(std::unique_ptr<ByteStream> s) { standIn_ = std::move(s); }
+    ByteStream* inner() override { return standIn_.get(); }
+
+    std::string doDescribe() const override { return "console"; }
+    size_t read(uint8_t* b, size_t n) override { return to().read(b, n); }
+    size_t doWrite(const uint8_t* b, size_t n) override { return to().write(b, n); }
+    bool   readable() const override { return to().readable(); }
+    bool   writable() const override { return to().writable(); }
+    bool   pacesItself() const override { return to().pacesItself(); }
+    bool   pacedReceive() const override { return to().pacedReceive(); }
+    bool   realWire() const override { return to().realWire(); }
+    size_t rxPending() const override { return to().rxPending(); }
+    size_t txPending() const override { return to().txPending(); }
+    void   flush() override { to().flush(); }
+    LineStatus status() const override { return to().status(); }
+    void       setControl(const LineControl& c) override { to().setControl(c); }
+    bool       setParams(const LineParams& p, std::string& err) override {
+        return to().setParams(p, err);
+    }
+    // The run loop polls the keyboard itself (Console::poll says when it may), so only a
+    // stand-in is pumped from here.
+    void pump() override {
+        if (standIn_) standIn_->pump();
+    }
+    std::vector<std::string> drainLog() override { return to().drainLog(); }
+
+private:
+    ByteStream& to() const { return standIn_ ? *standIn_ : Console::instance(); }
+
+    std::unique_ptr<ByteStream> standIn_;
 };
 
 } // namespace altair

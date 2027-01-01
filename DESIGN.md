@@ -16,7 +16,7 @@ is described.
 
 **We do not read other emulators' source code to learn how hardware works.** That includes SIMH / AltairZ80. Second-hand facts inherit second-hand mistakes, and the whole value of this project rests on the hardware model being *right*, not on it matching somebody else's model.
 
-**One narrow exception:** MAME's HD63484 model is the structural basis of `src/chips/hd63484`, never a source of facts. It was authorized on #599, `docs/sources.md` records the terms, and they cover no other chip.
+**Two narrow exceptions:** MAME's HD63484 model is the structural basis of `src/chips/hd63484`, never a source of facts. It was authorized on #599. For the Votrax SC-01 (#420), the ROM image from the 2007 decap is used, and MAME's `votrax.cpp` may be read for the facts that only the die gives: the ROM bit order, the die's capacitor values and the glottal levels. The code is our own. `docs/sources.md` records the terms of each, and they cover no other chip.
 
 > **If a spec is missing, ask Patrick — he will source the manual.** Do not guess, do not reconstruct from memory, and do not go read another simulator. A wrong bit layout that "seems to work" is the most expensive kind of bug in a project like this, because the software will paper over it until one day it doesn't.
 
@@ -299,7 +299,7 @@ So the debugger lives in `Machine`, drives `cpu->step(bus)`, and asks only gener
 
 The CPU is not "done" until **TST8080, 8080PRE, CPUTEST, and 8080EXM** pass (and ZEXALL/ZEXDOC for Z80).
 
-**PASSED for the 8080, 2026-07-11.** All four, including all 25 CRC groups of 8080EXM. Suites and their period source in `tests/cpu/` (from altairclone.com); harness in `tests/cputest.cpp`; `ctest` runs the quick three, `ctest -L slow` runs 8080EXM (~9 minutes, 2.9 billion instructions).
+**PASSED for the 8080, 2026-07-11.** All four, including all 25 CRC groups of 8080EXM. Suites and their period source in `tests/cpu/` (from altairclone.com); harness in `tests/cputest.cpp`; `ctest` runs the quick three, and `ctest -L slow` runs 8080EXM (2.9 billion instructions, about a minute on an Apple M4). The harness runs the processor with `Debugger::run()`, as the monitor does, so the gate also tests the fast path (§4.7).
 
 **The harness runs the CP/M `.COM` files with no CP/M and no console card**, via a BDOS stub at `F000` written in *real 8080 machine code*, reached through the real `JMP` at `0005`, writing to a real port on a real board. Trapping `PC == 0005` in C++ would have been less code and was rejected: it would fake the `CALL`, the `RET`, the stack and the `OUT` inside the one program whose job is to check that we implement them correctly. **A validation harness may not emulate the thing it is validating.**
 
@@ -484,24 +484,32 @@ now (`Bus::respondersTo()`, the question `WHO` asks), for a read or for a write.
 has switched out has no row, and RAM that a shadow takes off the bus for reads and writes shows
 only its live part. `memMap()` stays a fixed description of how the board is built — it is what
 `SHOW MACHINE` prints, and that must not change when the guest writes a port. So no board makes
-`memMap()` follow its latch.
+`memMap()` follow its latch. A board can set `whole` on a range that it uses but does not drive at
+every address. The North Star FPB-A drives only the odd addresses of its 16 bytes, and it watches
+the others. `SHOW BUS MAP` prints such a range in one row while the board answers at any address in
+it, and `WHO` still gives the answer for each address.
 
 What `SHOW BUS MAP` prints is the range, the board, what it is, and the unmapped
 remainder — no `state` column and no `notes` column:
 
 ```
+$ altairsim northstar
 altairsim> SHOW BUS MAP
 MEMORY
   0000-DFFF  mem0     ram
-  FF00-FFFF  mem0     rom  builtin:dbl  phantom:all
-  unmapped: E000-FEFF  (floats to FF)
+  E800-E8FF  fd0      rom  MDS-A boot PROM (the same 256 bytes as the next page)
+  E900-E9FF  fd0      rom  MDS-A boot PROM -- RUN here
+  EA00-EAFF  fd0      read MDS-A write data: the low address byte goes to the disk
+  EB00-EBFF  fd0      read MDS-A command: MO RD BST CC(3) M1 M0 -- reads status or disk data
+  FF00-FFFF  prom0    rom  builtin:dbl  phantom:all
+  unmapped: E000-E7FF,EC00-FEFF  (floats to FF)
 ```
 
 The last line is the one that earns its keep: a hole in memory that reads `FF` forever is the
 single most confusing thing a backplane can do to you, and it is invisible unless something says
 so.
 
-Note that one board occupies **two disjoint ranges**, because a real card carries several populated regions and empty sockets between them (`docs/boards/s100-memory.md`). The map is per-*range*, not per-board.
+The map is per *range*, not per board. `fd0` has four rows, one for each thing it decodes. A memory board with empty sockets between its regions has one row for each region (`docs/boards/s100-memory.md`).
 
 > **Open — needs a manual, per §0.1.** *Which* boards disable themselves, at *which* port, with *what* bit? That is board-specific and I will not guess it. The mechanism above is general and costs nothing; the specific straps get filled in per board as the manuals arrive. **Patrick: which board do you want first?**
 
@@ -541,9 +549,15 @@ The first two are called **several times per cycle** — once to resolve PHANTOM
 
 The bus does not know any of this happened. It is one flip-flop, on one card, and that is the point: a real backplane has no "notify" mechanism, so neither does this one — `snoop()` is not a callback, it is a card looking at wires that were in front of it the whole time.
 
-**And the debugger watches the same stream from outside the backplane.** `Bus::observe()` hands a callback the very cycles the cards see, and that is the entire implementation of `BREAK IO`, `BREAK MEM`, `TRACE` and `HISTORY` (§3.0.3). They are therefore **not CPU features**, they cost the cores nothing, they work on any processor the day it lands — and they catch a **DMA** transfer or a front-panel `DEPOSIT` just as readily as a `MOV`, because a cycle is a cycle no matter who originated it.
+**A board can ask for only the last cycle, 2026-12.** The lamps of the front panel show the last cycle that went by. Nothing reads the lamps before a slice of the run ends. The front panel says this with `snoopsLastCycleOnly()`. During a run, the bus then calls `snoop()` on that board once for each slice, with the last cycle of the slice. Outside a run, the board still gets every cycle. A board must answer false if a cycle in the middle of a slice can change what it does. The Tarbell is an example, because one read releases its PROM.
 
-An observer is **armed only while the machine is running.** The monitor's own `DUMP` and `DEPOSIT` are real bus cycles — that is the point of them — so an always-armed `BREAK MEM W` would "fire" on the operator's own `DEPOSIT`, with no program running to stop and nothing sensible to report.
+**The debugger uses the same cycles, from outside the backplane.** `BREAK IO`, `BREAK MEM`, `TRACE` and `HISTORY` are **not CPU features** (§3.0.3). They work on any processor, and they include the cycles of a **DMA** transfer. The bus has three mechanisms for them:
+
+- **`HISTORY`:** the bus writes each cycle of a run into a ring of 8192 records. It does this itself, because a callback for each cycle is slow.
+- **`TRACE`, and a breakpoint on a DMA cycle:** `Bus::observe()` gives each completed cycle to a callback. The debugger installs the callback only when `TRACE` has a destination or a `BREAK MEM` or `BREAK IO` is enabled.
+- **A breakpoint on a processor cycle:** the bus asks the debugger before the cycle reaches a board. A breakpoint with no condition thus stops the machine before the access.
+
+All three are **armed only while the machine is running.** The monitor's own `DUMP` and `DEPOSIT` are real bus cycles — that is the point of them — so an always-armed `BREAK MEM W` would "fire" on the operator's own `DEPOSIT`, with no program running to stop and nothing sensible to report.
 
 ### 4.3 Banking — the strongest evidence in this document that boards must own their decode
 
@@ -583,6 +597,8 @@ Everything else is a board. The 88-VI is then just another board with no special
 
 A board declares its jumpering as a property: `interrupt = none | int | vi0 … vi7`. An 88-2SIO with `interrupt = int` gives RST 7 with no VI board present; the same board with `interrupt = vi2` in a machine containing an 88-VI gives `RST 2`.
 
+**(c) The encoder is on the processor board.** The PolyMorphic processor board (`polycpu`) reads VI0–VI7 itself and drives the INT pin of its 8080. Bus pin 73 is not connected. The board gives its core the level with `Cpu8080::setIntPin()`, and the run loop asks `CpuCore::intLine(bus)` in place of pin 73. The default `intLine()` is pin 73, so no other board changes. VI7 is the highest there, and VI*n* gives RST 7−*n*. `Board::viRst()` reports that to `SHOW BUS IRQ`. The bus still does only the three things above.
+
 **Both halves are now BUILT** — see `docs/boards/mits-88virtc.md`, `machines/ps2int.toml`, and the MITS manual in `reference/88-VI-RTC.pdf`. The design above survived contact with the hardware unchanged: the 88-VI needed no new bus concept beyond the eight wires, because `IntAck` was already a cycle any board could claim.
 
 #### 4.4.1 The board **pulls** pin 73. The bus does not go and ask.
@@ -601,8 +617,11 @@ He was describing the hardware. He was also describing a bug.
 |---|---|---|---|
 | address decode | `decodes()` | `decodeChanged()` | caches a page table |
 | interrupt | `assertsInt() const` | `intChanged()` | caches a wire-OR count |
+| NMI\* | `assertsNmi() const` | `nmiChanged()` | caches a wire-OR count |
 
 > **A board's outputs are pure functions of its state. When its state changes, it says so. The bus caches the rest.**
+
+**NMI\* is a level on the bus and an edge in the processor.** The bus carries it like pin 73 (`Bus::nmiAsserted()`, checked by `setVerify(true)` the same way). The Z80 core keeps the level it saw at the last instruction boundary and takes the NMI when the wire goes from released to pulled: a restart to `0066h` in 11 T-states, with IFF1 cleared and IFF2 kept for `RETN` (UM0080). The 8080 and 8085 cores do not read it. The wire is built for a board with its own Z80, such as the Jade Double D, whose FD1791 drives that Z80's NMI on the board's private bus. No board pulls it on the machine's bus yet, so `CpuZ80::haltCanEnd()` leaves it out.
 
 Reading pin 73 is now an integer test — **1.8 ns, flat in the number of cards in the machine.**
 
@@ -654,6 +673,8 @@ Three decisions this baked in, each a place the obvious thing is wrong:
 - **Slot order is the priority — there is no arbitration register.** `Bus::boards()` is backplane order and the first board still pulling `pHOLD` wins. That *is* the S-100 daisy chain; inventing a priority latch on the bus would be the §4.4 PHANTOM\*/VI mistake in a new place.
 - **Burst vs. cycle-steal is the board's choice, and the run loop has no flag for it.** `serviceDma()` drives a granted board *while it keeps* `requestsBus()` true. A burst controller holds the line for the whole block and drains in one grant; a cycle-stealer drops it after one transfer and re-arms a `Clock` deadline, so the CPU runs an instruction before the next grant. The two fall out of one loop with no mode anywhere — and the machine's existing "does it have a future?" halt test (`clock.queued() != 0`) already keeps a halted CPU alive while a periodic DMA re-arm is pending, so a transfer runs through a `HLT` for free, through the deadline queue that was already there.
 
+**pHLDA is a wire a board can read, 2026-12.** The bus has a `Bus::hlda()` line. `serviceDma()` sets it high for each grant and sets it low again on every way out of `step()`. A card that watches the bus reads it in `snoop()` to tell a DMA cycle from a processor cycle. This adds no origin field to `BusCycle`, because pin 26 is a signal on the backplane that every card can see. The North Star FPB-A is the first user: it takes its operands from the memory reads that it sees, and it skips DMA cycles (`reference/NorthStar FPB-A Manual.md` §5). `tests/test_dma.cpp` checks that the line is high on each granted read, low on the processor's reads, and low after a breakpoint stops the run on a DMA cycle.
+
 ### 4.6 Contention
 
 When two boards `decodes()` the same cycle, log a diagnostic naming both board `id`s and the address, and return the wire-AND of the drivers (real tri-state / open-collector contention pulls low). This is a **feature** — it is the bug you'd chase on a real backplane, surfaced immediately.
@@ -663,6 +684,10 @@ When two boards `decodes()` the same cycle, log a diagnostic naming both board `
 **A PHANTOM\* shadow is not contention, and must not be reported as such.** Two boards *registered* at one address is normal and correct — a boot ROM over RAM is the whole point of §4.2. Contention is when two boards **both actually `decodes()`** the same cycle, and under PHANTOM\* the RAM returns `false`, so only one board answers. The distinction falls out of the model for free: contention is decided *after* the phantom pass, on who is really driving.
 
 The failure that *does* deserve a warning is a memory board strapped **not** to honor PHANTOM\* sitting under a ROM that asserts it. Then both really do drive, and you get the real bug the real backplane would have handed you.
+
+**A read that a CPU board takes from its own chip is not contention either.** Some CPU boards shut off their data-in buffers for a read of an on-board chip, and the processor takes the byte from that chip. Another board can drive the data-in lines in the same cycle, and nothing reads them. One board drives DI, so there is one driver. The board says so with `readsOnBoard()`, and the bus counts it as the only answer to that read, in any slot order. A write still goes out on the bus to every board that decodes it. The Vector Graphic ZCB is the case (`reference/ZCB CPU Manual.md` §5).
+
+**A write that an onboard RAM takes in `snoop()` is not lost.** The write also goes to a memory board at that address, and two decodes would be contention. Such a board therefore does not decode the write. If no board decodes it, the bus asks `latchesWrite()` of the boards that snoop. A yes means that the byte was stored, and `DEPOSIT` does not report it as discarded. `polycpu`, `vgzcb` and `sbc` answer it.
 
 ### 4.6.1 The floating bus — one rule, three consequences
 
@@ -698,7 +723,24 @@ warning: OUT 0FE <- 01 at PC=0113: no board decodes port 0xFE. reads float to 0x
 
 ### 4.7 Fast path
 
-Plain unbanked, non-phantom RAM resolves to a direct pointer through a page table; the full `BusCycle` dispatch runs only for pages with a non-trivial decoder. Document this so nobody "optimizes" it away later.
+During a run, the bus moves the byte of a plain memory cycle itself. It does not call the board. Most cycles of a guest are plain memory cycles, so this is the largest part of the speed of the simulator. `Bus::memRead()` and `Bus::memWrite()` make one table test, move the byte and write the `HISTORY` record.
+
+**The board offers its store.** `Board::flatStore()` returns the board's 64K store, or null. A store is a promise about every memory cycle that the board decodes: a read gives `store[addr]`, a write puts the byte in `store[addr]`, neither has another effect, and the store never moves. The `memory` board makes this promise for RAM and ROM. `bankmem` does not, because its address selects a different byte in each bank.
+
+**The decode does not change.** The bus asks `assertsPhantom()` and `decodes()` as before, and it keeps the store in the same table entry as the answer. A ROM page is not decoded for a write, so its write entry has no store. A shadowed page has the store of the board that answers. A page with two drivers has none.
+
+**One test covers all the conditions.** The bus looks in its real tables only when all of these are true. If one is false, it looks in a table that has no stores, and each cycle takes the full path:
+
+- A run is in progress.
+- The decode tables are up to date, and `Bus::setVerify()` is off.
+- No `BREAK MEM` or `BREAK IO` is enabled, and `TRACE` has no destination.
+- No board watches every cycle (§4.2.2).
+
+`Bus::refreshFast()` makes this choice. Code that changes one of these conditions must call it.
+
+**The two paths give the same result, and tests hold them to it.** `tests/test_fastpath.cpp` runs the same programs on both paths, and compares the memory, the registers, the T-states and the history. With `Bus::setVerify(true)`, the bus takes the full path and checks each store against the board. It stops the program if a board does not keep its promise. `ALTAIR_VERIFY=1` turns this on in `altair_cputest`.
+
+**Measured 2026-12 on an Apple M4, with the front panel in the machine:** CPUTEST went from 27 to 71 million instructions per second. This includes the ring for `HISTORY` and the front-panel change (§4.2.2).
 
 ---
 
@@ -729,7 +771,7 @@ Consequences, all of which must be stated in the doc:
 
 - **…and a sub-unit's KEYS are declared, like everything else** — `subUnitProperties(table)` (built 2026-07-14). **This was the one place the claim above was false, and it was the worst possible place: the keys that carry the disk, the ROM and the write-protect tab.** `unit`, `mount`, `readonly`, `media`, `type`, `at`, `size` were known to nothing but a chain of string compares inside each board — so they appeared in no generated reference, no MCP schema and no `SHOW`, and each board hand-wrote its own validation and its own `else { err = "no such key"; }`. That is a **second schema**, written four times, agreeing with the documentation by luck. It was found the way such things always are: Patrick asked me to file a read-only disk mount as a *missing feature*. It was not missing. It had worked for weeks. It was **undiscoverable**, and the reason it was undiscoverable is that nothing in the program could enumerate it.
 
-  A sub-unit key is an ordinary `Property` with **no `get` and no `set`** — the half that is a *description* (kind, choices, range, radix, help) without the half that is an *accessor*, because the drive it describes **does not exist yet**. That is exactly the half a validator, a schema and a documentation generator need, which is why there is no second struct. `Board::loadSubUnit()` is the **one door** — it checks the table, the keys and the values against that declaration and only then lets the board build — and `addSubUnit()` is now **protected**, so the TOML loader, `REGION ADD` and the tests cannot go around it. What is left inside a board is *construction*, plus the one thing a schema cannot express: that `type` is **required**, that a drive needs a `unit`.
+  A sub-unit key is an ordinary `Property` with **no `get` and no `set`** — the half that is a *description* (kind, choices, range, radix, help) without the half that is an *accessor*, because the drive it describes **does not exist yet**. That is exactly the half a validator, a schema and a documentation generator need, which is why there is no second struct. `Board::loadSubUnit()` is the **one door** — it checks the table, the keys and the values against that declaration, and only then lets the board build, from the values it checked and not from the text they came from (`readonly = "True"` reaches the board as `true`, `unit = 0x1` as `1`) — and `addSubUnit()` is now **protected**, so the TOML loader, `REGION ADD` and the tests cannot go around it. What is left inside a board is *construction*, plus the one thing a schema cannot express: that `type` is **required**, that a drive needs a `unit`.
 - **THERE IS NO CONFIG-TIME-ONLY PROPERTY** (Patrick, 2026-07-12). Every property can be set, always. There was a `runtime` flag here that rejected a SET while the machine ran; it is gone, for two reasons and the second is the real one:
   - **You can only type at the prompt when the machine is STOPPED** — by ATTN, by a breakpoint, by a HLT. That is the front panel's STOP switch. There is no moment at which a `SET` races a running CPU.
   - **On real hardware the rule would be a fiction anyway.** A card being worked on sits on an **extender**, out where you can reach it, and its jumpers get moved with the power on. That is ordinary practice on real boards, not an abuse of them (Patrick, 2026-07-12).
@@ -787,12 +829,12 @@ The vocabulary, because two of these get called "reset" and they are not the sam
 
 So: **what a board does on each of the two signals is a fact about the board, it comes from the manual and the data sheet like every other fact (§0.1), and the board's `.md` must state it concretely.**
 
-**What we do *not* model is the exact timing or the internal sequencing of power-on-clear.** A real 6850 comes up held in an internal reset that is only released by the guest's first master reset; we don't reproduce that, because nothing can observe it that does not also program the chip. `Reset::PowerOn` simply leaves every card in a known good state **immediately**, so that a machine is usable the moment it is switched on. That is the one place a bus reset is allowed to be pragmatic rather than literal.
+**What we do *not* model is the exact timing of power-on-clear.** A chip whose power-on state the guest can see gets that state, even when it makes the machine less convenient. The 6850 is the worked example (issue #938). A real 6850 comes up held in an internal reset, and only the guest's first master reset releases it. A guest that skips the master reset prints nothing on the real board, so `Mc6850::powerOn` holds the chip too. A machine is still usable at once, because every period driver starts with the master reset.
 
 **What POC\* does is board-specific**, and each board's `.md` must say **concretely** what each reset does to it. Examples:
 - **`memory`**: both resets clear the bank-select latch to 0 and touch nothing else. `POWER` re-fills RAM regions per `fill` and re-reads ROM regions from their files. See `docs/boards/s100-memory.md`.
 - **A boot ROM that disables itself** (§4.2.1): `PowerOn` **re-enables it** — otherwise the machine boots exactly once and never again. Whether `Bus` (the front-panel reset button) also re-enables it is a **board-specific strap, and the board's `.md` must say which.** This is the single most likely place to produce the classic "works from power-on, dead from the reset button" bug, because a warm reset that leaves the ROM switched out drops the CPU onto RAM at 0000 and it executes garbage.
-- **88-2SIO**: `Bus` does **nothing at all** to the two 6850s — the chip has no reset pin, so `RESET*` reaches the card's decode logic and stops there. `PowerOn` puts each chip in a known good state (`Mc6850::powerOn` — clears RDRF, zeroes the control register, asserts RTS) and **keeps the `ByteStream` connected**. Neither is the 6850's *master* reset, which is the guest's, arrives as a control byte, and does not clear the control register. See §6.1.
+- **88-2SIO**: `Bus` does **nothing at all** to the two 6850s — the chip has no reset pin, so `RESET*` reaches the card's decode logic and stops there. `PowerOn` holds each chip in its internal power-on reset until the guest's master reset. `Mc6850::powerOn` clears RDRF, zeroes the control register, reads TDRE 0 and negates RTS. It **keeps the `ByteStream` connected**. Neither is the 6850's *master* reset, which is the guest's, arrives as a control byte, and does not clear the control register. See §6.1.
 - **88-DCDD**: deselects all drives, unloads the head, invalidates the sector counter on both — but **keeps images mounted**, and does *not* seek to track 0 on a warm reset (real drives don't).
 - A DMA board must release the bus.
 - CPU: PC←0, interrupts disabled; Z80 also `I`/`R`←0 and IM 0.
@@ -927,7 +969,11 @@ A `ByteStream` like any other, so a board connecting to it needs no special code
 
 **The keyboard buffer is finite; a `PASTE` waits behind it and never enters it.** The buffer holds 256 bytes, and type-ahead past that is dropped and counted, as on a real terminal. `PASTE <file>` gives the console a *source* behind the buffer: the guest's read takes a key from the buffer if there is one, and a byte from the source only when there is not. So a file of any size arrives complete and is never held whole, **and the keyboard comes first** — a key pressed during a paste reaches the guest ahead of the rest of the file. The first version moved the file *into* the buffer as room appeared; that kept the buffer full, and a full buffer is when `poll()` stops asking the OS for keys, so ATTN was dead and window keys were dropped for the whole paste. A `TYPE` after a `PASTE` joins the source queue, so the order given is the order the guest reads. This is a command on the console and not an `in:` endpoint that hands the line back at end of file, because an endpoint that changes what it is cannot be reported by `SHOW` or saved by `CONFIG SAVE`. The pasted bytes pass the transform chain like a typed key, and a `0x05` in the file is data: ATTN is looked for only in what the OS keyboard sends.
 
-**Arbitration:** exactly one unit may hold the console at a time. `CONNECT sio2a:a console` steals it, warning who had it.
+**Arbitration:** exactly one unit may hold the console at a time. `CONNECT sio2a:a console` steals it, warning who had it. `SET sio2a:a connect=console` and `BOARDS ADD ... connect=console` do the same. A unit on `console|FILE` or `console|socket:PORT` holds the console too (§9).
+
+**The `log` file gets what the guest printed, after the transforms.** `Console::logOutput()` is the one function that writes it. At the prompt, `Console::writeRaw()` calls it for the bytes that go to the screen. Under `--mcp` nothing goes to the screen, because stdout is the JSON-RPC channel, so the session's `ScriptedStream` calls it from its `onWrite()` callback. All the guest's output passes that line. This is true with `--mirror`, with `--log`, and after the console moves to another unit (issue #1096).
+
+**Under `--mcp`, a tapped console gets a stand-in.** `resolveEndpoint("console|FILE")` builds `Tee -> ConsoleRef`, and a `ConsoleRef` passes each call to the host console. Under `--mcp` that console would print the guest's output into the JSON-RPC channel. The server gives the `ConsoleRef` a stand-in, which is the transforms and then the session's line, and the `ConsoleRef` passes each call there. The unit keeps its own tap, and the tap is opened one time. The stand-in belongs to the unit's `ConsoleRef` and not to the one `Console`. It goes away when the unit's stream does, and the session has nothing to clear (issue #1098).
 
 ### 7.3 `DiskImage` — the generic mountable medium
 
@@ -969,6 +1015,7 @@ Why each piece is there — each corresponds to a disk that exists:
 | | `sectorSize` | What the image holds |
 |---|---|---|
 | **88-DCDD** (hard sector) | **137** | The *whole slot*: sync byte, track/sector header, 128-byte payload, checksum, stop byte, trailer. |
+| **Vector Graphic Dual-Mode** (hard sector) | **275** | The *whole slot*: sync byte, track, sector, 10 zeros, 256-byte payload, checksum, 4 ECC bytes, valid byte. |
 | Tarbell, Disk 1A… (soft sector) | **128** / 256 | **Payload only.** The header and checksum were in the inter-sector gaps on real media and never made it into the image. |
 | North Star MDS-A / MDS-A-D (hard sector, payload-only image) | **256** / 512 | **Payload only**, although the diskette is hard-sectored. A North Star sector has no header at all — zeros, a sync character, the data, a check character — and a `.NSI` file keeps the data. The board makes the check character on a read and drops it on a write (`docs/boards/northstar-mds.md`). |
 
@@ -1001,6 +1048,8 @@ img.initFormat(1, 76, 0, 0, Density::DD, 26, 256, 1);     // everything after
 
 **Hard-sector disks carry no geometry, so they mount at any size — and FORMAT by growing.** A hard-sector image is fixed 137-byte slots addressed linearly `(track·spt + sector)·137`; its size is simply how many slots the guest has written, and `spt`/`sectorSize` are the *card's* constants, not the image's. So on a hard-sector controller the probe is **not a gate**: a size that matches a known format gets that format (so it is named and the XMODEM pad is tolerated), and a size that matches nothing — 0 bytes, an odd count, a disk about to be formatted — is not an error but an **unformatted** disk, mounted at the controller's full reach (its largest format) with `DiskImage::setExtendsOnWrite(true)`. The guest's own FORMAT program then grows the file into shape, one slot at a time, capped at that reach (the head-step clamp `d.fmt.tracks - 1` is the physical bound). Reading a slot that is not there fails, and the controller's sync-byte/checksum rejects it — exactly what unformatted media does — so nothing is invented. A blank file to start from comes from `MOUNT … CREATE` (or `create = true` in a machine file), which writes an empty file and mounts it.
 
+**A bad sector is an overlay in the drive, never a change to the image (#966).** A raw image has no CRCs and no address marks, so it cannot hold a bad sector. A guest's retry code still needs one to test against. The decision (2026-11): a fault table (`DiskFaults`, `src/host/diskfaults.h`) lives in the drive beside the image, and the drive applies it at the chip seam. `data` and `id` clear the CRC flags of `SectorId`, `missing` hides the ID field, and `write` makes `writeData` fail. The chip then reports the error with its own status bits, so no chip gains a behavior that the part does not have. The image bytes do not change. The table is for the disk in the drive, so `MOUNT` and `UNMOUNT` clear it. The machine file (`faults`) and a snapshot keep it. The soft-sector `DiskImageDrive` boards have it, and the 88-DCDD and the 88-MDS have it through `HardSectorFdc` (#968). Those two cards have no error bit. The fault damages the slot bytes that the guest reads: an inverted payload byte, a wrong track byte or an all-zero slot. The BIOS finds the error with its own checks. A hit counts when the guest reads the damaged byte, not when the slot goes under the head. The FDC+ at drive type 5 has it in `FdcPlusHdf` (#969). Its firmware has checksum, track and end-of-sector bits, and a fault sets them. Its serial drive takes no faults, because its disks are files on the drive server, and the real card never reads a bad sector from them. The North Star MDS-A and MDS-A-D have it in `NorthStarFdc` (#970). The guest checks the check character, so a `data` fault spoils it, and a `missing` fault takes away the sync character. A North Star sector has no ID field, so the board refuses `id` with `DiskFaults::refuse`. The Vector Micropolis and Dual-Mode have it in their own `Drive` (#971). The guest checks the 275-byte slot, so a `data` fault inverts the checksum byte and an `id` fault inverts the track byte. On the Dual-Mode, the fault goes in before the ECC compare, so the syndrome shows it as it would show a real bad byte. The 88-HDSK has it in its own `Drive` (#972). The controller has its own error byte, CSTAT, and a fault sets the bit for its error. The bit is 2 for `data`, 3 for `id` and 4 for `missing`. A `write` fault loses the write and sets no bit. The `icom`, `dualide` and `dualsd` boards take no faults. `docs/devguide/soft-sector-floppy.md` has the detail.
+
 **Soft-sector controllers now format too, one track at a time — see §7.3.2.** The old rule here was that a short soft-sector image was *truncated, not unformatted*, because a soft-sector FORMAT writes address marks a raw `.DSK` cannot hold. That has been deliberately reversed for the WD177x `Write Track` path: the marks and gaps never land in the `.DSK`, but they do not need to — the controller *parses* them out of the streamed track to learn the geometry, then writes only the payloads. So a blank soft-sector disk is now unformattable-until-FORMAT in exactly the way a hard-sector one is, with one difference recorded below.
 
 *Modeled on `simh.mdsk/Altair8800/altair8800_dsk.c` (© 2025 Patrick A. Linstruth) — our own prior art, not another project's.*
@@ -1023,9 +1072,11 @@ A cassette has exactly one thing a disk has not: **a position**. It is not that 
 
 A hard-sector image carries no per-track geometry, so its whole geometry is a set of card constants declared once at mount (§7.3). A **soft-sector** image is different in kind: sector size, sector count and even density can vary from track to track, and none of it is in the `.DSK` — it lived in the address marks and gaps that a raw image throws away. So the geometry cannot be a mount-time constant. **The decision (2026-07): per-track geometry is established in real time, and the WD177x `Write Track` command is the only thing that establishes or mutates it.** `DiskImage::setTrackFormat(t, h, fmt)` is that one mutator; `Write Track` streams a whole raw revolution into the drive, the drive parses the marks back out to derive `TrackFormat{density, sectors, sectorSize, startSector}`, calls `setTrackFormat`, and writes the payloads. Density comes from the controller (the WD `DDEN` pin, `Wd17xx::doubleDensity`) — the chip is the single source of truth, so it **hands its own density to the drive's `Write Track` commit** and the drive keeps no density of its own; everything else comes from the stream. The density is a value of its own and is not read from the data rate (`Wd17xx::dataRateBits`), because the rate does not give it: a 5.25″ double-density track runs at 250 kbit/s, the 8″ single-density rate. Because the density is read per track, one double-density controller formats a **mixed** disk from the guest's per-track density bit — SD track 0, DD tracks 1-76. Reads and writes never change geometry — they validate against what a track *records*, and an unformatted / out-of-range track is **Record Not Found**, exactly as bare media reads back. A track read at the wrong *density* is Record Not Found too on a board that turns on the chip's density check (`Wd17xx::setDensityChecked` — the VersaFloppy, whose DDBIOS finds the disk type by trying each density in turn, the Tarbell DD, and the Cromemco 16FDC and 64FDC).
 
-This is what makes a blank soft-sector disk formattable (`MOUNT … CREATE` → the guest's FORMAT lays down each track), an already-formatted disk usable with no FORMAT (the size probe establishes the *initial* geometry), and the double-density mixed disk — SD track 0, DD the rest — fall out of the same mechanism (the Tarbell #2022 formats one with `DFORMAT`, each track's density taken from its `OUT FC` density bit). It rests on one invariant: **FORMAT writes tracks 0→N in ascending order**, so when a track is (re)formatted to a larger geometry, the tracks after it in the running-sum offset layout (`rebuild()`) have not been written yet or are about to be overwritten — nothing valid is clobbered. Every real Tarbell format program formats ascending (`pd2/FORMAT.ASM`, `pd2/DFORMAT.ASM`). An out-of-order or cross-density reformat of a *populated* disk would need the tail shifted first; that is deferred. Growth is `setExtendsOnWrite(true)` with a **dynamic** `geometryBytes_` cap that rises as each track is formatted, the soft-sector twin of the hard-sector §7.3 rule.
+This is what makes a blank soft-sector disk formattable (`MOUNT … CREATE` → the guest's FORMAT lays down each track), an already-formatted disk usable with no FORMAT (the size probe establishes the *initial* geometry), and the double-density mixed disk — SD track 0, DD the rest — fall out of the same mechanism (the Tarbell #2022 formats one with `DFORMAT`, each track's density taken from its `OUT FC` density bit). **A track that changes size moves the tail.** The image is the tracks end to end (the running-sum offsets of `rebuild()`), so a Write Track that makes a track larger or smaller moves the start of every track after it. `setTrackFormat` moves those bytes the same distance and resizes the file to match, so every other track keeps its data in any write order: a whole-disk FORMAT, Jade's FORMAT `*` (tracks 0–1 only), or one reformatted track. A whole-disk reformat to a smaller layout (DD → SD) therefore ends at the smaller layout's size, and the next mount reads that layout from the size. A blank disk has no tail, so nothing moves. This replaced an earlier rule that FORMAT writes tracks in ascending order, which held for a blank disk and failed for a reformat to a smaller layout: the file kept its old size, and the next mount read the old layout. Growth is `setExtendsOnWrite(true)` with a **dynamic** `geometryBytes_` cap that rises as each track is formatted, the soft-sector twin of the hard-sector §7.3 rule.
 
 This deliberately reverses the old wall — `Write Track` on a raw `.DSK` used to set **WRITE FAULT** on the grounds that the marks and gaps had nowhere to go (recorded at `chips/wd17xx.h` "the whole track"). They still have nowhere to go, and that is fine: the controller reads the geometry *out of* the stream and stores only payloads. The fault now means only what it should — an empty drive, or a controller that does not implement formatting. **The mechanics — the format FSM, the wait-synced `trackImageBytes(rate)` budget, the density model, the flat-`.DSK` limitation and the deferred work — live in `docs/devguide/soft-sector-floppy.md`; this section is the decision and the reasoning, not the how-to.** Controllers: the Tarbell #1011 (single density) and #2022 (mixed SD/DD, and it reads plain SD media too), and the **SD Systems VersaFloppy**, which formats **all ten** SD Systems formats via `Write Track` — five geometries (8″/5.25″ × SD/DD, plus 8″ DD-256) × single/double sided. Its 5.25″ media spins at 300 RPM, so the revolution budget generalized from `rate/48` to `rate / (8 × rev/s)` — the one shared-code change the VersaFloppy needed; everything else was board-local, as the checklist promises. *Modeled on `simh.mdsk/.../wd_17xx.c`, our own prior art.*
+
+**Read Track builds the track (2026-11, #937).** The same wall stood for `Read Track`: a raw `.DSK` has no gaps, so the command returned no bytes. A real 179x returns the whole revolution, and a guest that decodes a track (IMDW's `RTRACK`) had nothing to read. The decision has two parts. The drive keeps the ID fields that a format writes in a list for each track, in memory. Each entry holds C, H, R, N and the deleted mark, in the order round the track. `Read Track` builds one revolution from that list, the payloads and the IBM standard gap lengths. The gap lengths are the only bytes that are made up. A guest that formatted with its own gaps reads back the standard ones, and every ID byte, mark and data byte is what it wrote. The list is kept for the session only. The list is not in the `.DSK`. After a remount or a `RESTORE`, and on a track not formatted in this session, the IDs are made up from the geometry, as before. The list also makes Verify, Read Address and the sector commands see what was formatted, which is the hardware's answer. The mechanics and the gap table are in `docs/devguide/soft-sector-floppy.md`.
 
 ### 7.4 `Display` and `Audio` — SDL
 
@@ -1064,7 +1115,7 @@ Two constraints that are painful to retrofit:
 
 **Keystrokes from an SDL window are an *input*** — they go through the recorded event queue like everything else, or replay breaks the first time a Dazzler game is involved.
 
-**The `Joystick` service — built 2026-07-24.** A Dazzler game's *other* input is a joystick, and it is a host service of its own (`host/joystick.h`), the input analogue of `Display`: a board reads cached stick axes and buttons, and where those come from — a USB gamepad, the keyboard, or nothing — lives behind the seam, so the board (the **Cromemco D+7A**, which reads one or two JS-1 consoles) never touches SDL and a headless build reads every stick centered. It is polled once per slice from `pump()`, never inside a bus cycle, exactly as the `Display` is. It also sharpens the note above: a video window is a *keyboard* only when it ought to be. `[display] keyboard = none` makes a display-only window (a Dazzler) route its keystrokes to the joystick's keyboard fallback rather than the console — so a game's keys drive the stick instead of landing at the CP/M prompt — while `Ctrl-E` still stops the guest and hands back the monitor, like the close box. A Sol-20 window stays a console keyboard (`keyboard = console`, the default).
+**The `Joystick` service — built 2026-07-24.** A Dazzler game's *other* input is a joystick, and it is a host service of its own (`host/joystick.h`), the input analogue of `Display`: a board reads cached stick axes and buttons, and where those come from — a USB gamepad, the keyboard, or nothing — lives behind the seam, so the board (the **Cromemco D+7A**, which reads one or two JS-1 consoles) never touches SDL and a headless build reads every stick centered. It is polled once per slice from `pump()`, never inside a bus cycle, exactly as the `Display` is. It also sharpens the note above: a video window is a *keyboard* only when it ought to be. `[display] keyboard = none` makes a display-only window (a Dazzler) route its keystrokes to the joystick's keyboard fallback rather than the console — so a game's keys drive the stick instead of landing at the CP/M prompt — while `Ctrl-E` still stops the guest and hands back the monitor, like the close box. A Sol-20 window stays a console keyboard (`keyboard = console`, the default). The second client is **`edacvs`**, which reads two MSX joysticks through the I/O ports of its AY-3-8910. The two boards share the setting that names a host device (`host/joystick_strap.h`), so `auto`, `keyboard` and a number have the same meaning on both. The adapter is an add-on that EDA did not make, so its default is `none`, and with `none` the board does not poll the service.
 
 **The `Audio` service — built 2026-10-01.** The sound half of the seam (`host/audio.h`), with three backends as the joystick has: `SdlAudio` in a windowed build, `NullAudio` headless (a speaker that is not plugged in), a stub in tests. Its first client is the **Cromemco D+7A**, which plays a JS-1 speaker from a D/A latch; its second is the **Newtech Model 6 Music Board**. Three decisions shape it, and each is the answer to a way it could have gone wrong:
 
@@ -1074,7 +1125,9 @@ Two constraints that are painful to retrofit:
 
 **`Speaker` — the part every D/A-driven speaker shares (built 2026-10-02).** The second client, the **Newtech Model 6 Music Board**, is the same case as the JS-1 speaker: a latch into a D/A that a program writes in a timed loop. So the code that was inside the D+7A moved to `host/speaker.h`, and both boards hold one `Speaker` for each voice. A board calls it in two places: `edge(t, level)` from `write()`, and `pump(clock, wired)` from `Board::pump()`. It owns the `LevelPcm`, the "has the guest driven it in the last half second" test, the cushion and the deep-queue drop, and the text `SHOW` prints. The address of a `Speaker` is its `Audio::Owner`. **The service is injected once**, `Speaker::setAudio()`, and not once for each board type: a third board with a speaker adds nothing to the composition root. One thing is new with the second client: `setAcCoupled(cornerHz)`, a one-pole high-pass for a board with a capacitor between the D/A and the amplifier (the Model 6's C7). It is off for the D+7A, whose sound is unchanged. Time that is not played counts as time for the capacitor to settle, so the next sound starts from 0 V.
 
-A chip that makes sound from its own model (a speech or music chip) is a further client of the same service: it renders its own PCM and pushes it, and none of the three rules change.
+A chip that makes sound from its own model (a speech or music chip) is a further client of the same service: it renders its own PCM and pushes it, and none of the three rules change. The **SC-01** (`ss100`) and the **AY-3-8910** (`edacvs`) are such chips. The AY-3-8910 has registers that a guest can read back, so its two sides are separate. The registers change in the bus cycle, and `write()` also queues the value with its T-state. `render()` then applies the queue at those times. When nobody can hear the chip, the board calls `skipTo()`, which moves the generators over the same time and makes no samples. The AY-3-8910's output is never negative, so the board, and not the chip, removes the steady level, with the high-pass filter of its speaker circuit.
+
+**`Volume`: the last step before the device (built 2026-11-22, issue #964).** Every sound board has a `volume` property, in dB from −40 to +24. `host/volume.h` holds the code, and each voice holds one `Volume`. A `Speaker` applies it to every sample it pushes, the cushion included. The PAiA SS-100 applies it after its output filter. **It is a host setting, not part of the board.** It changes no register and no timing, and a guest cannot see it, so a SNAPSHOT does not carry it. Volume control on the real boards (the SS-100's control word) stays in the board model. **A soft limiter is always on.** Up to 0.9 of full scale a sample goes through unchanged. Above that point a `tanh` curve bends it towards full scale, and the sample never reaches past it. The limiter looks at one sample at a time and keeps no state. Because of this, it cannot pump, and the sound does not depend on how the slices are cut. The limiter replaced the hard clamps to 16 bits. With it, `LevelPcm::kGain` went from 64 to 256, so a full-swing D/A level now uses the whole 16-bit range. The old value kept 12 dB free for two voices to add up. The host mixer clips such a sum in any case, and a user who plays two voices at once can lower `volume`. On the Newtech the first edge after silence is twice full scale until the AC coupling settles (about 0.2 s). The limiter holds that edge at full scale, and it does not wrap.
 
 **Closing the window stops the guest; it does not quit the process** (built 2026-07-18). The window is an operator's control like ATTN, and it lands you in the same place: the run loop asks the display once per slice (`Display::takeQuitRequest()`, consuming exactly like `Console::takeAttn()`), stamps `StopReason::WindowClosed`, and gives back the prompt with the machine untouched. The *display* is asked; the display does not stop the machine — a board's `pump()` must never be able to halt the backplane it sits in, so the only thing that acts on the answer is the run loop, which is the only thing that can stop a machine at all.
 
@@ -1082,7 +1135,7 @@ A chip that makes sound from its own model (a speech or music chip) is a further
 
 ### 7.5 `Clock` — the single source of time
 
-Nothing in the simulator may call `std::chrono::now()` except this. Time is measured in **T-states**, never milliseconds, and it advances only when the CPU retires an instruction — by exactly the count the CPU reported, **plus the wait states any board held READY for** during that instruction's cycles. That is what makes replay deterministic, and it is why the UART's idea of when a character has finished going out is derived from the very instruction stream the guest is timing it against; the two cannot drift.
+Time that a guest can measure comes from this, and never from `std::chrono::now()`. The exception is a source that keeps real time, and it goes through `HostTicker` or `BusClock`, below. Time is measured in **T-states**, never milliseconds, and it advances only when the CPU retires an instruction — by exactly the count the CPU reported, **plus the wait states any board held READY for** during that instruction's cycles. That is what makes replay deterministic, and it is why the UART's idea of when a character has finished going out is derived from the very instruction stream the guest is timing it against; the two cannot drift.
 
 **Wait states are pushed, never polled.** The core's T-state table cannot know that a slow board held READY (PRDY/XRDY) low and made the CPU idle in Tw; only the board knows. So a board calls `Board::holdReady(n)` from its own `read()`/`write()`, the bus adds it up (`Bus::addWaitStates()`), and the run loop takes the sum at the instruction boundary (`Bus::takeWaitStates()`) and adds it to `StepResult::tStates` before `advance()` — the same for a DMA master's cycles. A board that never holds READY costs nothing, as with pINT and pHOLD (§4.4). A bus cycle that no instruction ran — the monitor's `IN`/`OUT` — takes no time, so a run discards what is left over before it starts, and a cycle breakpoint that rolls an instruction back discards it too. The D+7A is the first board that uses it (5.5 µs on every analog cycle, issue #619).
 
@@ -1092,7 +1145,15 @@ The crystal is on the **CPU card** (§3, §8), so the card publishes its `clock_
 
 **A board's real-time source is not the CPU's crystal** (issue #825). The crystal does not leave the CPU board. The one exception is the bus's 2 MHz CLOCK (pin 49), which every CPU board supplies at 2 MHz at any processor speed. A source that keeps real time, such as the 60 Hz mains or a divider off the bus CLOCK, therefore counts host time. The board reads host time through an injected function, and a test sets it. A board on this rule uses a `HostTicker` (`src/core/hostticker.h`), which keeps the schedule in host time. With a crystal set, the tick is a `Clock` deadline at the exact T-state, because the run loop holds T-states to real time. Flat out, the board's `pump()` sets the tick when host time says it is due. The 88-VI/RTC and the RTC-100 (issue #827) use it. `docs/boards/mits-88virtc.md` has the details.
 
-**Pin 49 has one model, `BusClock`** (`src/core/busclock.h`, issue #836). The bus owns it, and a board reads it as `bus.busClock()`. It counts 2 MHz ticks of real time. With a crystal set, it counts T-states, so a paced run is exact and repeatable. Flat out, it counts host time, one tick for each 500 ns. If the machine stops at the monitor, the next run slice moves the count forward to host time. `BusClock` also holds the host-time function for pin 49, so a test sets host time there. Only a source that the hardware wires to pin 49 uses `BusClock`. The SS-1's 8253 counts its ticks, and the 88-VI/RTC's `clock` source (CF, CLOCK ÷ 200) reads its host time. A source with its own crystal keeps its own clock. For example, the RTC-100's MSM5832 has its own 32.768 kHz crystal.
+**A tick that the guest times its I/O against follows emulated time when flat out** (issue #1025). A clock/calendar keeps its own clock, as above. A tick that a guest counts while it waits for a disk must use the same time as the disk, and a disk turns in T-states (§7.5.1). Flat out, the tick therefore comes every `hz / rate` T-states, with `hz` at 2 MHz. The guest sees one consistent 2 MHz machine, and the host runs it as fast as it can. Paced, nothing changes, because T-states are real time. `HostTicker::followEmulatedWhenFree()` gives this behavior. The POLY 88 line clock (`polycpu`) uses it, because the disk ROM waits 60 ticks for the motor while each sector pulse counts its timeout down.
+
+**Pin 49 has one model, `BusClock`** (`src/core/busclock.h`, issue #836). The bus owns it, and a board reads it as `bus.busClock()`. It counts 2 MHz ticks of real time. With a crystal set, it counts T-states, so a paced run is exact and repeatable. Flat out, it counts host time, one tick for each 500 ns. If the machine stops at the monitor, the next run slice moves the count forward to host time. `BusClock` also holds the host-time function for pin 49, so a test sets host time there. Only a source that the hardware wires to pin 49 uses `BusClock`, with one exception below. The SS-1's 8253 counts its ticks, and the 88-VI/RTC's `clock` source (CF, CLOCK ÷ 200) reads its host time. A source with its own crystal keeps its own clock. For example, the RTC-100's MSM5832 has its own 32.768 kHz crystal.
+
+**The exception is the frame of `edacvs`.** Its TMS9918A has its own crystal, and the board works out the frame number from the `BusClock` count. It uses the count only as a real-time clock that is exact when paced and correct when flat out. `HostTicker` does not fit, because it counts its period from the moment it starts. A guest that turns the interrupt off and on more than 60 times a second would never see a frame. The board looks at the count before each access to the video chip, and queues a `Clock` deadline only while an interrupt can come. For this reason a `HLT` with no such interrupt still stops the machine.
+
+**Pin 49 stays on host time when flat out** (issue #1026). The guest uses these sources to keep the time of day. Examples are an MP/M tick from the SS-1's 8253, and the 88-VI/RTC. In emulated time, such a tick runs at the speed of the host, which is the fault that issue #836 fixed.
+
+The cost is that a guest which times disk I/O with an 8253 counter sees two different rates when flat out. No guest is known to do this, and a machine with `clock_hz` set does not have the mismatch. If a guest needs emulated time, make the change on its board, as `polycpu` does. `BusClock` is one count for the whole machine, and a change there changes every board that reads it.
 
 ```cpp
 class Clock {
@@ -1128,7 +1189,7 @@ Two properties the boards depend on:
 
 And the poll had to go, because it was never how the machine worked (§4.4): a bus does not interrogate a card for its interrupt status. A card **pulls pin 73 and holds it**. Take the poll away and the board is left holding a deadline it has no way to be present for:
 
-> A 6850 with the transmit interrupt jumpered raises IRQ when its shift register drains. **Nobody touches it. No bus cycle happens.** And the guest is sitting in a `HLT` waiting for precisely that interrupt. If the only way the card can act is to *be asked*, and the only thing that would ask is the CPU that is halted waiting for it, **then nothing ever happens again.**
+> A 6850 with the transmit interrupt jumpered raises IRQ when its transmit data register empties. **Nobody touches it. No bus cycle happens.** And the guest is sitting in a `HLT` waiting for precisely that interrupt. If the only way the card can act is to *be asked*, and the only thing that would ask is the CPU that is halted waiting for it, **then nothing ever happens again.**
 
 That is not hypothetical — `tests/test_sio2.cpp` runs exactly that machine, and it is the test that fails without a queue.
 
@@ -1212,11 +1273,13 @@ A chip knows nothing about S-100. It has a clock, some pins, and (if it moves by
 - **The CPU card WRITES to the Clock, and that makes re-attaching a card a publish** (issue #34, 2026-07-18). Every other card *reads* the clock and is happy to be handed a different one; this card pushes `clock_hz` and `idle` **into** it. A machine file is assembled into a scratch `Machine` so a bad file cannot damage a running one (§10), so the card announced 2 MHz to the *scratch* Clock and `Machine::replaceWith` then moved it onto the real backplane — whose Clock had never heard of it. `SHOW cpu0` read `2000000` off the card while the run loop free-ran, and **both were telling the truth about different objects**, which is the worst shape a bug can take. The invariant is *this card's clock knows what this card told it*, and it is kept where it can be broken: `Board::attachClock` calls a virtual `clockAttached()`, and the CPU cards republish there.
   - **It survived because every test set the crystal at the monitor.** `SET cpu0 clock_hz=...` runs on a card already on the real backplane, and `CONFIG LOAD` powers the machine again afterwards and republished by luck — so the one road nothing drove was the one every operator takes: put it in the file, start the simulator. A property that can be set two ways needs a test for **each** way, and the file is the way that matters.
 - **Idle detection** — **BUILT, 2026-07-13** (Patrick), and it is the CPU card's `idle` property, on by default. It is the *second* sleeping policy and it is **orthogonal to the first**: `free()` asks "do we keep time?", `idle()` asks "do we stand down when there is nothing to do?". Both live on the Clock because that is where the run loop already goes to ask whether to sleep, and both are published by the card that carries the crystal (`boards/mits-88cpu.cpp`). `SET cpu0 idle=off` gets the spin back. **No hardware behaves differently — only the host sleeps, and the guest cannot tell.** Measured: 8 MB CP/M at `A0>` went from **100% of a core to ~3.5%**.
-  - **The signals are three, and all must hold**: the guest **said** nothing (`Console::written()`), **received** nothing (`Console::consumed()`), and came to the keyboard and found it **empty** at least once every 32 instructions (`Console::hungry()`). Then, and only then, once it has been that way for an unbroken **20 ms**, the loop naps 4 ms per slice.
+  - **The signals are three, and all must hold**: the guest **sent** nothing on any line (`Console::written()` plus `ByteStream::txBytes()` on every line), **received** nothing on any line (`Machine::rxBytes()`), and read an empty line's status at least once every 32 instructions (`Board::emptyPolls()`). Then, and only then, once it has been that way for an unbroken **20 ms**, the loop naps 4 ms per slice. `Machine::lineActivity()` sums the sent bytes and the empty reads over the backplane.
+  - **Waiting is counted at the guest's own status read, at the chip the guest addressed** (issue #948). The first cut counted only the host console (`Console::hungry()`). A guest waiting on a 2SIO's port B, with port A on the terminal, napped while it timed an XMODEM ACK; with port A on `serial:` or `socket:` nothing ever napped, and CP/M at `A>` held a core. Counting `readable()` in the stream was tried and rejected: a chip also asks its stream to keep its own receiver current (`Sio2Port::refresh` looks at both 6850s after any access), and that is not the guest waiting. So each chip counts its status read that finds the receive flag clear (`Mc6850`, `Intel8251`, `Sig2651`, `Tms5501`, `BitSerialLine::rx`, `Uart1602::statusRead`), and a board with no chip counts at its own status read. **Sending** is counted in the stream (`ByteStream::write()` is non-virtual and counts before `doWrite()`), because only the guest writes to a line; only the outermost stream of a unit is read, so a decorator is not counted twice.
   - **"Any data read resets the counter" is the load-bearing clause, exactly as this section always said.** A guest receiving XMODEM *down the console line* is the counter-example that breaks every simpler rule: at 76,800 bps it waits 130 µs for each byte, polling an empty keyboard hundreds of times per slice, and it prints nothing for a whole 128-byte block. By "is it polling?" alone it **is** a prompt — and a first draft that judged it on the poll ratio alone napped straight through a fed console at 4.3% of a core, which would have dragged 7.7 kB/s down to 250 B/s. The difference between a parked machine and a working one is not how it polls; it is that **bytes are arriving**. So a byte crossing into the guest resets everything.
   - The 20 ms **warmup** is the belt to that braces: sub-millisecond gaps inside a transfer can never accumulate into a nap, while a human's gap before finding a key is effectively infinite. It costs a prompt nothing anyone can perceive (measured `DIR` round trip: 13 ms, nap and all).
   - **A paced run never naps** (issue #606). The two policies ask different questions, but the run loop takes only one sleep per slice. With a crystal set, the throttle already sleeps for most of every slice, and it is the sleep that keeps the time. The nap used to be taken *in place of* the throttle: at 2 MHz a 2,000-instruction slice is about 8 ms of guest time and it got a 4 ms nap, so a guest at a prompt ran **1.3 times its crystal** and counted a timeout short. The rule is one pure function, `mayNap` (`cli/monitor.h`), and the `--mcp` free run follows the same rule. `tests/acceptance/clock-idle-pace.exp` measures it on a pty.
-  - It applies **only when a unit holds the console and stdin is a terminal**. That is the nap's gate alone; the throttle asks only for a crystal (#731). Under `-s` or a pipe the keyboard is a script, and the run loop's existing end-of-input logic (`starved()`, §7.2) is what ends the run there. `hungry()` and `starved()` are **deliberately different counters**: empty, versus empty *and ended*. Merging them re-introduces the bug that killed a cassette load three slices in.
+  - **Where the console is does not matter** (issue #948). Before, the nap applied only when a unit held the console and stdin was a terminal. Now the one case left out is a host console fed by a pipe or `-s`: the keyboard is a script, and the run loop's end-of-input logic (`starved()`, §7.2) is what ends the run there. A run with no host console line may nap. The throttle asks only for a crystal (#731). `hungry()` and `starved()` are **deliberately different counters**: empty, versus empty *and ended*. Merging them re-introduces the bug that killed a cassette load three slices in.
+  - **A tape or `file:` reader paced to a wall-clock baud now naps between bytes** when the gap is over 20 ms (under about 500 baud). A byte is then read up to 4 ms late, but both streams keep an absolute schedule (#117), so the load time does not change. `SET cpu0 idle=off` gets the old behavior back for anyone this changes.
 
 ---
 
@@ -1230,7 +1293,11 @@ A chip knows nothing about S-100. It has a clock, some pins, and (if it moves by
 - Endpoints: `console` | `socket:PORT` (listening) | `socket:HOST:PORT` (outbound) | `serial:/dev/tty.usbserial-X` or `serial:COM3` | `in:path` (reader) | `out:path` (punch) | `null`. **All of them are built** — `console`, `null`, `loopback`, `scripted`, `socket:`, `serial:` and `in:`/`out:`. (This line read "Built so far: `console`, `null`, `loopback`" long after that stopped being true, which is why the monitor's help text for CONNECT is now *generated* from the resolver's own `endpointHelp()` rather than written out here or in `commands.cpp`.) The resolver **names the legal forms when you ask for one it does not know**, rather than failing as though you had mistyped it.
 - Exactly one unit may hold `console` at a time; the monitor arbitrates. **Connecting a second STEALS it and says who from** — two boards reading one keyboard would each get half the characters, which is not hypothetical: it is what happens the first time a machine has two 2SIOs and you forget.
 
-  One routine takes the console, `takeConsole()` in `cli/monitor.cpp`. It asks a test which units hold the console. The CLI's test is "the unit is connected to `console`". Under `--mcp` the holder shows `scripted`, so the MCP server gives the monitor a second test as well: "the unit's line is the session's console line". `CONNECT` and `SHOW CONSOLE` use the same test, and `CONNECT` takes the console during the command (issue #779).
+  One routine takes the console, `takeConsole()` in `cli/monitor.cpp`. It asks a test which units hold the console. The CLI's test is "the unit is connected to `console`", with or without a tap. `endpointIsConsole()` in `host/endpoint.h` is that test, and no code compares an endpoint with the text `console` to find the holder: `console|FILE` is a holder that such a compare misses (issue #1098). Under `--mcp` a holder with no tap of its own shows `scripted`, so the MCP server gives the monitor a second test as well: "the unit's line is the session's console line". `CONNECT` and `SHOW CONSOLE` use the same test, and `CONNECT` takes the console during the command (issue #779).
+
+  `CONNECT` opens the endpoint first and takes the console second. A tap can fail to open, and a `CONNECT` that fails must leave the console with the unit that has it.
+
+  `SET ... connect=` and `BOARDS ADD ... connect=` wire a unit too, so they follow the same order (issue #1100). `Monitor::takeConsoleFor()` is the one path to `takeConsole()` for all three commands. On some boards, such as `lpc` and `fdcplus`, `connect` is a setting of the board, and `unitWiredBy()` finds the serial unit that it wires. The MCP tools `connect` and `board_set` take the console for the session after the same step. The machine-file loader takes nothing, and it refuses a file with two consoles.
 - Disk images are buffered and written back. **The board** probes the image size against the formats *it* knows and declares the layout to `DiskImage` (§7.3); `media = ...` forces the choice when the size is ambiguous, and **the choices belong to the card**: an 88-DCDD takes `8in` and `fdc8mb`, an 88-MDS takes `minidisk`. Naming another card's medium is an error, not a probe — the two controllers are register-compatible (`docs/boards/mits-88mds.md`), so nothing else would have caught it. `readonly` supported (the real board's write-protect).
 
 ---
@@ -1306,11 +1373,13 @@ MEMORY
                                     means PUT IT HERE for both: on a HEX file it moves
                                     the image so its FIRST DATA RECORD lands there,
                                     wrapping modulo 64K. ROM is the burner (10.2).
-  SAVE <file> <range> [FORMAT=BIN|HEX]
-                                    The NAME decides -- .HEX writes Intel HEX, anything
-                                    else writes a flat binary -- because SAVE cannot
-                                    sniff a file that does not exist yet. FORMAT=
-                                    overrides.
+  SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL|PRN|ASM] [ENTRY=<addr>,...] [CPU=8080]
+                                    The NAME decides -- .HEX writes Intel HEX, .OCT and
+                                    .PRN write listings, .ASM writes 8080 source
+                                    (10.3.3), anything else writes a flat binary --
+                                    because SAVE cannot sniff a file that does not exist
+                                    yet. FORMAT= overrides. ENTRY= and CPU= are for ASM
+                                    only. A word it does not know is refused.
   DUMP [<addr>|<range>] [WIDTH=16]  hex + ASCII. A bare <addr> runs to the END OF ITS
                                     PAGE (D 0001 -> 0001-00FF); bare DUMP continues
                                     from there. Page-aligned in and out, so the rows
@@ -1431,12 +1500,15 @@ altairsim [options] [<machine>]
 
   -s, --script <file>  run a command script, then exit with its status.  (was `-c`)
   -x, --exec <cmd>     run one monitor command (repeatable), then exit.
+                       -x and -s stop at the first command that fails.
   -i, --interactive    after --script/--exec, stay in the monitor.
       --mcp            MCP server on stdio.
   -v, --version        -h, --help
 ```
 
 `-s script.cmd` is the CI/regression entry point: a script that fails exits non-zero. `-x` is the same thing for one-liners, which is what makes a bug report reproducible in a single pasteable line.
+
+**`-x` and `-s` stop at the first command that fails** (issue #916). A refused `SET` leaves the old value in place. Each command after it would run on a machine that is not the one the caller wrote, and its output would be wrong with nothing to say why. Until #916 the run went on, and only the exit status said that something failed. A run whose output went to a log that nobody read looked like a run that worked. `Monitor::repl()` judges each line alone (`failed_` is sticky, and a failed `startup` entry may already have set it), prints `Stopped: that command failed. The commands after it did not run.` and breaks. This is the same rule that `--set` follows, one level down. A failed `--set` already stops the launch, and a failed `-x` already skips `-s`. Commands typed at the prompt, a `DO` file and a `startup` list still run every line, because a person sees each result as it comes. A `DO` given as an `-x` line counts as failed if any of its lines failed, so `-x` stops after it.
 
 **`--set "<id> <key>=<value>"` is a `SET` that runs before `startup`** (issue #736). `startup` runs before `-x` and `-s`, so on a machine whose file says `startup = ["RUN FF00"]` a `-x "SET cpu0 clock_hz=2000000"` arrives after the guest has booted. `--set` is the same command, given to the same `Monitor::exec`, at the one point where it is still in time: immediately before `startup`. The order on a plain launch is banner, `~/altairsim.ini`, `--set`, `startup`: the banner reports the machine as the file or the built-in made it, and the operator's ini file and then the command line change that, each on a line of its own, with the command line last so that it wins. It takes the text of a `SET` and nothing else, so there is no second grammar and no key that works in one place and not the other. Each one is echoed behind `set>`, as `startup>` and `ini>` echo theirs. One that fails stops the program with exit 2 before `startup` -- a wrong key must not boot the machine with the setting the operator meant to change. The machine file is not written.
 
@@ -1458,7 +1530,7 @@ The first two built-ins were honest about having **no CPU card**, because there 
 
 | | |
 |---|---|
-| `default` | 56K RAM at `0000-DFFF`, **and the real DBL 4.1 boot PROM at `FF00`**. What you get with no arguments. |
+| `default` | 64K RAM at `0000-FFFF`, **and the real DBL 4.1 boot PROM at `FF00` on its own board, `prom0`**. The PROM answers reads at `FF00-FFFF`. Writes there go to the RAM under it. What you get with no arguments. |
 | `original` | 256 bytes of RAM and no ROM at all — the Altair as it actually left Albuquerque. |
 
 **`default` carries the boot PROM, and `original` carries the period accuracy.** A bare Altair 8800 had no ROM at all — you toggled the bootstrap in from the front panel, and the DBL PROM only existed if you had bought the disk system. Having `original` frees `default` to be a different thing: *the machine you actually want when you type `altairsim` and nothing else.* On a real disk Altair the PROM was there, and a default with an empty `FF00` is a machine you must repair before it is any use — which is the opposite of what a default is for. So `altairsim` followed by `D FF00` shows you the boot loader, as it should.
@@ -1531,7 +1603,7 @@ Three things fall out of this, and they are the reason it is the right shape:
 - **`BOOT`'s special-casing disappears.** No verb needs to know what a "boot device" is, and a new disk controller written next year needs no monitor change to be bootable.
 - **It is transparent.** `SHOW MACHINE` prints the startup commands; `CONFIG SAVE` round-trips them verbatim. Nothing happens that the user cannot see written down.
 
-**"Anything you can type" has to be literally true, or it is a slogan.** A `startup` entry is a command line, and a command line **quotes its filenames** — the monitor's tokenizer requires it, because every period artifact in the tree has a space in its name (`4K BASIC Ver 3-1.tap`). For a long time the array parser toggled on every `"` with no escape handling, so `MOUNT acr0:tape \"...\"` was silently cut at the backslash and the machine came up with an empty recorder. The one thing `startup` exists for could not be expressed. `\"` and `\\` are now understood on both sides — and **any other escape is refused rather than quietly eaten**, so a Windows path written with single separators fails here instead of somewhere else, later, as a shorter and wrong path.
+**"Anything you can type" has to be literally true, or it is a slogan.** A `startup` entry is a command line, and a command line **quotes its filenames** — the monitor's tokenizer requires it, because every period artifact in the tree has a space in its name (`4K BASIC Ver 3-1.tap`). For a long time the array parser toggled on every `"` with no escape handling, so `MOUNT acr0:tape \"...\"` was silently cut at the backslash and the machine came up with an empty recorder. The one thing `startup` exists for could not be expressed. `\"` and `\\` are now understood on both sides — and **any other escape in a `"..."` entry is refused rather than quietly eaten**, so a Windows path written with single separators fails here instead of somewhere else, later, as a shorter and wrong path. A `'...'` entry has no escapes: its text goes to the monitor as written.
 
 ### 10.0.2 `base` — a config file may be a DELTA on another machine
 
@@ -1540,7 +1612,7 @@ A CP/M machine is *the default Altair with a floppy in drive 0*. Before `base`, 
 ```toml
 [machine]
 name = "cpm22-8mb"
-base = "default"          # fp0, cpu0, sio0, dsk0 (88-DCDD), mem0 (56K + DBL PROM)
+base = "default"          # fp0, cpu0, sio0, dsk0 (88-DCDD), mem0 (64K), prom0 (DBL)
 
 startup = ["RUN FF00"]
 
@@ -1554,14 +1626,14 @@ id = "dsk0"
 
 **The base is named, never assumed** (Patrick, 2026-07-13). An implicit default was the other option and it is the wrong one: `original` is a machine **defined by what it does not have**, so it would have to *remove* a floppy controller, a 2SIO and nearly all of `default`'s RAM to describe a bare 1975 Altair, and **silence would stop meaning "nothing"**. A file with no `base` is a complete machine, exactly as before; one line at the top tells you what a delta starts from, and without that line the file *is* the backplane.
 
-The four `[[board]]` forms — **add** (`type` + a new id), **replace** (`type` + an id from the base), **modify in place** (no `type`), and **remove** (`remove = true`) — are documented in `docs/config.md`. Two of them are load-bearing:
+The four `[[board]]` forms — **add** (`type` + a new id), **replace** (`type` + an id from the base), **modify in place** (no `type`), and **remove** (`remove = true`) — are specified in `docs/manual/configuring.md`, and `docs/config.md` gives the reasons. Two of them are load-bearing:
 
-- **Replace exists because a list cannot be amended into a smaller one.** Regions are a *list*, so adding a 24K region to a base's 56K memory board would **overlap** it — two boards driving `0000–5FFF`, which is contention — not shrink it. Naming a card's `type` means *"this is the whole card now."*
+- **Replace exists because a list cannot be amended into a smaller one.** Regions are a *list*, so adding a 24K region to a base's 64K memory board would **overlap** it — two boards driving `0000–5FFF`, which is contention — not shrink it. Naming a card's `type` means *"this is the whole card now."*
 - **A duplicate id within one file is still an error**, and replace is scoped around that check on purpose. A second `[[board]]` with a copy-pasted id is a **typo**; the same thing against a base is **intent**. Conflating them would discard the one diagnostic that catches the commonest mistake in a hand-written machine file.
 
 **`CONFIG SAVE` never saves a `base`.** It writes the backplane it can see — every card, inherited or not — so a saved machine stands on its own. That is the only honest thing it can do, because a base may be a *file*, and a file can change under you.
 
-**This is what makes `default` a contract.** The machine `base = "default"` starts from is a front panel, an 8080, an 88-2SIO console, an **88-DCDD**, 56K, and the DBL PROM. Adding a card to it is no longer free — other files now depend on what is in it.
+**This is what makes `default` a contract.** The machine `base = "default"` starts from is a front panel, an 8080, an 88-2SIO console, an **88-DCDD**, 64K on `mem0`, and the DBL PROM on its own board, `prom0`. A file that puts a different boot PROM in replaces `prom0`, not `mem0`. Adding a card to it is no longer free — other files now depend on what is in it.
 
 > **Caution, and it must be in the docs:** `CONFIG LOAD` on a machine file now *executes commands*. Loading a `.toml` from an untrusted source runs whatever is in its `startup` list. Keep `startup` to monitor commands only, and say so out loud.
 
@@ -1660,16 +1732,83 @@ leading `NAME:` line comes from the label-only reverse map (`byAddr`), so an `EQ
 line; an operand is named by `operandName`, which prefers a label but falls back to any symbol
 with the value, so an `EQU` that is really an address (`BDOS`) still names its target.
 
-**Two formats, and absolute addresses only.** A **`.PRN`/`.LST`** is an assembler listing (CP/M
-`ASM`, Microsoft `M80`, DR `MAC` — one column geometry: address in columns 2–5, `=` in column
-7 marks an `EQU`, source at column 17). Because it marks an `EQU`, it tells a constant from a
-program label, and **only labels feed the reverse map** — otherwise a `BDOS EQU 5` makes
-address `0005` render as `BDOS`. A **`.SYM`** is the flat `HHHH NAME` symbol file DR `MAC`/`RMAC`
-write and `SID` reads; it has no label/constant distinction, so it feeds name→value only.
-(Microsoft **`L80` writes no `.SYM`** — it prints its map to the console. The `.SYM` is an
-assembler product, not the linker's.) A relocatable `M80` listing marks its addresses with a
-trailing apostrophe and is **refused, by the line** — a module-relative address referenced as
-if absolute is a silent wrong answer. A `.SYM` is post-link and absolute already.
+**Two formats, and absolute addresses only.** A **`.PRN`/`.LST`** is an assembler listing, in
+one of two column geometries. CP/M `ASM` and DR `MAC` put the address in columns 2–5 and the
+source at column 17, and column 7 marks a constant (`=` for an `EQU`, `#` for a `MAC` `SET`).
+Microsoft `M80` starts with a `MACRO-80` page header, puts the address in columns 3–6 and the
+source at column 33, and marks no constant, so an `EQU` is read from the source field. Both
+layouts show an `EQU`, so a listing tells a constant from a program label, and **only labels feed
+the reverse map** — otherwise a `BDOS EQU 5` makes address `0005` render as `BDOS`. A **`.SYM`**
+is the flat `HHHH NAME` symbol file DR `MAC`/`RMAC` write and `SID` reads; it has no
+label/constant distinction, so it feeds name→value only.
+(Microsoft **`L80` writes one too, but only with `/N/Y`** and only the globals: `FOO/N/Y/E` gives
+`FOO.COM` and `FOO.SYM`. Its `/M` map goes to the console, not to a file. DR `LINK` writes one with
+no switches, also only the globals.) A relocatable `M80`
+listing marks its addresses with a trailing apostrophe and is **refused, by the line** — a
+module-relative address referenced as if absolute is a silent wrong answer. A `.SYM` has no
+such mark, so it is not checked. From `MAC`, `LINK` or `L80` it is absolute already: `MAC` assembles
+to absolute addresses, and the linkers write the file after they link.
+
+`RMAC` writes its listing and its `.SYM` before the link, and marks the addresses in neither. The
+lines of its listing have the same layout as those of an absolute `MAC` listing. The loader has
+nothing to refuse on, so it accepts both files. The documents tell the user to load the linker's
+`.SYM` instead.
+
+**A label alone on its line has no address in an `ASM` or `MAC` listing.** A label in a block that a
+false `IF` skips looks the same, and it is not in the program. The loader needs proof of two things
+before it loads such a label:
+
+- **Its address.** This is the next address in the listing. An `EQU` prints a value, so it does not
+  count. An `ORG` prints the new address, so the label gets the address after the bytes above it. A
+  listing shows five bytes of a line at most. After five bytes or a `DS`, the old address is not known.
+- **Its block was assembled.** `IF`, `ELSE` and `ENDIF` divide the listing into parts, and so do the
+  `MAC` macro words. A part is assembled if one of its lines has an address, or if it is outside all
+  blocks. A part that has instructions and no address was skipped, and its labels are dropped.
+
+`SYMBOLS LOAD` names each label that the listing does not settle. A wrong name on an address is worse
+than a missing one. MAC's `.SYM` gives the true values for the test.
+
+### 10.3.3 Source from memory — `SAVE FORMAT=ASM`
+
+**The contract is the bytes.** `SAVE x.asm` writes source that Digital Research `ASM` assembles to
+the bytes that are in memory. A wrong guess about what is code makes the source harder to read. It
+never makes the bytes wrong. `tests/acceptance/save-asm.cmake` proves this with the `ASM.COM` on
+the CP/M disk, on a program that has every documented opcode.
+
+The writer is `core/asmsource.{h,cpp}`, a function of bytes, entries and symbols with no bus and no
+monitor. The comment at its top lists what `ASM.COM` was seen to accept.
+
+**Code is what a trace reaches.** The trace starts at the `ENTRY=` addresses, or at the start of the
+range. It follows `JMP`, `CALL`, `RST`, their conditional forms, and the next instruction. It stops
+at `RET`, `PCHL`, `HLT`, an undocumented opcode and the end of the range. All other bytes are `DB`.
+
+`SAVE` prints each `PCHL`, `HLT` and undocumented opcode that stopped it, and the `CALL`s that lead
+to each `PCHL`. The operator reads the report, adds an address to `ENTRY=`, and saves again. The
+simulator does not guess where a `PCHL` goes.
+
+- **The byte after a `CALL` is taken as code.** A subroutine that skips text after its `CALL` breaks
+  this rule, and its text is decoded as instructions.
+- **When two paths decode the same bytes differently, the lower address is the instruction.** A label
+  inside it is an `EQU`.
+- **An `LXI` operand is always a number.** It can be an address or a count, and the bytes do not say
+  which. A label there would be a false claim, and it would move with the `ORG`. This is stricter
+  than `DISASM`, which names any four-digit operand that matches a symbol (§10.3.2). A person
+  reads a listing, but `ASM` assembles source again.
+
+**A name heads a line only when it is known to be a label.** A label from a listing is. A `.SYM` file
+does not tell a label from a constant (§10.3.2), so its name heads a line only where the trace found
+a target. Any other `.SYM` name in the range becomes an `EQU`.
+
+A constant from a listing never heads a line, but it can name a target outside the range.
+`Sym::isConst` keeps the difference. A name that `ASM` would refuse is not used, and `SAVE` prints it.
+
+**Each label is on a line that has an address**: its instruction, its `DB`, or a `DS 0` for a second
+name. `ASM` prints no address for a line that holds only a label, and `SYMBOLS LOAD` cannot always find
+it from the other lines (§10.3.2). That round trip is how names survive a second `SAVE`.
+
+**8080 only.** The mnemonics, the flow table and `ASM` itself are 8080. Another processor, or none,
+is refused unless the operator types `CPU=8080`. All refusals come before the file is opened, so a
+command that is refused does not empty a file that exists.
 
 ### 10.4 Line editing and history
 
@@ -1759,6 +1898,14 @@ is a wait on the request queue, never a sleep — a request is served at once. `
 refused while it runs; a free run ends on `stop`, the StopReasons `run` stops on, or a `^C`, never
 on idle or a timeout.
 
+**A person can watch the calls, not only the console (`--tool-log`, issue #672).** The console
+mirror shows what the guest prints. It cannot show a `monitor` command, a `reset` or a breakpoint,
+and the client does not always show them. `--tool-log` writes one `>` line per `tools/call`, with
+its arguments, and one `<` block with the result text, cut at 24 lines. The output is a file or a
+watch-only mirror sink. It is the session's, not the machine's, so it outlives a CONFIG LOAD.
+`status` is left out for two reasons. The reader thread answers it, and only the worker thread
+writes the log. A client also polls `status` in a loop, and the call changes nothing.
+
 **MCP is a first-class interface, not a wrapper.** The monitor and MCP both sit on one `Machine` API and one `properties()` reflection layer, so they cannot drift. Any board added later is fully drivable from both without touching either.
 
 ---
@@ -1773,15 +1920,19 @@ Two complementary mechanisms, serving different needs.
 
 ### 12.1 The Host Bridge board (guest-initiated) — **BUILT**
 
-A board of our own design (`docs/boards/hostbridge.md`), documented to the same standard as any period card. It is an ordinary `Board` — it decodes two I/O ports, has `properties()`, and honors both resets. No bus special cases. (It does **not** serialize: `Board::serialize()` is designed and unbuilt, and no card implements it — see §4.)
+A board of our own design (`docs/boards/hostbridge.md`), documented to the same standard as any period card. It is an ordinary `Board` — it decodes two I/O ports, has `properties()`, and honors both resets. No bus special cases. It serializes a transfer in flight, as every board does (§13).
 
-It is also **the project's first genuinely new piece of hardware**, which makes it a real test of the board API rather than a rehash of a known card. The API held: it needed nothing.
+It is also **the project's first genuinely new piece of hardware**, which makes it a real test of the board API rather than a rehash of a known card. The API held for file transfer: it needed nothing.
+
+**The guest can also ask for a new crystal (#918).** `SET_CLOCK` takes a rate in Hz, and `GET_CLOCK` reports the rate in force; `SIMCLK.COM` is the utility. The crystal stays on the CPU board (§8): the bridge never writes the `Clock`. It holds the request, and `Debugger::run()` collects it through `Board::takeClockRequest()` at the end of the run slice, applies it with `setProperty(<cpu board>, "clock_hz", n)`, and answers through `Board::clockRequestDone()`. The property's own range check and `publishPolicy()` therefore run, exactly as for a typed `SET`, and `SHOW cpu0` cannot disagree with the clock. `RDY` reads clear while the request waits, so the guest learns the CPU board's real answer, a refusal included (`ERR` 0x09). Any command, and both resets, drop a request that has not been applied. The debugger's "no CPU board" answer is defensive only: `run()` returns `NoCpu` before it gets there.
+
+A rate that changes in the middle of a run is why the run loops pace with `CrystalPacer` (`src/cli/monitor.h`). It re-bases when the rate changes; without it, the monitor `RUN` and the MCP `run` tool kept the rate and start time of the run, and a switch from flat out to 2 MHz owed the guest every flat-out T-state, which froze it for many seconds.
 
 **Sandboxing is a hard requirement**, not a nicety: guest-supplied filenames resolve against a configured `hostdir` root and **cannot escape it** — no `..` component, no absolute path, no drive letter, and no symlink that resolves out. A guest program must never be able to write anywhere on the host disk. The card itself touches no file handle (§7): all of it lives in `src/host/hostdir.{h,cpp}`, where it is tested against a **real** filesystem with **real** symlinks, because a symlink escape cannot be tested against a fake one.
 
 The card sits at **0xB0**, and that number took a census. `0x30` was the obvious pick and it is wrong — the WD179X floppy controller defaults there and the Cromemco 64FDC sits on top of it, which is exactly the mistake AltairZ80 made with 0xFE. `B0–BF` and `D0–DF` are the only empty 16-port holes left in either catalog.
 
-Guest-side utilities (`R.COM`, `W.COM`, `HDIR.COM`) are ours, written in 8080 assembly and assembled **inside the machine** with the period toolchain — `ASM.COM` and `LOAD.COM`, off the CP/M disk. No cross-assembler, no host tooling: `cpm/hostbridge/*.ASM` reaches the disk by `PIP R.ASM=CON:` and is built from there, which is what the acceptance test does on every run.
+Guest-side utilities (`R.COM`, `W.COM`, `HDIR.COM`, `SIMCLK.COM`) are ours, written in 8080 assembly and assembled **inside the machine** with the period toolchain — `ASM.COM` and `LOAD.COM`, off the CP/M disk. No cross-assembler, no host tooling: `hostbridge/cpm/*.ASM` reaches the disk by `PIP R.ASM=CON:` and is built from there, which is what the acceptance test does on every run.
 
 **Every disk operation in them is a BDOS call** — no BIOS entries, no `IN`/`OUT` to a controller, no assumption about a DPB, a sector size or a skew table. That is what makes one `R.COM` work on an 8″ 88-DCDD, an 8 MB image, an 88-MDS minidisk, and any BIOS anybody writes later. It is proved, not asserted: the acceptance test builds the utilities on an 8 MB 88-DCDD image and then `LOAD`s the same hex on a minidisk behind a **different controller**, and round-trips the same 256 bytes.
 

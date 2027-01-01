@@ -29,6 +29,7 @@
 //      read ASSERTED (1) for a byte-clean transport. PE/OE/FE stay 0 (the house stance --
 //      a ByteStream has no line noise to report; see the .cpp).
 
+#include "chips/twostagetx.h"
 #include "core/board.h"   // IrqJumper, irqJumperProperty, Property
 #include "host/stream.h"  // ByteStream, LineParams, LineParity
 
@@ -77,6 +78,11 @@ public:
     ByteStream& stream() { return *stream_; }
     std::string endpoint() const { return stream_->describe(); }
     uint64_t    rxBytes() const { return rxCount_; }
+    // STATUS READS THAT FOUND NO BYTE, monotonic: the guest asked and the line had nothing
+    // for it -- the guest WAITING, the run loop's idle signal (#948, Board::emptyPolls).
+    // Counted here and not in the stream: the chip also checks the line to keep its own
+    // receiver current, and that is not the guest asking.
+    uint64_t emptyPolls() const { return emptyPolls_; }
     void        pump() { stream_->pump(); }
 
     // ---- state in the TRUE sense, for the card and for tests ----
@@ -92,7 +98,7 @@ public:
     void poll(const Clock& clk);
 
     // Deadlines the CARD's nextEdge() needs. Absolute T-states; 0 where n/a.
-    uint64_t txFreeAt() const { return txFreeAt_; }
+    uint64_t txFreeAt() const { return tx_.holdFreeAt(); }  // when TxRDY next rises
     uint64_t rxDoneAt() const { return rxDoneAt_; }
     uint64_t rxNextAt() const { return rxNextAt_; }
     bool     rxFrameActive() const { return rxActive_; }
@@ -120,6 +126,7 @@ private:
     uint64_t   charTStates(const Clock& clk) const;
     void       driveControl();     // RTS/DTR/BREAK out to the wire
     void       applyMr2(uint8_t v);  // pull the baud out of MR2's low nibble
+    void       transmit(uint8_t v, const Clock& clk);  // the byte leaves (TxEN is on)
 
     std::string name_;
     std::unique_ptr<ByteStream> stream_;
@@ -140,9 +147,13 @@ private:
     uint64_t rxDoneAt_  = 0;
     uint64_t rxNextAt_  = 0;
     uint64_t rxCount_   = 0;
+    uint64_t emptyPolls_ = 0;  // emptyPolls() -- see above
 
-    // ---- transmit (a TxRDY deadline, like the 8251/6850) ----
-    uint64_t txFreeAt_  = 0;
+    // ---- transmit: DOUBLE-buffered (chips/twostagetx.h) ----
+    TwoStageTx tx_;                // TxRDY = holding register free, TxEMT = shift register too
+    bool       txSent_     = false;  // a character has left since TxEN was set (TxEMT)
+    bool       txHeld_     = false;  // a byte written while TxEN was off waits for TxEN
+    uint8_t    txHeldByte_ = 0;
 };
 
 }  // namespace altair

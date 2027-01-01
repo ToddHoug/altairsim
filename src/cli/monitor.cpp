@@ -7,6 +7,7 @@
 #include "boards/s100-memory.h"
 #include "boards/registry.h"
 #include "config/toml.h"
+#include "core/asmsource.h"
 #include "core/crc32.h"
 #include "core/debug.h"
 #include "core/debuglog.h"
@@ -18,14 +19,13 @@
 #include "core/version.h"
 #include "host/console.h"
 #include "host/cardimg.h"  // createCardImage -- MOUNT ... CREATE authors a blank card (img + .geo)
+#include "host/diskfaults.h"  // FAULT -- the bad sectors of a mounted disk (#966)
 #include "host/display.h"
 #include "host/endpoint.h"
-#include "host/filter.h"        // FilterStream -- peeled to reach the --mcp scripted console
 #include "host/imd.h"    // convertImdToRaw -- MOUNT foo.imd converts to a raw sibling .dsk
 #include "host/joystick.h"  // SHOW JOYSTICKS -- the host game controllers
 #include "host/media.h"  // writeHostFile -- MOUNT ... CREATE makes an empty file
-#include "host/tee_stream.h"    // TeeStream -- peeled the same way, under --log
-#include "host/mirror_stream.h" // MirrorStream -- peeled to reach the --mcp scripted console
+#include "host/mirror_stream.h" // MirrorStream -- CONNECT prints the name of its sink
 #include "host/pty_stream.h"    // PtyStream -- CONNECT prints the name of its link
 #include "host/terminal/stream.h"  // [terminal] transforms + the banner's console label
 #include "isa/isa.h"
@@ -36,6 +36,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -98,7 +99,7 @@ LineWiring lineWiring(const Machine& m) {
     for (const auto& b : m.boards())
         for (const auto& u : b->units()) {
             if (u.kind != UnitKind::Serial) continue;
-            if (u.state == "console") w.anyConsole = true;
+            if (endpointIsConsole(u.state)) w.anyConsole = true;
             else if (u.state != "null") {  // socket:/serial:/terminal -- a live wire
                 // Only a line the GUEST talks over can be "the console" the banner names.
                 // The front panel's graphical bridge is a live socket wire too, yet the
@@ -112,9 +113,34 @@ LineWiring lineWiring(const Machine& m) {
 }
 } // namespace
 
-bool mayNap(bool idle, bool anyConsole, bool tty, bool paced) {
+bool mayNap(bool idle, bool stdioConsole, bool tty, bool paced) {
     if (paced) return false;  // the throttle is this run's sleep, and it keeps the time (#606)
-    return idle && anyConsole && tty;
+    if (stdioConsole && !tty) return false;  // a piped console is a script: never idle
+    return idle;
+}
+
+bool AchievedHzMeter::sample(CpuCard* card, uint64_t t, clk::time_point now) {
+    const double real = std::chrono::duration<double>(now - w_).count();
+    if (real < kWindow) return false;
+    if (card) card->reportAchievedHz((long long)((double)(t - t_) / real));
+    start(t, now);
+    return true;
+}
+
+void AchievedHzMeter::finish(CpuCard* card, uint64_t t, clk::time_point now) {
+    const double real = std::chrono::duration<double>(now - w_).count();
+    if (card && real >= kFloor) card->reportAchievedHz((long long)((double)(t - t_) / real));
+}
+
+double CrystalPacer::sleepFor(uint64_t t, long long hz, clk::time_point now) {
+    if (hz != hz_) {
+        start(t, hz, now);
+        return 0;
+    }
+    if (hz <= 0) return 0;
+    const double want = (double)(t - t_) / (double)hz;
+    const double got  = std::chrono::duration<double>(now - w_).count();
+    return want > got ? want - got : 0;
 }
 
 // SET MACHINE's table: the settings that belong to the machine as a whole rather than to
@@ -338,6 +364,12 @@ static bool parseNum(const std::string& in, uint32_t& out, int base, std::string
         err = "negative: '" + in + "'";
         return false;
     }
+    // Past 32 bits the cast below would keep only the low bits -- `EX 100000000` examined
+    // 0000, past every 16-bit check a caller makes (issue #998). Refused here, once.
+    if (v > 0xFFFFFFFFLL) {
+        err = "too large: '" + in + "'";
+        return false;
+    }
     out = (uint32_t)v;
     return true;
 }
@@ -353,24 +385,15 @@ static bool octalMode() {
 //
 // Under --mcp there is no terminal, so the server rebinds the console serial unit to a
 // ScriptedStream (mcp/server.cpp): Console::instance() is no longer wired to the guest.
-// Peel whatever decorates the line -- the console's transform FilterStream (always), the
-// SharedStream the console unit holds, a TeeStream under --log and a MirrorStream under
-// --mirror (Filter -> Shared -> [Tee ->] [Mirror ->] Scripted) -- to reach the same
-// scripted line the send/run tools feed(). One unit holds the console (issue #759), so the
-// first match is the one.
-static ScriptedStream* mcpScriptedConsole(Machine& m) {
+// findStream() goes through whatever decorates the line (mcp/server.cpp, asScripted) to
+// reach the same scripted line the send/run tools feed(). One unit holds the console (issue
+// #759), and `holds` names it: a unit that the operator put on a `scripted` of its own has a
+// scripted line too, and it is not the console.
+static ScriptedStream* mcpScriptedConsole(Machine& m, const ConsoleHolds& holds) {
     for (const auto& b : m.boards())
         for (const auto& u : b->units()) {
-            if (u.kind != UnitKind::Serial) continue;
-            ByteStream* s = b->unitStream(u.name);
-            while (s) {
-                if (auto* ss  = dynamic_cast<ScriptedStream*>(s)) return ss;
-                if (auto* f   = dynamic_cast<FilterStream*>(s))  { s = f->inner();   continue; }
-                if (auto* mir = dynamic_cast<MirrorStream*>(s))  { s = mir->inner(); continue; }
-                if (auto* sh  = dynamic_cast<SharedStream*>(s))  { s = sh->inner();  continue; }
-                if (auto* tee = dynamic_cast<TeeStream*>(s))     { s = tee->inner(); continue; }
-                break;
-            }
+            if (u.kind != UnitKind::Serial || (holds && !holds(*b, u.name))) continue;
+            if (auto* ss = findStream<ScriptedStream>(b->unitStream(u.name))) return ss;
         }
     return nullptr;
 }
@@ -433,7 +456,10 @@ static std::vector<std::string> wrapText(const std::string& s, size_t width) {
 // radix, matching how its default prints.
 static std::string legalValues(const Property& p) {
     if (!p.values.empty()) return p.values;   // a hand-written hint (a free-form Str's grammar)
-    if (p.kind == Kind::Bool) return "on | off";
+    // A bool reads true | false: the spelling SHOW's value column, `default:`, CONFIG SAVE
+    // and the parser's own error all print, and the only one a TOML file allows. The parser
+    // also takes on/off and yes/no, but a list of what is legal names the one form.
+    if (p.kind == Kind::Bool) return "true | false";
     if (p.kind == Kind::Enum) {
         std::string o;
         for (size_t i = 0; i < p.choices.size(); ++i) {
@@ -471,6 +497,28 @@ bool Monitor::addrSym(const std::string& t, uint32_t& out, std::ostream& err) {
     return addr(t, out, err);
 }
 
+bool Monitor::addrSym16(const std::string& t, uint32_t& out, std::ostream& err) {
+    if (!addrSym(t, out, err)) return false;
+    if (out > 0xFFFF) {
+        err << "address is 16 bits: 0000-FFFF\n";
+        failed_ = true;
+        return false;
+    }
+    return true;
+}
+
+// A byte that does not fit is an error, never cut to its low 8 bits: `FILL 0-F 1FF` that
+// filled with FF would be a typo the machine quietly acted on.
+bool Monitor::byteVal(const std::string& t, uint32_t& out, std::ostream& err) {
+    if (!addr(t, out, err)) return false;
+    if (out > 0xFF) {
+        err << "byte is 8 bits: 00-FF (" << t << ")\n";
+        failed_ = true;
+        return false;
+    }
+    return true;
+}
+
 // Something only the operator sees: a count, a width, a depth. DECIMAL.
 bool Monitor::count(const std::string& t, uint32_t& out, std::ostream& err) {
     std::string e;
@@ -497,13 +545,22 @@ bool Monitor::range(const std::string& t, uint32_t& lo, uint32_t& hi, std::ostre
         // LO is an address (a symbol resolves it); LEN is a length and stays on addr().
         if (!addrSym(t.substr(0, sl), lo, err) || !addr(t.substr(sl + 1), len, err)) return false;
         if (len == 0) len = 1;
-        hi = lo + len - 1;
+        // In 64 bits, so a huge LEN cannot wrap back under FFFF before the check below.
+        const uint64_t end = (uint64_t)lo + len - 1;
+        hi = end > 0xFFFFFFFFu ? 0xFFFFFFFFu : (uint32_t)end;
     } else {
         if (!addrSym(t, lo, err)) return false;
         hi = lo;
     }
     if (hi < lo) {
         err << "range ends before it starts: " << t << "\n";
+        failed_ = true;
+        return false;
+    }
+    // Memory ends at FFFF. A range past it is refused, not wrapped to 0000: every caller
+    // casts to 16 bits, so `FILL FFF8/10 AA` used to write 0000-0007 as well (#996).
+    if (hi > 0xFFFF) {
+        err << "range runs past FFFF: " << t << "\n";
         failed_ = true;
         return false;
     }
@@ -914,17 +971,21 @@ Completions Monitor::complete(const std::string& line) {
 
     // ---- the other target-taking commands: word 1 is a board id or id:unit ----
     if (wordIdx == 1) {
-        if (name == "MOUNT" || name == "UNMOUNT") {
+        if (name == "MOUNT" || name == "UNMOUNT" || name == "FAULT") {
             completeTarget(frag, UnitUse::Mount, /*wantPseudo=*/false, /*bareIdComplete=*/false);
         } else if (name == "CONNECT" || name == "DISCONNECT") {
             completeTarget(frag, UnitUse::Connect, /*wantPseudo=*/false, /*bareIdComplete=*/false);
         } else if (name == "SHOW") {
             // SHOW <id> inspects a board, but its argument is just as often a keyword
             // (SHOW BUS, SHOW MOUNTS, ...). Offer both: the board ids and the canonical
-            // sub-command words the SHOW handler dispatches on. No id:unit -- SHOW <id>
-            // already prints a board's unit tables, so there is no colon step.
+            // sub-command words the SHOW handler dispatches on. Past a colon it is
+            // SHOW <id>:<unit>, so offer that board's unit names.
+            if (frag.find(':') != std::string::npos) {
+                completeTarget(frag, UnitUse::Any, /*wantPseudo=*/false, /*bareIdComplete=*/true);
+                return comp;
+            }
             for (const auto& b : m_.boards()) keep(b->id);
-            for (const char* kw : {"BOARD", "BOARDS", "BUS", "CONSOLE", "DEBUG", "DISPLAY",
+            for (const char* kw : {"BOARD", "BOARDS", "BUS", "CLOCK", "CONSOLE", "DEBUG", "DISPLAY",
                                    "JOYSTICKS", "MACHINE", "MACHINES", "MOUNTS", "PATHS",
                                    "ROMS", "SERIAL", "SYMBOLS", "TERMINAL", "VERSION"})
                 keep(kw);
@@ -1013,8 +1074,15 @@ bool Monitor::boardCommand(const std::vector<std::string>& a, std::ostream& out)
         return true;
     }
 
+    // EXTRACT is the one board verb with a path, and a typed `~` in it is ours to expand.
+    std::vector<std::string> args = a;
+    if (args.size() > 2 && is(def->name, "EXTRACT")) {
+        args[2] = unquote(args[2]);
+        if (fileDepth_ == 0) args[2] = expandUser(args[2]);
+    }
+
     std::string err;
-    if (!b->runCommand(def->name, a, out, err)) {
+    if (!b->runCommand(def->name, args, out, err)) {
         out << b->id << ": " << err << "\n";
         failed_ = true;
     }
@@ -1030,6 +1098,28 @@ void Monitor::flush(std::ostream& out) {
 // ---------------------------------------------------------------------------
 // SHOW
 // ---------------------------------------------------------------------------
+
+// EVERY SHOW TABLE SIZES ITS COLUMNS FROM WHAT IS IN THEM (#920). A fixed `%-16s` lets a
+// longer entry push the next column along, and then the next column's text reads as part
+// of this one: `hostdir_root  /Users/... (read-only)` looked like a fact about the folder.
+// A column is as wide as its widest entry, never narrower than the width it always had,
+// so a table of short entries prints exactly as before.
+static std::string padRight(const std::string& s, size_t w) {
+    return s.size() < w ? s + std::string(w - s.size(), ' ') : s;
+}
+
+// THE LINE UNDER A HEADER: one run of dashes per column, one space between runs, so the
+// header reads apart from the rows below it. The last column holds free text of any
+// length; its run stops at kRuleCap so one long entry does not draw a long line.
+constexpr size_t kRuleCap = 32;
+static std::string headerRule(std::initializer_list<size_t> widths) {
+    std::string r = "  ";
+    for (size_t w : widths) {
+        if (r.size() > 2) r += ' ';
+        r += std::string(w, '-');
+    }
+    return r + "\n";
+}
 
 // WHAT A PROTECTED MEDIUM IS CALLED. A floppy and a cassette can each be WRITE-PROTECTED --
 // on a diskette by the notch in its jacket, on a cassette by knocking out its tab -- and
@@ -1054,6 +1144,19 @@ static std::string roNote(const UnitDef& u) {
     return s + ")";
 }
 
+// The table REGION ADD fills. The command passes this name to loadSubUnit(), and the
+// heading below reads it, so the label cannot say a table's keys work in one place only
+// when the monitor takes them too (#921).
+static constexpr const char* kRegionTable = "region";
+
+// The heading of a sub-unit table's keys, with where those keys can be used: always a
+// machine file, and REGION ADD as well for the table it fills.
+static std::string subUnitHeading(const std::string& table) {
+    std::string h = "  [[board." + table + "]]  (in a machine file";
+    if (table == kRegionTable) h += ", or REGION ADD";
+    return h + ")";
+}
+
 void Monitor::showBoard(Board* b, std::ostream& out) {
     char buf[256];
     out << b->id << "  (" << b->type() << ")" << (b->enabled() ? "" : "  [DISABLED]") << "\n";
@@ -1065,8 +1168,10 @@ void Monitor::showBoard(Board* b, std::ostream& out) {
         } else {
             out << "  regions:\n";
             for (size_t i = 0; i < rs.size(); ++i) {
-                std::snprintf(buf, sizeof buf, "    %zu  %s", i, rs[i].describe().c_str());
-                out << buf << "\n";
+                // The line ends in a mount path of any length, so it is not formatted
+                // into the buffer (#905).
+                std::snprintf(buf, sizeof buf, "    %zu  ", i);
+                out << buf << rs[i].describe() << "\n";
             }
         }
     }
@@ -1075,12 +1180,19 @@ void Monitor::showBoard(Board* b, std::ostream& out) {
     // CONNECT, so it has to come from the same place they read (Board::units()).
     auto us = b->units();
     if (!us.empty()) {
-        out << "\n  unit     kind    holds\n";
+        size_t wName = 7, wKind = 7;
         for (const auto& u : us) {
-            std::snprintf(buf, sizeof buf, "    %-7s %-7s %s%s", u.name.c_str(),
-                          unitKindName(u.kind), u.state.c_str(), roNote(u).c_str());
-            out << buf << "\n";
+            wName = std::max(wName, u.name.size());
+            wKind = std::max(wKind, std::strlen(unitKindName(u.kind)));
         }
+        size_t wHolds = 5;  // "holds"
+        for (const auto& u : us)
+            wHolds = std::max(wHolds, std::min(kRuleCap, u.state.size() + roNote(u).size()));
+        out << "\n  " << padRight("unit", wName + 1) << padRight("kind", wKind + 1) << "holds\n";
+        out << headerRule({wName, wKind, wHolds});
+        for (const auto& u : us)
+            out << "  " << padRight(u.name, wName) << " " << padRight(unitKindName(u.kind), wKind)
+                << " " << u.state << roNote(u) << "\n";
     }
 
     showProps(b->properties(), out);
@@ -1105,81 +1217,47 @@ void Monitor::showBoard(Board* b, std::ostream& out) {
         showProps(up, out);
     }
 
-    // ...AND THE KEYS OF ITS SUB-UNIT TABLES, which is a question SHOW could not answer
-    // until the tables had a schema to answer it from. `readonly` was real, it worked, and
-    // the only way to find out it existed was to read the board's source -- which is how
-    // this bug was found (Patrick asked me to file it as a MISSING FEATURE).
-    //
-    // These have no value column and cannot have one: they describe a drive that does not
-    // exist yet. What is on the card ALREADY is above, in `units` -- this is what you may
-    // write in a machine file to put something there.
+    // ...AND WHERE TO FIND THE KEYS OF ITS SUB-UNIT TABLES. The keys belong to the board
+    // TYPE -- they have no value column, because they describe a drive or a region that
+    // does not exist yet -- so their table, and where each key can be used, is SHOW BOARD
+    // <type> UNITS's. This view points there instead of printing a second copy (#921).
+    // What is on the board ALREADY is above, in `units`.
     for (const auto& t : b->subUnitTables()) {
-        auto sp = b->subUnitProperties(t);
-        if (sp.empty()) continue;
-        out << "\n  [[board." << t << "]]  (in a machine file)\n";
-        showSchema(sp, out);
+        if (b->subUnitProperties(t).empty()) continue;
+        out << "\n  [[board." << t << "]] keys: SHOW BOARD " << b->type() << " UNITS\n";
     }
 }
 
-// The same six facts as showProps(), minus the value -- see above for why there isn't one.
-void Monitor::showSchema(const std::vector<Property>& ps, std::ostream& out) {
-    char buf[256];
-    out << "\n  key              type             legal\n";
-    for (const auto& p : ps) {
-        const char* kind = "string";
-        std::string legal;
-        switch (p.kind) {
-        case Kind::Bool:
-            kind  = "bool";
-            legal = "true|false";
-            break;
-        case Kind::Enum:
-            kind = "enum";
-            for (const auto& c : p.choices) legal += (legal.empty() ? "" : "|") + c;
-            break;
-        case Kind::Int:
-            kind = "int";
-            // RADIX-AWARE, because `at` is an address: printing "0..65535" for a thing you
-            // write as F800 would be answering in a base the reader does not use here.
-            if (!(p.min == 0 && p.max == 0)) {
-                if (p.radix == 16)
-                    std::snprintf(buf, sizeof buf, "%04llX..%04llX", (unsigned long long)p.min,
-                                  (unsigned long long)p.max);
-                else
-                    std::snprintf(buf, sizeof buf, "%lld..%lld", p.min, p.max);
-                legal = buf;
-            }
-            break;
-        case Kind::Str: break;
-        }
-        // A free-form Str can still advertise a grammar (the ACR's `stop`); showProps does
-        // the same, so the schema view and the value view agree on that column.
-        if (legal.empty() && !p.values.empty()) legal = p.values;
-        std::snprintf(buf, sizeof buf, "  %-16s %-16s %s", p.name.c_str(), kind, legal.c_str());
-        out << buf << "\n";
-
-        // A SECOND SPELLING GETS ITS OWN LINE, under the real one. It cannot share the key
-        // column: the name there is what CONFIG SAVE saves, and an operator reading a
-        // slash-separated pair has no way to tell which of the two that is.
-        for (const auto& a : p.aliases) {
-            std::snprintf(buf, sizeof buf, "  %-16s (another spelling of %s)", a.c_str(),
-                          p.name.c_str());
-            out << buf << "\n";
-        }
+// ONE UNIT: what it holds, its properties and -- for a serial line -- the bytes
+// altairsim holds on it in each direction (#934). `rx waiting` is what came from the host
+// and the guest has not read yet; `tx waiting` is what the guest wrote and the host has
+// not taken yet. A host program that writes to a socket: unit polls this until rx waiting
+// is 0 to know the guest has read it all. Bytes still in the host kernel's buffers are
+// not counted: altairsim cannot see them (host/stream.h).
+void Monitor::showUnit(Board* b, const UnitDef& u, std::ostream& out) {
+    out << b->id << ":" << u.name << "  (" << unitKindName(u.kind) << ")\n";
+    out << "  holds       " << u.state << roNote(u) << "\n";
+    if (u.kind == UnitKind::Serial) {
+        const ByteStream* s = b->unitStream(u.name);
+        out << "  rx waiting  " << (s ? s->rxPending() : 0) << "\n";
+        out << "  tx waiting  " << (s ? s->txPending() : 0) << "\n";
     }
+    showProps(b->unitProperties(u.name), out);
 }
 
 void Monitor::showProps(const std::vector<Property>& ps, std::ostream& out) {
     if (ps.empty()) return;
-    char buf[256];
-    out << "\n  property         value            legal\n";
+    struct Row {
+        std::string name, value, legal;
+    };
+    std::vector<Row> rows;
     for (const auto& p : ps) {
         std::string legal;
         if (p.kind == Kind::Enum) {
             for (const auto& c : p.choices) legal += (legal.empty() ? "" : "|") + c;
         } else if (p.kind == Kind::Int && !(p.min == 0 && p.max == 0)) {
-            // RADIX-AWARE, for the reason showSchema() gives above -- and here the reason
-            // is sharper, because the VALUE is in the next column along. Printed decimal,
+            // RADIX-AWARE, because `at` is an address that you write as F800 -- and here
+            // the reason is sharper, because the VALUE is in the next column along. Printed decimal,
             // this row read `port  0xFC  0..252`: two bases side by side in one line, and
             // typing the number the column showed was then refused by an error in a THIRD
             // spelling (`port must be 0x0..0xFC`). Value::text() is what the value column
@@ -1194,15 +1272,43 @@ void Monitor::showProps(const std::vector<Property>& ps, std::ostream& out) {
         if (legal.empty() && !p.values.empty()) legal = p.values;
         // No setter -> it is a PIN, not a jumper. Say so in the column that tells you
         // what you may type, because that is the question being asked there.
-        if (!p.set) legal = "(read-only)";
+        //
+        // SHOW-ONLY, NOT READ-ONLY (#920): beside the hostbridge's `readonly` jumper,
+        // "read-only" read as a fact about a folder. The value is one SHOW prints and SET
+        // cannot change -- the guest, the far end of a line or another property moves it.
+        if (!p.set) legal = "(show-only)";
         // There is no "runtime?" column any more (Patrick, 2026-07-12). EVERY
         // property can be set, always: you can only type at the prompt when the
         // machine is stopped, and a real card being worked on sits on an EXTENDER
         // with its jumpers moved live anyway. A column that always said "yes" was
         // just a column, and the gate behind it never once fired.
-        std::snprintf(buf, sizeof buf, "  %-16s %-16s %s", p.name.c_str(),
-                      p.get().text(p.radix).c_str(), legal.c_str());
-        out << buf << "\n";
+        rows.push_back({p.name, p.get().text(p.radix), legal});
+    }
+
+    // THE VALUE COLUMN HAS A CAP. A host path can be any length, and sizing the column to
+    // it would push the legal column far right on every row of the table. A value longer
+    // than the cap keeps its whole text, and its legal text goes on the next line, under
+    // the legal column, where it cannot be read as part of the value.
+    constexpr size_t kValueCap = 32;
+    size_t wName = 16, wValue = 16;
+    for (const auto& r : rows) {
+        wName = std::max(wName, r.name.size());
+        if (r.value.size() <= kValueCap) wValue = std::max(wValue, r.value.size());
+    }
+    size_t wLegal = 5;  // "legal"
+    for (const auto& r : rows) wLegal = std::max(wLegal, std::min(kRuleCap, r.legal.size()));
+    out << "\n  " << padRight("property", wName) << " " << padRight("value", wValue)
+        << " legal\n"
+        << headerRule({wName, wValue, wLegal});
+    for (const auto& r : rows) {
+        out << "  " << padRight(r.name, wName) << " ";
+        if (r.value.size() > wValue && r.legal.empty())
+            out << r.value;
+        else if (r.value.size() > wValue)
+            out << r.value << "\n" << std::string(2 + wName + 1 + wValue + 1, ' ') << r.legal;
+        else
+            out << padRight(r.value, wValue) << " " << r.legal;
+        out << "\n";
     }
 }
 
@@ -1269,6 +1375,10 @@ void Monitor::showMounts(std::ostream& out) {
             r.unit  = b->id + ":" + u.name;
             r.kind  = unitKindName(u.kind);
             r.holds = u.state + roNote(u);
+            // A drive with bad sectors says so, so the operator does not wonder why it fails.
+            if (const DiskFaults* f = b->faults(u.name); f && !f->empty())
+                r.holds += "  (" + std::to_string(f->list().size()) +
+                           (f->list().size() == 1 ? " fault" : " faults") + ")";
             wUnit   = std::max(wUnit, r.unit.size());
             wKind   = std::max(wKind, r.kind.size());
             rows.push_back(std::move(r));
@@ -1287,11 +1397,52 @@ void Monitor::showMounts(std::ostream& out) {
                   "HOLDS");
     out << buf << "\n";
     for (const auto& r : rows) {
-        std::snprintf(buf, sizeof buf, "  %-*s  %-*s  %s", (int)wUnit, r.unit.c_str(),
-                      (int)wKind, r.kind.c_str(), r.holds.c_str());
-        out << buf << "\n";
+        // `holds` is a path of any length, so it goes on after the buffer (#905).
+        std::snprintf(buf, sizeof buf, "  %-*s  %-*s  ", (int)wUnit, r.unit.c_str(),
+                      (int)wKind, r.kind.c_str());
+        out << buf << r.holds << "\n";
     }
     out << "\n  Paths are AS WRITTEN.  SHOW PATHS says what they are relative to.\n";
+}
+
+// ---------------------------------------------------------------------------
+// FAULT's table (#966): one row per fault, with HITS and LEFT. `only` null = every drive.
+// ---------------------------------------------------------------------------
+void Monitor::showFaults(std::ostream& out, Board* only, const std::string& unit) {
+    struct Row { std::string unit, spec, hits, left; };
+    std::vector<Row> rows;
+    size_t wUnit = 4, wSpec = 5;
+    for (const auto& b : m_.boards()) {
+        if (only && b.get() != only) continue;
+        for (const auto& u : b->units()) {
+            if (only && u.name != unit) continue;
+            const DiskFaults* f = b->faults(u.name);
+            if (!f) continue;
+            for (const DiskFault& e : f->list()) {
+                Row r;
+                r.unit = b->id + ":" + u.name;
+                r.spec = e.spec();
+                r.hits = std::to_string(e.hits);
+                r.left = e.hard() ? "-" : std::to_string(e.left);
+                wUnit  = std::max(wUnit, r.unit.size());
+                wSpec  = std::max(wSpec, r.spec.size());
+                rows.push_back(std::move(r));
+            }
+        }
+    }
+    if (rows.empty()) {
+        out << (only ? "  " + only->id + ":" + unit + ": no faults\n" : std::string("  (no faults)\n"));
+        return;
+    }
+    char buf[512];
+    std::snprintf(buf, sizeof buf, "  %-*s  %-*s  %5s  %5s", (int)wUnit, "UNIT", (int)wSpec, "FAULT",
+                  "HITS", "LEFT");
+    out << buf << "\n";
+    for (const auto& r : rows) {
+        std::snprintf(buf, sizeof buf, "  %-*s  %-*s  %5s  %5s", (int)wUnit, r.unit.c_str(), (int)wSpec,
+                      r.spec.c_str(), r.hits.c_str(), r.left.c_str());
+        out << buf << "\n";
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1309,8 +1460,8 @@ void Monitor::showPaths(std::ostream& out) {
     char buf[512];
     // One column for the label so the values line up under a single left edge.
     auto row = [&](const std::string& label, const std::string& value) {
-        std::snprintf(buf, sizeof buf, "  %-17s  %s", label.c_str(), value.c_str());
-        out << buf << "\n";
+        std::snprintf(buf, sizeof buf, "  %-17s  ", label.c_str());
+        out << buf << value << "\n";
     };
     const char* pad = "                     ";  // under the value column, for the prose
 
@@ -1515,15 +1666,20 @@ void Monitor::showSymbols(const std::vector<std::string>& a, std::ostream& out) 
     // a one-symbol glob, so the two paths are one.
     std::string pat = a.size() > 2 ? upper(a[2]) : "";
 
-    char buf[128];
+    // The name and source columns are as wide as the symbols this listing shows (#920).
+    size_t wName = 14, wSource = 14;
+    for (const auto& [name, s] : t.byName) {
+        if (!pat.empty() && !globMatch(pat, name)) continue;
+        wName   = std::max(wName, name.size());
+        wSource = std::max(wSource, s.source.size());
+    }
     int shown = 0;
     for (const auto& [name, s] : t.byName) {
         if (!pat.empty() && !globMatch(pat, name)) continue;
         // An EQU is flagged so a constant is not mistaken for a program address -- it is the
         // one thing SHOW cannot recover from the value alone (core/symbols.h, the EQU rule).
-        std::snprintf(buf, sizeof buf, "%-14s %s  %-14s %s", name.c_str(),
-                      fmtWord((uint16_t)s.value).c_str(), s.source.c_str(), s.isAddr ? "" : "=");
-        out << buf << "\n";
+        out << padRight(name, wName) << " " << fmtWord((uint16_t)s.value) << "  "
+            << padRight(s.source, wSource) << " " << (s.isAddr ? "" : "=") << "\n";
         ++shown;
     }
     if (pat.empty())
@@ -1532,12 +1688,60 @@ void Monitor::showSymbols(const std::vector<std::string>& a, std::ostream& out) 
         out << "no symbol matches '" << a[2] << "'\n";
 }
 
+// One cell of the board table, wrapped to `width` so the table fits a terminal. It breaks
+// ONLY between list items -- after ", " (the comma stays) or at a two-space field gap (the
+// gap goes) -- so a unit name, an address range or a chip name is never split. A piece
+// longer than `width` by itself gets a line of its own, whole: the table never cuts text.
+// Each continuation line starts with `indent` spaces.
+static std::vector<std::string> wrapCell(const std::string& s, size_t width, size_t indent) {
+    struct Piece {
+        std::string text;
+        std::string join;  // the spaces before it in `s`, kept when it shares the line
+    };
+    std::vector<Piece> pieces;
+    std::string join;
+    size_t start = 0;
+    for (size_t i = 0; i + 1 < s.size(); ++i) {
+        if (s[i] == ',' && s[i + 1] == ' ') {
+            pieces.push_back({s.substr(start, i + 1 - start), join});
+            join = " ";
+            start = i + 2;
+            ++i;
+        } else if (s[i] == ' ' && s[i + 1] == ' ') {
+            size_t j = i;
+            while (j < s.size() && s[j] == ' ') ++j;  // the whole gap, padding included
+            pieces.push_back({s.substr(start, i - start), join});
+            join = s.substr(i, j - i);
+            start = j;
+            i = j - 1;
+        }
+    }
+    pieces.push_back({s.substr(start), join});
+
+    std::vector<std::string> lines;
+    std::string line;
+    for (const auto& p : pieces) {
+        if (line.empty()) {
+            line = p.text;
+        } else if (line.size() + p.join.size() + p.text.size() <= width) {
+            line += p.join + p.text;
+        } else {
+            lines.push_back(line);
+            line = std::string(indent, ' ') + p.text;
+        }
+    }
+    lines.push_back(line);
+    return lines;
+}
+
 void Monitor::showBoards(std::ostream& out, const Machine& m) {
     char buf[256];
+    constexpr size_t kWrap = 32;  // the widest UNITS or MEMORY line, where it can break
 
     struct Row {
-        std::string id, type, io, units;
-        std::vector<std::string> mem;  // one line per DECODED range
+        std::string id, type, io;
+        std::vector<std::string> units;  // wrapped lines; each unit kind starts a new one
+        std::vector<std::string> mem;    // wrapped lines; each DECODED range starts a new one
         bool disabled = false;
     };
     std::vector<Row> rows;
@@ -1563,9 +1767,11 @@ void Monitor::showBoards(std::ostream& out, const Machine& m) {
                 detail = sizeText(e.hi - e.lo + 1);
                 if (!e.note.empty()) detail += "  " + e.note;  // "bank 3 of 8"
             }
-            std::snprintf(buf, sizeof buf, "%s-%s  %-3s  %s", fmtWord(e.lo).c_str(),
-                          fmtWord(e.hi).c_str(), e.what.c_str(), detail.c_str());
-            r.mem.push_back(buf);
+            std::snprintf(buf, sizeof buf, "%s-%s  %-3s", fmtWord(e.lo).c_str(),
+                          fmtWord(e.hi).c_str(), e.what.c_str());
+            // A wrapped detail sits under the column after "XXXX-XXXX  ".
+            for (auto& l : wrapCell(std::string(buf) + "  " + detail, kWrap, 11))
+                r.mem.push_back(std::move(l));
         }
 
         // Units, grouped by kind and IN THE BOARD'S OWN ORDER: "2 serial: a*, b".
@@ -1575,7 +1781,7 @@ void Monitor::showBoards(std::ostream& out, const Machine& m) {
         for (const auto& u : b->units()) {
             std::string name = u.name;
             if (isMountable(u.kind) && u.state == "(empty)") name += "(empty)";
-            if (u.kind == UnitKind::Serial && u.state == "console") {
+            if (u.kind == UnitKind::Serial && endpointIsConsole(u.state)) {
                 name += "*";
                 anyConsole = true;
             }
@@ -1589,8 +1795,10 @@ void Monitor::showBoards(std::ostream& out, const Machine& m) {
         for (const auto& [kind, names] : byKind) {
             std::string list;
             for (const auto& n : names) list += (list.empty() ? "" : ", ") + n;
-            if (!r.units.empty()) r.units += "; ";
-            r.units += std::to_string(names.size()) + " " + unitKindName(kind) + ": " + list;
+            for (auto& l : wrapCell(std::to_string(names.size()) + " " + unitKindName(kind) +
+                                        ": " + list,
+                                    kWrap, 2))
+                r.units.push_back(std::move(l));
         }
 
         rows.push_back(std::move(r));
@@ -1598,44 +1806,56 @@ void Monitor::showBoards(std::ostream& out, const Machine& m) {
 
     // Widths from the DATA, so nothing is ever truncated and nothing is padded to
     // a width that a longer id would have blown out anyway.
+    // Widths from the wrapped lines. Built as strings, not into a fixed buffer, so a row
+    // with a piece that cannot wrap is still printed whole.
     size_t wId = 2, wType = 4, wIo = 3, wUn = 5, wMem = 6;
     for (const auto& r : rows) {
         wId = std::max(wId, r.id.size());
         wType = std::max(wType, r.type.size());
         wIo = std::max(wIo, r.io.empty() ? 1 : r.io.size());
-        wUn = std::max(wUn, r.units.empty() ? 1 : r.units.size());
+        for (const auto& ur : r.units) wUn = std::max(wUn, ur.size());
         for (const auto& mr : r.mem) wMem = std::max(wMem, mr.size());
     }
 
-    std::snprintf(buf, sizeof buf, "  %-*s  %-*s  %-*s  %-*s  %s", (int)wId, "ID", (int)wType,
-                  "TYPE", (int)wIo, "I/O", (int)wUn, "UNITS", "MEMORY");
-    out << buf << "\n";
+    auto line = [&](const std::string& id, const std::string& type, const std::string& io,
+                    const std::string& un, const std::string& mem) {
+        std::string l = "  " + padRight(id, wId) + "  " + padRight(type, wType) + "  " + padRight(io, wIo) +
+                        "  " + padRight(un, wUn) + "  " + mem;
+        while (!l.empty() && l.back() == ' ') l.pop_back();
+        return l;
+    };
 
-    std::string rule = "  " + std::string(wId, '-') + "  " + std::string(wType, '-') + "  " +
-                       std::string(wIo, '-') + "  " + std::string(wUn, '-') + "  " +
-                       std::string(wMem, '-');
-    out << rule << "\n";
-
-    // Where a continuation line has to start to sit under MEMORY.
-    const size_t memCol = 2 + wId + 2 + wType + 2 + wIo + 2 + wUn + 2;
+    out << line("ID", "TYPE", "I/O", "UNITS", "MEMORY") << "\n";
+    out << "  " + std::string(wId, '-') + "  " + std::string(wType, '-') + "  " +
+               std::string(wIo, '-') + "  " + std::string(wUn, '-') + "  " +
+               std::string(wMem, '-')
+        << "\n";
 
     for (const auto& r : rows) {
-        std::snprintf(buf, sizeof buf, "  %-*s  %-*s  %-*s  %-*s  %s", (int)wId, r.id.c_str(),
-                      (int)wType, r.type.c_str(), (int)wIo, r.io.empty() ? "-" : r.io.c_str(),
-                      (int)wUn, r.units.empty() ? "-" : r.units.c_str(),
-                      r.mem.empty() ? "-" : r.mem[0].c_str());
-        out << buf;
-        if (r.disabled) out << "   [DISABLED]";
-        out << "\n";
-        for (size_t i = 1; i < r.mem.size(); ++i)
-            out << std::string(memCol, ' ') << r.mem[i] << "\n";
+        const size_t n = std::max<size_t>({1, r.units.size(), r.mem.size()});
+        for (size_t i = 0; i < n; ++i) {
+            // The first line names the board and says "-" for an empty column; a
+            // continuation line is blank wherever that column has run out.
+            const std::string un =
+                i < r.units.size() ? r.units[i] : (i == 0 ? std::string("-") : std::string());
+            const std::string mem =
+                i < r.mem.size() ? r.mem[i] : (i == 0 ? std::string("-") : std::string());
+            if (i == 0) {
+                out << line(r.id, r.type, r.io.empty() ? "-" : r.io, un, mem);
+                if (r.disabled) out << "   [DISABLED]";
+            } else {
+                out << line("", "", "", un, mem);
+            }
+            out << "\n";
+        }
     }
 
     if (anyConsole) out << "\n  * holds the console\n";
 }
 
 static void reportStop(const RunResult& r, const Debugger& dbg, std::ostream& out,
-                       bool intsOff);
+                       bool intsOff, const std::string& until = std::string(),
+                       uint32_t timeoutSec = 0);
 
 // ---------------------------------------------------------------------------
 // CONSOLE mode -- the guest owns the keyboard.
@@ -1704,6 +1924,7 @@ bool isRst(uint8_t op) { return (op & 0xC7) == 0xC7; }  // RST 0..7 (C7..FF), 1 
 static Display* g_display = nullptr;
 
 void Monitor::setDisplay(Display* d) { g_display = d; }
+Display* Monitor::display() { return g_display; }
 
 // The host game-controller service, injected by the composition root -- the SAME object
 // the D+7A reads (main.cpp wires both). Borrowed; null in a headless build/test. SHOW
@@ -1712,7 +1933,7 @@ static Joystick* g_joystick = nullptr;
 
 void Monitor::setJoystick(Joystick* j) { g_joystick = j; }
 
-void Monitor::runMachine(std::ostream& out, bool stepOver) {
+void Monitor::runMachine(std::ostream& out, bool stepOver, const RunLimits& lim) {
     CpuCore* cpu = needCpu(out);
     if (!cpu) return;
 
@@ -1732,26 +1953,18 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
     char     buf[96];
 
     using clk = std::chrono::steady_clock;
-    const long long hz     = m_.clock.hz();
-    uint64_t        startT = m_.clock.now();  // the throttle's baseline
-    auto            start  = clk::now();
+    CrystalPacer pacer;  // the throttle's baseline; a new rate starts a new one (#918)
+    pacer.start(m_.clock.now(), m_.clock.free() ? 0 : m_.clock.hz(), clk::now());
     const bool      tty    = con.isTty();
     const char      attn   = (char)('A' + con.attn() - 1);
 
-    // THE ACHIEVED CRYSTAL, measured here and published to the CPU card for SHOW.
-    //
-    // Its own baseline, SEPARATE from the throttle's, and deliberately NOT re-based by
-    // the idle nap: the throttle wants to forget the idle time ("it never happened"),
-    // but the achieved rate wants to REMEMBER it -- a machine that naps through a prompt
-    // really is retiring few T-states a second, and that is the honest reading. So this
-    // window counts all real time, nap and throttle-sleep alike, and is sampled long
-    // enough (kMeasWindow) that the divide is not noise, short enough that SHOW reflects
-    // what the machine is doing now rather than an average over the whole run.
-    CpuCard* const card = m_.cpuCard();  // never null: needCpu() passed above
-    uint64_t       measT = m_.clock.now();
-    auto           measW = clk::now();
-    static constexpr double kMeasWindow = 0.25;   // seconds; ~4 updates/sec while running
-    static constexpr double kMeasFloor  = 0.02;   // shortest run worth a reading at all
+    // THE ACHIEVED CRYSTAL, measured here and published to the CPU card for SHOW
+    // (AchievedHzMeter, monitor.h). Its own baseline, SEPARATE from the throttle's, and
+    // deliberately NOT re-based by the idle nap: the throttle wants to forget the idle time
+    // ("it never happened"), but the achieved rate wants to REMEMBER it.
+    CpuCard* const  card = m_.cpuCard();  // never null: needCpu() passed above
+    AchievedHzMeter meter;
+    meter.start(m_.clock.now(), clk::now());
 
     // ATTN IS THE STOP KEY, CONSOLE OR NO CONSOLE -- ^C IS NOT (Patrick,
     // 2026-07-12). Ctrl-C belongs to the guest: CP/M reads it, and a stop key the
@@ -1848,6 +2061,10 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
     m_.setRunning(true);
 
     RunResult r;
+    // THE WHOLE RUN'S WORK, for the tally. `r` holds only the last slice, and the tally
+    // printed r.steps until #1041 -- so a run of 262,145 instructions said 147.
+    uint64_t totalSteps   = 0;
+    uint64_t totalTStates = 0;
     uint64_t lastWritten = con.written();
     uint64_t lastStarved = con.starved();
     int      quiet       = 0;
@@ -1865,6 +2082,20 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
     // nap, at the bottom of the loop).
     clk::time_point idleSince{};
 
+    // RUN ... UNTIL and TIMEOUT (#1041). The watch starts now, so only text printed by
+    // THIS run can match; `waitSlices` counts the slices the guest has spent waiting for a
+    // key since the text appeared. The deadline is wall-clock, as an operator counts it.
+    const bool until = !lim.until.empty();
+    if (until) con.armMatch(lim.until);
+    const clk::time_point deadline =
+        clk::now() + std::chrono::seconds(lim.timeoutSec);
+    int waitSlices = 0;
+
+    // #933: PUMP BEFORE THE FIRST SLICE. A listening line answers its caller only in
+    // pump(), and nothing pumps at the prompt. Without this, a caller who dialed before
+    // RUN lost what the guest printed in its first slice.
+    m_.pump();
+
     for (;;) {
         // A ^C THAT LANDED BETWEEN SLICES -- in the throttle's sleep, the pump, the
         // keyboard poll -- is caught here. Each slice used to clear the flag on entry,
@@ -1876,11 +2107,13 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
         }
 
         // What the guest did with its slice: did it SAY anything, did it RECEIVE
-        // anything, and how often did it come to the keyboard and find nothing there.
+        // anything, and how often did it read a line's status and find no byte there.
         // Those three are the whole of the idle judgement at the bottom of the loop.
-        const uint64_t wasWritten  = con.written();
-        const uint64_t wasReceived = m_.rxBytes();  // the WHOLE backplane, not just the console
-        const uint64_t wasHungry   = con.hungry();
+        // Every count is the WHOLE backplane's, not the console's (#948): a guest waiting on
+        // port B, or with its console on a socket, waits as one at the host terminal does.
+        const uint64_t              wasWritten  = con.written();
+        const uint64_t              wasReceived = m_.rxBytes();
+        const Machine::LineActivity wasLines    = m_.lineActivity();
 
         // A slice, then a look around. Short enough that ATTN feels instant and a
         // keystroke is picked up promptly; long enough that the per-slice overhead
@@ -1890,6 +2123,8 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
         // the top of this loop and here, and clearing it on entry would erase it unseen.
         // It was cleared once already, at the start of this RUN.
         r = m_.debug.run(2000, false);
+        totalSteps   += r.steps;
+        totalTStates += r.tStates;
 
         // Every board with a line on it gets its slice of wall time, console or no
         // console: a 2SIO wired to a socket is still moving bytes when nobody is
@@ -1944,7 +2179,11 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
         // to the keyboard, found the pipe empty and ended, and come back for more. A
         // guest that is reading a tape never asks, so it is never cut off, however
         // long it takes and however little it says.
-        if (anyConsole && !tty && con.eof()) {
+        //
+        // NOT UNDER UNTIL. The operator asked for the run to go on until the guest prints a
+        // text and waits, and a job started from a piped script is exactly where that is
+        // asked (#1041). TIMEOUT is the limit there.
+        if (anyConsole && !tty && con.eof() && !until) {
             uint64_t w = con.written();
             uint64_t s = con.starved();
             bool     spoke  = (w != lastWritten);
@@ -2014,8 +2253,27 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
         static constexpr auto     kIdleWarmup = std::chrono::milliseconds(20);
         static constexpr auto     kIdleNap    = std::chrono::milliseconds(4);
 
-        const SliceWork work{r.steps, con.written() - wasWritten, m_.rxBytes() - wasReceived,
-                             con.hungry() - wasHungry};
+        const Machine::LineActivity lines = m_.lineActivity();
+        const SliceWork work{r.steps,
+                             (con.written() - wasWritten) + (lines.txBytes - wasLines.txBytes),
+                             m_.rxBytes() - wasReceived, lines.emptyPolls - wasLines.emptyPolls};
+
+        // UNTIL: THE TEXT, AND THEN A WAIT FOR A KEY (#1041). The text alone is not enough.
+        // CP/M's CCP prints `A>` before each line of a SUBMIT job too, but it reads that
+        // line from $$$.SUB, not from the keyboard, so it never waits there. The wait is the
+        // judgement the nap uses, held for two slices as the MCP `run` holds it. It does not
+        // ask mayNap(): a paced run, or one with `idle=off`, still waits at its prompt.
+        if (until) {
+            waitSlices = (con.matched() && guestIsWaiting(work, kIdleRatio)) ? waitSlices + 1 : 0;
+            if (waitSlices >= 2) {
+                r.why = StopReason::Matched;
+                break;
+            }
+        }
+        if (lim.timeoutSec && clk::now() >= deadline) {
+            r.why = StopReason::Timeout;
+            break;
+        }
 
         // Does the throttle pace this run? The reasoning is at the throttle, below.
         const bool pace = !m_.clock.free();
@@ -2028,6 +2286,7 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
         } else if (idleSince == clk::time_point{}) {
             idleSince = clk::now();         // the first quiet slice. Now we watch.
         } else if (clk::now() - idleSince >= kIdleWarmup) {
+            ++idleNaps_;
             std::this_thread::sleep_for(kIdleNap);
             continue;
         }
@@ -2055,23 +2314,19 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
         // was at full speed when the operator had set a crystal, and a video window was
         // the next. The same machine file kept time from a terminal and not from a
         // script, and nothing in the file said so.
-        if (pace) {
-            double want = (double)(m_.clock.now() - startT) / (double)hz;
-            double got  = std::chrono::duration<double>(clk::now() - start).count();
-            if (want > got) {
-                std::this_thread::sleep_for(std::chrono::duration<double>(want - got));
-            }
+        //
+        // The guest can change the crystal during this run (SIMCLK, #918), so the pacer
+        // is asked with the rate as it is NOW, and starts a new baseline when it moved.
+        if (const double s = pacer.sleepFor(m_.clock.now(), pace ? m_.clock.hz() : 0, clk::now());
+            s > 0) {
+            std::this_thread::sleep_for(std::chrono::duration<double>(s));
         }
 
         // Sample the achieved crystal once the window has enough real time behind it
         // for the divide to mean something, then start the next window. Unconditional
         // -- paced or flat out, idle or busy, this is just "how many T-states per real
         // second is this machine turning right now."
-        double measReal = std::chrono::duration<double>(clk::now() - measW).count();
-        if (measReal >= kMeasWindow) {
-            card->reportAchievedHz((long long)((double)(m_.clock.now() - measT) / measReal));
-            measT = m_.clock.now();
-            measW = clk::now();
+        if (meter.sample(card, m_.clock.now(), clk::now())) {
 
             // THE LIVE TAPE COUNTER. A board that is loading a cassette in wall time hands
             // back a one-line label here (Board::activityLabel); the run loop paints it and
@@ -2111,11 +2366,10 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
     // doing when you stopped it -- and so a run shorter than one window (a CPU test, a
     // GO to a HLT) still leaves a reading instead of a stale zero. Below the floor the
     // divide is noise, so leave the last good sample standing.
-    {
-        double measReal = std::chrono::duration<double>(clk::now() - measW).count();
-        if (measReal >= kMeasFloor)
-            card->reportAchievedHz((long long)((double)(m_.clock.now() - measT) / measReal));
-    }
+    meter.finish(card, m_.clock.now(), clk::now());
+
+    if (until) con.disarmMatch();
+    if (r.why == StopReason::Timeout) failed_ = true;  // a script must see the job did not end
 
     if (takeTty) con.leaveRaw();
 
@@ -2161,7 +2415,8 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
     // and stays silent -- the NEXT handler shows the registers itself. But a REAL
     // stop reached mid-callee is exactly the surprise the operator needs told: a
     // user breakpoint fired, the callee halted, or ATTN/^C took it back. Say those.
-    if (!stepOver || r.why != StopReason::StepTarget) reportStop(r, m_.debug, out, intsOff());
+    if (!stepOver || r.why != StopReason::StepTarget)
+        reportStop(r, m_.debug, out, intsOff(), lim.untilShown, lim.timeoutSec);
 
     // The tally is about WORK DONE, and none of taking the keyboard back, closing
     // the window, or running out of script is a fault worth counting instructions
@@ -2169,7 +2424,7 @@ void Monitor::runMachine(std::ostream& out, bool stepOver) {
     if (!stepOver && r.why != StopReason::Attn && r.why != StopReason::InputEnded &&
         r.why != StopReason::WindowClosed) {
         std::snprintf(buf, sizeof buf, "%llu instructions, %llu T-states.",
-                      (unsigned long long)r.steps, (unsigned long long)r.tStates);
+                      (unsigned long long)totalSteps, (unsigned long long)totalTStates);
         out << buf << "\n";
     }
 }
@@ -2211,10 +2466,9 @@ void Monitor::showTerminal(std::ostream& out) {
     showProps(TerminalStream::properties(), out);
 }
 
-// SHOW JOYSTICKS -- the host game controllers a board can read; the D+7A's JS-1 consoles are
-// the reader today, and host/joystick.h names no board, so the text names none either. It
-// answers the question SHOW <d7a> can only half-answer: not "which strap did I set" but "is a
-// controller actually there". SDL-gated exactly like SHOW DISPLAY: a build with no SDL3 has
+// SHOW JOYSTICKS -- the host game controllers a board can read. It answers the question
+// SHOW <id> can only half-answer: not "which strap did I set" but "is a controller actually
+// there". The last lines name the boards that read a stick (host/joystick_strap.h). SDL-gated exactly like SHOW DISPLAY: a build with no SDL3 has
 // no controller service at all and says so.
 void Monitor::showJoysticks(std::ostream& out) {
     out << "joysticks  (host game controllers a board can read";
@@ -2245,7 +2499,7 @@ void Monitor::showJoysticks(std::ostream& out) {
         }
     }
 
-    // The keyboard-as-a-stick is always an option (a console strapped `keyboard`, or `auto`
+    // The keyboard-as-a-stick is always an option (a joystick strapped `keyboard`, or `auto`
     // falling back). `present` means SDL has a keyboard at all, not that a window holds
     // focus -- keys only move the stick while a video window is focused (host/joystick.h).
     out << "\n  keyboard  " << (g_joystick->keyboardStick().present
@@ -2253,8 +2507,8 @@ void Monitor::showJoysticks(std::ostream& out) {
                                       "window has focus"
                                     : "unavailable")
         << "\n";
-    out << "\n  A D+7A maps these onto its JS-1 consoles: SHOW <id> for the live mapping,\n"
-           "  SET <id> joystick1=auto|keyboard|<index> to choose.\n";
+    out << "\n  The d7a and edacvs boards read these. SHOW <id> gives the live mapping, and\n"
+           "  SET <id> joystick1=auto|keyboard|<index> chooses.\n";
 #endif
 }
 
@@ -2313,8 +2567,13 @@ bool Monitor::setConsoleKey(const std::string& k, const std::string& v,
         out << "debug: sink=" << dbg::sinkName() << "\n";
         return true;
     }
-    if (!setPropertyIn(Console::instance().properties(), "console", k, v, err)) {
-        out << err << "\n";
+    // LOG names a file, so it is rooted like every other typed path (issue #1095). The
+    // property itself opens what it is given: a path from a [console] table is rooted by the
+    // loader, and a restore of the setting (config/toml.cpp) gives back a rooted one.
+    const bool        file = is(k, "LOG") && !v.empty() && v != "off";
+    const std::string val  = file ? resolveInput(v) : v;
+    if (!setPropertyIn(Console::instance().properties(), "console", k, val, err)) {
+        out << err << (file && fileDepth_ > 0 ? tildeNote(v) : "") << "\n";
         failed_ = true;
         return false;
     }
@@ -2324,7 +2583,7 @@ bool Monitor::setConsoleKey(const std::string& k, const std::string& v,
 
 bool wiredToConsole(Board& b, const std::string& unit) {
     for (const auto& u : b.units())
-        if (u.name == unit) return u.kind == UnitKind::Serial && u.state == "console";
+        if (u.name == unit) return u.kind == UnitKind::Serial && endpointIsConsole(u.state);
     return false;
 }
 
@@ -2347,6 +2606,32 @@ std::vector<std::string> takeConsole(Machine& m, const Board* keep, const std::s
     return taken;
 }
 
+std::string unitWiredBy(Board& b, const std::string& unit, const std::string& key) {
+    const auto      props = unit.empty() ? b.properties() : b.unitProperties(unit);
+    const Property* p     = findProperty(props, key);
+    if (!p || p->name != "connect") return "";
+    if (!unit.empty()) return unit;
+    for (const auto& u : b.units())
+        if (u.kind == UnitKind::Serial) return u.name;
+    return "";
+}
+
+// EXACTLY ONE UNIT MAY HOLD THE CONSOLE (DESIGN.md 7.2, 9). Two boards reading one keyboard
+// would each get half the characters -- which is not hypothetical, it is what happens the
+// first time a machine has two 2SIOs and you forget. So taking it says who you took it from.
+//
+// A tap is still the console (`console|FILE`, issue #1098). CALL THIS AFTER THE UNIT IS WIRED:
+// a tap can fail to open, and a command that fails must leave the console with the unit that
+// holds it. No guest runs between the two.
+void Monitor::takeConsoleFor(Board& b, const std::string& unit, const ScriptedStream* had,
+                             std::ostream& out) {
+    if (!wiredToConsole(b, unit)) return;
+    const auto taken = consoleTaker_
+                           ? consoleTaker_(&b, unit, had)
+                           : takeConsole(m_, &b, unit, consoleHolds_ ? consoleHolds_ : wiredToConsole);
+    for (const auto& t : taken) out << t << "\n";
+}
+
 void Monitor::showConsole(std::ostream& out) {
     Console& con = Console::instance();
     out << "console  (the host keyboard and screen" << (con.isTty() ? "" : " -- not a tty")
@@ -2361,7 +2646,7 @@ void Monitor::showConsole(std::ostream& out) {
         for (const auto& u : b->units()) {
             if (u.kind != UnitKind::Serial || !holds(*b, u.name)) continue;
             if (!holder.empty()) holder += ", ";
-            holder += b->id + ":" + u.name + (u.state == "console" ? "" : " (--mcp)");
+            holder += b->id + ":" + u.name + (endpointIsConsole(u.state) ? "" : " (--mcp)");
         }
     out << "\n  held by  " << (holder.empty() ? "(nobody -- CONNECT <id>:<unit> console)" : holder)
         << "\n";
@@ -2391,17 +2676,13 @@ void Monitor::showDebug(std::ostream& out) {
         return;
     }
 
-    auto pad = [](std::string s, size_t w) {
-        if (s.size() < w) s.append(w - s.size(), ' ');
-        return s;
-    };
     size_t w = 7;  // "CHANNEL"
     for (dbg::Channel* c : chans) w = std::max(w, c->name().size());
 
-    out << "\n  " << pad("CHANNEL", w) << "  FLAGS  (an enabled flag is UPPER-CASE)\n";
+    out << "\n  " << padRight("CHANNEL", w) << "  FLAGS  (an enabled flag is UPPER-CASE)\n";
     out << "  " << std::string(w, '-') << "  " << std::string(38, '-') << "\n";
     for (dbg::Channel* c : chans) {
-        out << "  " << pad(c->name(), w) << "  ";
+        out << "  " << padRight(c->name(), w) << "  ";
         const auto& fl = c->flags();
         if (fl.empty()) out << "(none)";
         for (size_t i = 0; i < fl.size(); ++i) {
@@ -2507,54 +2788,93 @@ void Monitor::showBusIrq(std::ostream& out, bool table) {
 
     out << "INTERRUPTS\n";
 
+    // The second column holds a state (`INTE on`) or an 88-VI board's id, so it is as wide
+    // as the longest id (#920). The third column is free text and starts after it.
+    size_t wState = 16;
+    for (Board* w : watchers) wState = std::max(wState, w->id.size());
+    auto head = [&](const char* label, const std::string& state, const std::string& text) {
+        out << "  " << padRight(label, 6) << "  " << padRight(state, wState) << " " << text
+            << "\n";
+    };
+
     // INTE. A backplane with no CPU is legal (milestone 1a ran one) and still has
     // wiring worth printing, so this is the one thing that may be absent.
-    if (CpuCore* c = m_.cpu())
-        out << (c->interruptsEnabled()
-                    ? "  CPU     INTE on          an acknowledged interrupt will be taken\n"
-                    : "  CPU     INTE off         interrupts are DISABLED; nothing will be "
-                      "acknowledged\n");
-    else
-        out << "  CPU     (none)           this backplane has no processor\n";
+    if (CpuCore* c = m_.cpu()) {
+        if (c->interruptsEnabled())
+            head("CPU", "INTE on", "an acknowledged interrupt will be taken");
+        else
+            head("CPU", "INTE off", "interrupts are DISABLED; nothing will be acknowledged");
+    } else {
+        head("CPU", "(none)", "this backplane has no processor");
+    }
 
     if (pin73.empty()) {
-        out << "  pINT    idle             pin 73\n";
+        head("pINT", "idle", "pin 73");
     } else {
         std::string ids;
         for (const auto& i : pin73) ids += " " + i;
-        std::snprintf(buf, sizeof buf, "  pINT    ASSERTED         pin 73, pulled by%s",
-                      ids.c_str());
-        out << buf << "\n";
+        head("pINT", "ASSERTED", "pin 73, pulled by" + ids);
     }
 
     for (Board* w : watchers) {
+        bool is88vi = false;
+        for (const auto& p : w->properties()) is88vi = is88vi || p.name == "vi_enabled";
+        if (!is88vi) {
+            head("VI", w->id, "watches VI0-VI7");
+            continue;
+        }
         bool on = propBool(w, "vi_enabled");
-        std::snprintf(buf, sizeof buf, "  88-VI   %-8s         %s", w->id.c_str(),
-                      on ? "enabled" : "DISABLED (POC leaves it so until the guest enables it)");
-        out << buf;
+        std::string text = on ? "enabled" : "DISABLED (POC leaves it so until the guest enables it)";
         if (on) {
             std::snprintf(buf, sizeof buf, ", current level %lld%s", propInt(w, "current_level"),
                           propBool(w, "level_live") ? " (live)" : " (compare off)");
-            out << buf;
+            text += buf;
         }
-        out << "\n";
+        head("88-VI", w->id, text);
     }
-    if (watchers.empty())
-        out << "  88-VI   (none)           nothing watches VI0-VI7; an acknowledged interrupt\n"
-               "                           floats to FF, which the 8080 executes as RST 7\n";
+    if (watchers.empty()) {
+        head("88-VI", "(none)", "nothing watches VI0-VI7; an acknowledged interrupt");
+        out << std::string(2 + 6 + 2 + wState + 1, ' ')
+            << "floats to FF, which the 8080 executes as RST 7\n";
+    }
 
     // ---- the eight wires ----
+    //
+    // Gathered first, so the VECTOR and STRAPPED columns can be as wide as their widest
+    // entry: an octal vector is wider than a hex one, and two boards strapped to one line
+    // print both ids (#920).
+    struct Wire {
+        std::string vector, who;
+        bool        pulling;
+    };
     uint8_t lines = m_.bus.viLines();
-    if (table) out << "\n  LINE  VECTOR             STRAPPED             NOW\n";
+    Wire    wires[8];
+    size_t  wVector = 17, wWho = 20;
+    for (int i = 0; i < 8; ++i) {
+        Wire& wr = wires[i];
+        for (const auto& s : straps)
+            if (s.where == (IrqJumper)((int)IrqJumper::Vi0 + i))
+                wr.who += (wr.who.empty() ? "" : ",") + s.who;
+        if (wr.who.empty()) wr.who = "--";
+        wr.pulling = (lines >> i) & 1;
+        const int rst = watchers.empty() ? i : watchers.front()->viRst(i);
+        wr.vector  = "RST " + std::to_string(rst) + "  " + fmtByte(rstOpcode(rst)) + " -> " +
+                    fmtWord((uint16_t)(rst * 8));
+        wVector = std::max(wVector, wr.vector.size());
+        wWho    = std::max(wWho, wr.who.size());
+    }
+    if (table)
+        out << "\n  LINE  " << padRight("VECTOR", wVector) << "  " << padRight("STRAPPED", wWho)
+            << " NOW\n"
+            << "  ----  " << std::string(wVector, '-') << "  " << std::string(wWho, '-') << " "
+            << std::string(7, '-') << "\n";  // 7: "PULLING", the widest state
 
     for (int i = 0; i < 8; ++i) {
-        std::string who;
-        for (const auto& s : straps)
-            if (s.where == (IrqJumper)((int)IrqJumper::Vi0 + i)) who += (who.empty() ? "" : ",") + s.who;
-        bool pulling = (lines >> i) & 1;
+        const std::string& who     = wires[i].who;
+        const bool         pulling = wires[i].pulling;
 
         // A summary prints only the lines that exist; the table prints the backplane.
-        if (!table && who.empty() && !pulling) continue;
+        if (!table && who == "--" && !pulling) continue;
 
         const char* now = "--";
         std::string tail;
@@ -2562,7 +2882,8 @@ void Monitor::showBusIrq(std::ostream& out, bool table) {
             if (win == i) {
                 now = "WINS";
                 std::snprintf(buf, sizeof buf, "  <-- %s will jam %s",
-                              encoder ? encoder->id.c_str() : "?", fmtByte(rstOpcode(i)).c_str());
+                              encoder ? encoder->id.c_str() : "?",
+                              fmtByte(rstOpcode(encoder ? encoder->viRst(i) : i)).c_str());
                 tail = buf;
             } else if (win >= 0) {
                 now = "pending";  // a higher-priority line is winning right now
@@ -2576,13 +2897,13 @@ void Monitor::showBusIrq(std::ostream& out, bool table) {
             }
         }
 
-        std::snprintf(buf, sizeof buf, "  VI%d   RST %d  %s -> %s  %-20s %s%s", i, i,
-                      fmtByte(rstOpcode(i)).c_str(), fmtWord((uint16_t)(i * 8)).c_str(),
-                      who.empty() ? "--" : who.c_str(), now, tail.c_str());
-        out << buf << "\n";
+        out << "  " << padRight("VI" + std::to_string(i), 4) << "  "
+            << padRight(wires[i].vector, wVector) << "  " << padRight(who, wWho) << " " << now
+            << tail << "\n";
     }
 
     // ---- and now the part that earns the command its keep ----
+    const bool pin73Used = !m_.cpu() || m_.cpu()->pin73();
     std::vector<std::string> warn;
     for (const auto& s : straps) {
         if (s.where >= IrqJumper::Vi0 && watchers.empty()) {
@@ -2592,7 +2913,10 @@ void Monitor::showBusIrq(std::ostream& out, bool table) {
                           s.who.c_str(), (int)s.where - (int)IrqJumper::Vi0);
             warn.push_back(buf);
         }
-        if (s.where == IrqJumper::Int && !watchers.empty()) {
+        if (s.where == IrqJumper::Int && !pin73Used) {
+            warn.push_back(s.who + " is strapped to pINT, but the processor board does not connect\n"
+                                   "  pin 73. This interrupt goes nowhere.");
+        } else if (s.where == IrqJumper::Int && !watchers.empty()) {
             std::snprintf(buf, sizeof buf,
                           "%s is strapped to pINT while an 88-VI (%s) is present. The 88-VI\n"
                           "  manual forbids this: \"A system designed to use the 88-VI may not have\n"
@@ -2601,7 +2925,7 @@ void Monitor::showBusIrq(std::ostream& out, bool table) {
             warn.push_back(buf);
         }
     }
-    if (!pin73.empty() && m_.cpu() && !m_.cpu()->interruptsEnabled())
+    if (pin73Used && !pin73.empty() && m_.cpu() && !m_.cpu()->interruptsEnabled())
         warn.push_back("pin 73 is asserted but the CPU has interrupts disabled (DI). Nothing\n"
                        "  will be acknowledged until the guest runs EI.");
 
@@ -2643,6 +2967,14 @@ void Monitor::showBus(const std::vector<std::string>& a, std::ostream& out) {
         for (const auto& b : m_.boards())
             for (const auto& e : b->memMap()) {
                 const uint32_t hi = std::min<uint32_t>(e.hi, 0xFFFF);
+                if (e.whole) {
+                    for (uint32_t addr = e.lo; addr <= hi; ++addr)
+                        if (answers(b.get(), addr)) {
+                            rows.push_back({e.lo, hi, b->id, e.what, e.note});
+                            break;
+                        }
+                    continue;
+                }
                 int64_t start = -1;
                 for (uint32_t addr = e.lo; addr <= hi; ++addr) {
                     bool live = answers(b.get(), addr);
@@ -2658,11 +2990,14 @@ void Monitor::showBus(const std::vector<std::string>& a, std::ostream& out) {
             return x.lo < y.lo || (x.lo == y.lo && x.id < y.id);
         });
         if (rows.empty()) out << "  (nothing -- every address floats to FF)\n";
+        // The id column is as wide as the longest board id here (#920): BOARDS ADD takes
+        // an id of any length.
+        size_t wId = 8;
+        for (const auto& r : rows) wId = std::max(wId, r.id.size());
         for (const auto& r : rows) {
             std::string span = fmtWord((uint16_t)r.lo) + "-" + fmtWord((uint16_t)r.hi);
-            std::snprintf(buf, sizeof buf, "  %-*s  %-8s %-4s %s", aw, span.c_str(),
-                          r.id.c_str(), r.what.c_str(), r.note.c_str());
-            std::string line = buf;
+            std::string line = "  " + padRight(span, (size_t)aw) + "  " + padRight(r.id, wId) +
+                               " " + padRight(r.what, 4) + " " + r.note;
             while (!line.empty() && line.back() == ' ') line.pop_back();
             out << line << "\n";
         }
@@ -2689,7 +3024,10 @@ void Monitor::showBus(const std::vector<std::string>& a, std::ostream& out) {
 
     if (what == "IO" || what.empty()) {
         out << "I/O\n";
-        bool any = false;
+        bool   any = false;
+        size_t wId = 8;  // as wide as the longest id that decodes a port (#920)
+        for (const auto& b : m_.boards())
+            if (!b->ioMap().empty()) wId = std::max(wId, b->id.size());
         for (const auto& b : m_.boards())
             for (const auto& e : b->ioMap()) {
                 // Direction is what the bus actually decodes, not the board's prose:
@@ -2706,10 +3044,10 @@ void Monitor::showBus(const std::vector<std::string>& a, std::ostream& out) {
                 };
                 std::string ports = fmtByte((uint8_t)e.lo);
                 if (e.hi != e.lo) ports += "-" + fmtByte((uint8_t)e.hi);
-                std::snprintf(buf, sizeof buf, "  %-*s  %-8s %-3s %-3s    %s", aw, ports.c_str(),
-                              b->id.c_str(), answers(Cycle::IoRead) ? "IN" : "--",
-                              answers(Cycle::IoWrite) ? "OUT" : "--", e.note.c_str());
-                out << buf << "\n";
+                out << "  " << padRight(ports, (size_t)aw) << "  " << padRight(b->id, wId) << " "
+                    << padRight(answers(Cycle::IoRead) ? "IN" : "--", 3) << " "
+                    << padRight(answers(Cycle::IoWrite) ? "OUT" : "--", 3) << "    " << e.note
+                    << "\n";
                 any = true;
             }
         if (!any) out << "  (no board decodes any port)\n";
@@ -2749,17 +3087,22 @@ void Monitor::showBus(const std::vector<std::string>& a, std::ostream& out) {
                 break;
             }
         }
+        // Both directions: a board may answer IN without OUT, or OUT without IN (#1013).
         for (uint32_t P = 0; P <= 0xFF; ++P) {
-            BusCycle c;
-            c.type = Cycle::IoWrite;
-            c.addr = (uint16_t)P;
-            auto who = m_.bus.respondersTo(c);
-            if (who.size() > 1) {
-                std::string ids;
-                for (auto* b : who) ids += " " + b->id;
-                std::snprintf(buf, sizeof buf, "  port %s OUT driven by%s", fmtByte((uint8_t)P).c_str(), ids.c_str());
-                out << buf << "\n";
-                ++found;
+            for (Cycle t : {Cycle::IoRead, Cycle::IoWrite}) {
+                BusCycle c;
+                c.type = t;
+                c.addr = (uint16_t)P;
+                auto who = m_.bus.respondersTo(c);
+                if (who.size() > 1) {
+                    std::string ids;
+                    for (auto* b : who) ids += " " + b->id;
+                    std::snprintf(buf, sizeof buf, "  port %s %-3s driven by%s",
+                                  fmtByte((uint8_t)P).c_str(), t == Cycle::IoRead ? "IN" : "OUT",
+                                  ids.c_str());
+                    out << buf << "\n";
+                    ++found;
+                }
             }
         }
         if (!found) out << "  none.\n";
@@ -3034,7 +3377,7 @@ std::string Monitor::renderInsn(const Debugger::InsnRec& rec) {
 // What stopped it, said out loud. A run that just... comes back, with no reason
 // given, is a debugger you cannot trust.
 static void reportStop(const RunResult& r, const Debugger& dbg, std::ostream& out,
-                       bool intsOff) {
+                       bool intsOff, const std::string& until, uint32_t timeoutSec) {
     char buf[120];
     switch (r.why) {
     case StopReason::Breakpoint: {
@@ -3113,6 +3456,17 @@ static void reportStop(const RunResult& r, const Debugger& dbg, std::ostream& ou
         out << buf << "\n";
         break;
     }
+    case StopReason::Matched:
+        // RUN ... UNTIL (#1041). The text is shown as the operator wrote it, escapes and
+        // all, so the line names the one they can find in their own file.
+        out << "UNTIL \"" << until << "\" matched -- the guest waits for a key at "
+            << fmtWord(r.pc) << ".\n";
+        break;
+    case StopReason::Timeout:
+        out << "timeout after " << timeoutSec << " s";
+        if (!until.empty()) out << " -- UNTIL \"" << until << "\" did not match";
+        out << ". The machine is still at " << fmtWord(r.pc) << ". RUN resumes.\n";
+        break;
     }
 }
 
@@ -3134,6 +3488,14 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         if (sh.find_first_not_of(" \t") == std::string::npos) {
             out << "  !<command>  -- run <command> in your host shell"
                    "   e.g. !ls, !vi HELLO.PRN\n";
+            return true;
+        }
+        // Under --mcp, stdout is the JSON-RPC channel. The child inherits it, so whatever
+        // it prints lands between the server's messages and breaks the client (issue #915).
+        // The caller is a program, not a person at a shell, so `!` is refused there.
+        if (mcpMode_) {
+            out << "! -- the host shell is not available under --mcp.\n";
+            failed_ = true;
             return true;
         }
         if (std::system(nullptr) == 0) {  // no command processor to hand it to
@@ -3256,6 +3618,25 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         return false;
     }
 
+    if (cmd == "DISPLAY") {
+        // Close every video window, NOW -- the way to clear the screen of a window from a
+        // front end that is not going away, such as an --mcp server, whose process outlives
+        // the work for the whole of its client's session. Nothing about the guest changes.
+        // The windows stay shut, even if their boards draw, until the next run: RUN here, or
+        // run, start or step under --mcp (host/display.h, closeUntilRun).
+        if (!need(2, "DISPLAY CLOSE")) return true;
+        if (!is(a[1], "CLOSE")) {
+            out << "DISPLAY " << upper(a[1]) << ": DISPLAY CLOSE is the only form. "
+                << "Picture settings are SET DISPLAY.\n";
+            failed_ = true;
+            return true;
+        }
+        const bool any = g_display && g_display->hasWindow();
+        if (g_display) g_display->closeUntilRun();
+        out << (any ? "video windows closed until the next run.\n" : "no video window is open.\n");
+        return true;
+    }
+
     // ---------------- HELP ----------------
     //
     // BOTH FORMS ARE GENERATED FROM THE COMMAND TABLE. A hand-written help text is
@@ -3299,7 +3680,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             // `HELP SET CONSOLE` is the console's full help (commands.h, HelpTopic).
             if (!fromBoard && a.size() >= 3)
                 if (const HelpTopic* t = findHelpTopic(h->name, a[2])) {
-                    std::string d = expandHelp(t->detail, endpointHelp());
+                    std::string d = expandHelp(t->detail, endpointHelp(), keyListHelp(MemoryBoard::regionKeys()));
                     out << "\n  " << t->usage << "\n\n  ";
                     for (char ch : d) {
                         out << ch;
@@ -3368,7 +3749,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 // So the literal names the token and the printer asks the owner.
                 // {topic:...} is the same idea for a shortcut: CONSOLE prints SET
                 // CONSOLE's text instead of keeping a copy of it (commands.h).
-                d = expandHelp(d, endpointHelp());
+                d = expandHelp(d, endpointHelp(), keyListHelp(MemoryBoard::regionKeys()));
 
                 out << "  ";
                 for (char ch : d) {
@@ -3478,16 +3859,30 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 failed_ = true;
                 return true;
             }
+            // A path in its settings starts from the same folder as in a SET. exec() and
+            // runLines() stamped the boards that were there before this one.
+            b->setConfigDir(inputBase());
+            // A board is added whole or not at all. One bad word -- a key the board
+            // does not have, a value it refuses, or a word that is not key=value --
+            // takes the board out again, so no half-set board is left on the bus.
             for (size_t i = 4; i < a.size(); ++i) {
                 size_t eq = a[i].find('=');
-                if (eq == std::string::npos) continue;
-                std::string k = a[i].substr(0, eq), v = a[i].substr(eq + 1);
                 std::string e2;
-                if (!setProperty(*b, k, v, e2)) {
-                    out << e2 << "\n";
-                    failed_ = true;
+                if (eq == std::string::npos || eq == 0) {
+                    e2 = a[i] + ": not a key=value property";
+                } else {
+                    std::string k = a[i].substr(0, eq), v = a[i].substr(eq + 1);
+                    if (fileDepth_ == 0) v = expandTyped(b->properties(), k, v);
+                    if (setProperty(*b, k, v, e2)) continue;
                 }
+                std::string id = b->id, e3;
+                m_.remove(id, e3);
+                out << e2 << "\n" << id << ": not added\n";
+                failed_ = true;
+                return true;
             }
+            // `connect=console` among them takes the console, as CONNECT does (issue #1100).
+            for (const auto& u : b->units()) takeConsoleFor(*b, u.name, nullptr, out);
             out << b->id << ": " << b->type() << " added\n";
             return true;
         }
@@ -3522,9 +3917,9 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
     // off the same declaration, as it would be in a machine file. A board that grows a
     // different sub-unit table next year needs no change here.
     if (cmd == "REGION") {
-        if (!need(3, "REGION ADD <id> type=ram|rom at=<addr> [size=<n>|mount=<file>]")) return true;
+        if (!need(3, "REGION ADD <id> type=ram|rom at=<addr> [<key>=<value>...]")) return true;
         if (!is(a[1], "ADD")) {
-            out << "REGION ADD <id> type=... at=... [size=...|mount=...]\n";
+            out << "REGION ADD <id> type=ram|rom at=<addr> [<key>=<value>...]\n";
             failed_ = true;
             return true;
         }
@@ -3542,10 +3937,12 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             // because of what they ARE, and the board's parser knows that -- the
             // CLI used to prepend "0x" to `at` here, which meant two places had an
             // opinion about the base and only one of them was ever right.
-            kv.push_back({a[i].substr(0, eq), a[i].substr(eq + 1)});
+            std::string k = a[i].substr(0, eq), v = a[i].substr(eq + 1);
+            if (fileDepth_ == 0) v = expandTyped(b->subUnitProperties(kRegionTable), k, v);
+            kv.push_back({std::move(k), std::move(v)});
         }
         std::string err;
-        if (!b->loadSubUnit("region", kv, err)) {
+        if (!b->loadSubUnit(kRegionTable, kv, err)) {
             out << b->id << ": " << err << "\n";
             failed_ = true;
             return true;
@@ -3559,7 +3956,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
 
     // ---------------- SHOW / SET ----------------
     if (cmd == "SHOW") {
-        if (!need(2, "SHOW <id> | SHOW BOARDS | SHOW BOARD <type> | SHOW MACHINES"
+        if (!need(2, "SHOW <id>[:<unit>] | SHOW BOARDS | SHOW BOARD <type> | SHOW MACHINES"
                      " | SHOW MACHINE [<name>] | SHOW BUS [MAP|IO|IRQ|CONTENTION] | SHOW ROMS"
                      " | SHOW MOUNTS | SHOW PATHS | SHOW DEBUG | SHOW JOYSTICKS | SHOW SERIAL"
                      " | SHOW CLOCK | SHOW VERSION"))
@@ -3787,7 +4184,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 for (const auto& tbl : b->subUnitTables()) {
                     auto sp = b->subUnitProperties(tbl);
                     if (sp.empty()) continue;
-                    unitEntries.push_back({"  [[board." + tbl + "]]  (in a machine file)",
+                    unitEntries.push_back({subUnitHeading(tbl),
                                            tbl, std::move(sp)});
                 }
 
@@ -3889,9 +4286,14 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                     out << "no built-in machine '" << a[2] << "'. SHOW MACHINES lists them.\n";
                     return true;
                 }
+                // The load also sets the host settings, which no scratch machine holds, and
+                // SHOW is a read.
+                const HostSettings host = saveHostSettings();
                 Machine tmp;
                 std::string err;
-                if (!loadMachine(*bm, tmp, err)) {
+                const bool loaded = loadMachine(*bm, tmp, err);
+                restoreHostSettings(host);
+                if (!loaded) {
                     out << err << "\n";
                     return true;
                 }
@@ -3917,6 +4319,12 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             return true;
         }
         if (tooMany(2)) return true;
+        if (a[1].find(':') != std::string::npos) {
+            Board* b;
+            UnitDef u;
+            if (subunit(a[1], b, u, UnitUse::Any, out)) showUnit(b, u, out);
+            return true;
+        }
         Board* b = board(a[1], out);
         if (b) showBoard(b, out);
         return true;
@@ -4119,10 +4527,16 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             UnitDef u;
             if (!subunit(a[1], b, u, UnitUse::Any, out)) return true;
             std::string err;
+            if (fileDepth_ == 0) v = expandTyped(b->unitProperties(u.name), k, v);
+            // `connect=console` takes the console, as CONNECT does (issue #1100).
+            const std::string wired = unitWiredBy(*b, u.name, k);
+            const ScriptedStream* had =
+                wired.empty() ? nullptr : findStream<ScriptedStream>(b->unitStream(wired));
             if (!setUnitProperty(*b, u.name, k, v, err)) {
                 out << err << "\n";
                 failed_ = true;
             } else {
+                if (!wired.empty()) takeConsoleFor(*b, wired, had, out);
                 out << b->id << ":" << u.name << ": " << k << "=" << storedText(b->unitProperties(u.name), k, v) << "\n";
             }
             return true;
@@ -4131,10 +4545,16 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         Board* b = board(a[1], out);
         if (!b) return true;
         std::string err;
+        if (fileDepth_ == 0) v = expandTyped(b->properties(), k, v);
+        // A board with one line can have `connect` as its own setting (lpc, c700, fdcplus).
+        const std::string wired = unitWiredBy(*b, "", k);
+        const ScriptedStream* had =
+            wired.empty() ? nullptr : findStream<ScriptedStream>(b->unitStream(wired));
         if (!setProperty(*b, k, v, err)) {
             out << err << "\n";
             failed_ = true;
         } else {
+            if (!wired.empty()) takeConsoleFor(*b, wired, had, out);
             out << b->id << ": " << k << "=" << storedText(b->properties(), k, v) << "\n";
         }
         return true;
@@ -4158,49 +4578,39 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             return true;
         }
 
-        // EXACTLY ONE UNIT MAY HOLD THE CONSOLE (DESIGN.md 7.2, 9). Two boards
-        // reading one keyboard would each get half the characters -- which is not
-        // hypothetical, it is what happens the first time a machine has two 2SIOs
-        // and you forget. So taking it says who you took it from.
-        //
-        // `is()` UPPERCASES ITS TOKEN AND COMPARES -- so the literal must be
-        // uppercase or it can never match. This read `is(a[2], "console")` and was
-        // therefore dead code, silently: two units held the console and neither
-        // said so. Every other call site passes an uppercase keyword; this one
-        // looked like an endpoint name, which is lowercase by convention, and that
-        // is exactly how it slipped through.
-        if (is(a[2], "CONSOLE")) {
-            const auto taken =
-                consoleTaker_ ? consoleTaker_(b, u.name)
-                              : takeConsole(m_, b, u.name,
-                                            consoleHolds_ ? consoleHolds_ : wiredToConsole);
-            for (const auto& t : taken) out << t << "\n";
+        // THE ENDPOINT IS ONE WORD (issue #952). A path or a printer queue with a space in it
+        // is written in quotes, as for MOUNT, and the tokenizer keeps the opening `"` as a
+        // marker -- strip it, or no endpoint matches. A second word is refused: before, the
+        // rest of the line was dropped, and `out:my dir/log.txt` wrote a file named `my`.
+        std::string ep = unquote(a[2]);
+        if (a.size() > 3) {
+            out << "CONNECT: unexpected '" << a[3]
+                << "'. An endpoint with a space in it goes in quotes: CONNECT " << a[1]
+                << " \"out:my dir/log.txt\"\n";
+            failed_ = true;
+            return true;
         }
 
-        std::string err;
-        if (!b->connect(u.name, a[2], err)) {
+        if (fileDepth_ == 0) ep = rebaseEndpointPaths(ep, expandUser);  // a typed `~`
+
+        const ScriptedStream* had = findStream<ScriptedStream>(b->unitStream(u.name));
+        std::string           err;
+        if (!b->connect(u.name, ep, err)) {
             out << err << "\n";
             failed_ = true;
         } else {
-            out << b->id << ":" << u.name << ": connected to " << canonicalEndpoint(a[2]) << "\n";
+            takeConsoleFor(*b, u.name, had, out);
+            out << b->id << ":" << u.name << ": connected to " << canonicalEndpoint(ep) << "\n";
             // A pseudo-terminal mirror's name is chosen at connect, and the operator
             // needs it now, not after the next RUN. Peel to the mirror, as above.
-            for (ByteStream* s = b->unitStream(u.name); s;) {
+            for (ByteStream* s = b->unitStream(u.name); s; s = s->inner()) {
                 if (auto* mir = dynamic_cast<MirrorStream*>(s)) {
                     if (std::string note = mir->takeNote(); !note.empty())
                         out << "mirror: " << note << "\n";
-                    s = mir->inner();
-                } else if (auto* f = dynamic_cast<FilterStream*>(s)) {
-                    s = f->inner();
-                } else if (auto* tee = dynamic_cast<TeeStream*>(s)) {
-                    s = tee->inner();
-                } else {
+                } else if (auto* pt = dynamic_cast<PtyStream*>(s)) {
                     // The line itself on a pseudo-terminal (`pty`): the same need.
-                    if (auto* pt = dynamic_cast<PtyStream*>(s)) {
-                        if (std::string note = pt->takeNote(); !note.empty())
-                            out << "pty: " << note << "\n";
-                    }
-                    break;
+                    if (std::string note = pt->takeNote(); !note.empty())
+                        out << "pty: " << note << "\n";
                 }
             }
         }
@@ -4267,6 +4677,11 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             if (!need(3, "WHO IO <port>")) return true;
             uint32_t p;
             if (!addr(a[2], p, out)) return true;
+            if (p > 0xFF) {  // as IN: a port that does not fit is refused, never cut
+                out << "port is one byte: 00-FF\n";
+                failed_ = true;
+                return true;
+            }
             // A port has two sides: IN and OUT decode independently, and a board may
             // claim one without the other (a status port that only reads, a strobe
             // that only writes). Probe both so WHO tells the whole truth.
@@ -4287,7 +4702,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             return true;
         }
         uint32_t A;
-        if (!addrSym(a[1], A, out)) return true;
+        if (!addrSym16(a[1], A, out)) return true;
 
         for (Cycle t : {Cycle::MemRead, Cycle::MemWrite}) {
             cyc = BusCycle{};
@@ -4371,7 +4786,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 std::string key = a[i].substr(0, eq), val = a[i].substr(eq + 1);
                 if (upper(key) == "EXTRACT") {
                     extract     = true;
-                    extractBase = val;
+                    extractBase = fileDepth_ == 0 ? expandUser(val) : val;
                     continue;
                 }
                 // NOTE (card authoring): with CREATE, format=/sector_size=/sectors= make the
@@ -4498,13 +4913,11 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // open it (resolvePath -- identity for a typed path, config-relative inside a machine
         // file), so mount() then finds it. Never clobber a file that is already there.
         // A CARD is an image file plus a `.geo` sidecar, not a lone file: any card key
-        // (format=/sector_size=/sectors=), OR a `.img` target (which the resolver refuses
-        // without its geometry), means CREATE should author a card -- an empty `.img` and its
-        // `.geo` sidecar -- rather than a single empty file. The card keys only apply at CREATE.
-        auto endsWithImg = [](const std::string& s) {
-            return s.size() >= 4 && upper(s.substr(s.size() - 4)) == ".IMG";
-        };
-        bool cardImg = !cardOpts.empty() || endsWithImg(mountPath);
+        // (format=/sector_size=/sectors=) means CREATE should author a card -- an empty image
+        // and its `.geo` sidecar -- rather than a single empty file. The NAME does not mean it:
+        // a floppy can be `.img` too (#1007). A card board given a CREATE with no card key
+        // refuses the empty file and names `format=`. The card keys only apply at CREATE.
+        const bool cardImg = !cardOpts.empty();
         if (!cardOpts.empty() && !create) {
             out << b->id << ": format=/sector_size=/sectors= author a card and need CREATE: "
                 << "MOUNT " << a[1] << " " << a[2] << " CREATE format=...\n";
@@ -4632,6 +5045,71 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         flush(out);
         return true;
     }
+    // ---------------- FAULT: bad sectors on a mounted disk (#966) ----------------
+    if (cmd == "FAULT") {
+        const char* usage =
+            "FAULT [<id>:<unit> [LIST | ADD <t>/<h>/<s> <kind> [count=N] | CLEAR <t>/<h>/<s> [<kind>] | "
+            "CLEAR ALL]]";
+        if (a.size() == 1) {
+            showFaults(out, nullptr, "");
+            return true;
+        }
+        Board*  b;
+        UnitDef u;
+        if (!subunit(a[1], b, u, UnitUse::Mount, out)) {
+            failed_ = true;
+            return true;
+        }
+        const std::string at = b->id + ":" + u.name;
+        if (!b->takesFaults(u.name)) {
+            out << at << ": the " << b->type() << " board does not take faults on its "
+                << unitKindName(u.kind) << "\n";
+            failed_ = true;
+            return true;
+        }
+        DiskFaults* f = b->faults(u.name);
+        if (!f) {
+            out << at << ": no disk is mounted -- a fault is on a disk\n";
+            failed_ = true;
+            return true;
+        }
+        if (a.size() == 2 || (a.size() == 3 && is(a[2], "LIST"))) {
+            showFaults(out, b, u.name);
+            return true;
+        }
+        std::string spec;
+        for (size_t i = 3; i < a.size(); ++i) spec += (spec.empty() ? "" : " ") + a[i];
+        std::string err;
+        if (is(a[2], "ADD") && a.size() >= 4) {
+            if (!f->add(spec, err)) {
+                out << at << ": " << err << "\n";
+                failed_ = true;
+                return true;
+            }
+            DiskFault parsed;
+            DiskFaults::parse(spec, parsed, err);
+            out << at << ": fault " << parsed.spec() << "\n";
+            return true;
+        }
+        if (is(a[2], "CLEAR") && a.size() == 4 && is(a[3], "ALL")) {
+            f->clearAll();
+            out << at << ": no faults\n";
+            return true;
+        }
+        if (is(a[2], "CLEAR") && a.size() >= 4) {
+            if (!f->clear(spec, err)) {
+                out << at << ": " << err << "\n";
+                failed_ = true;
+                return true;
+            }
+            out << at << ": cleared " << spec << "\n";
+            return true;
+        }
+        out << "usage: " << usage << "\n";
+        failed_ = true;
+        return true;
+    }
+
     if (cmd == "UNMOUNT") {
         if (!need(2, "UNMOUNT <id>:<unit>")) return true;
         Board* b;
@@ -4639,7 +5117,9 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         if (!subunit(a[1], b, u, UnitUse::Mount, out)) return true;
         std::string err;
         if (!b->unmount(u.name, err)) {
-            out << b->id << ": " << err << "\n";
+            // Many boards' errors already name `<id>:<unit>`; don't name the board twice.
+            if (err.rfind(b->id + ":", 0) != 0) out << b->id << ": ";
+            out << err << "\n";
             failed_ = true;
         } else {
             // Only a ROM socket has pages to float; a drive or a recorder is just empty (#577).
@@ -4676,17 +5156,11 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             lo = dumpNext_;  // already on a page boundary, so this is a full page
             hi = lo | 0xFF;
         } else if (a[1].find('-') == std::string::npos && a[1].find('/') == std::string::npos) {
-            if (!addrSym(a[1], lo, out)) return true;
-            if (lo > 0xFFFF) {
-                out << "address is 16 bits: 0000-FFFF\n";
-                failed_ = true;
-                return true;
-            }
+            if (!addrSym16(a[1], lo, out)) return true;
             hi = lo | 0xFF;
         } else if (!range(a[1], lo, hi, out)) {
             return true;
         }
-        if (hi > 0xFFFF) hi = 0xFFFF;
         dumpNext_ = (hi + 1) & 0xFFFF;  // wraps to 0000 off the top, like the CPU
 
         // WIDTH is bytes-per-line. It is a COUNT -- it never reaches the machine --
@@ -4783,12 +5257,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         if (!addressed) {
             // EXAMINE NEXT: the panel steps the counter and shows what is there.
             A = (uint32_t)((pcOwner->pc() + 1) & 0xFFFF);
-        } else if (!addrSym(a[1], A, out)) {
-            return true;
-        }
-        if (A > 0xFFFF) {
-            out << "address is 16 bits: 0000-FFFF\n";
-            failed_ = true;
+        } else if (!addrSym16(a[1], A, out)) {
             return true;
         }
         pcOwner->setPc((uint16_t)A);
@@ -4859,24 +5328,14 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             A     = cpu->pc();
             first = 1;
         } else {
-            if (!addrSym(a[1], A, out)) return true;
-            if (A > 0xFFFF) {
-                out << "address is 16 bits: 0000-FFFF\n";
-                failed_ = true;
-                return true;
-            }
+            if (!addrSym16(a[1], A, out)) return true;
             first = 2;
         }
         // Every byte is checked before any is written, so a typo writes nothing.
         std::vector<uint8_t> bytes;
         for (size_t i = first; i < a.size(); ++i) {
             uint32_t v;
-            if (!addr(a[i], v, out)) return true;
-            if (v > 0xFF) {
-                out << "byte is 8 bits: 00-FF (" << a[i] << ")\n";
-                failed_ = true;
-                return true;
-            }
+            if (!byteVal(a[i], v, out)) return true;
             bytes.push_back((uint8_t)v);
         }
         if (A + bytes.size() - 1 > 0xFFFF) {
@@ -4932,12 +5391,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // local that is gone the moment you type '.'.
         if (!need(2, "EDIT <addr> [ROM]")) return true;
         uint32_t A;
-        if (!addrSym(a[1], A, out)) return true;
-        if (A > 0xFFFF) {
-            out << "address is 16 bits: 0000-FFFF\n";
-            failed_ = true;
-            return true;
-        }
+        if (!addrSym16(a[1], A, out)) return true;
         // No keyboard to take the new bytes from -- an MCP `command`, a `startup` list,
         // any exec() that is not inside a REPL. Loop on nothing and it would spin, so say
         // so: DEPOSIT is the non-interactive way to write memory.
@@ -5061,7 +5515,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
     if (cmd == "OUT") {
         if (!need(3, "OUT <port> <byte>")) return true;
         uint32_t p, v;
-        if (!addr(a[1], p, out) || !addr(a[2], v, out)) return true;
+        if (!addr(a[1], p, out) || !byteVal(a[2], v, out)) return true;
         if (p > 0xFF) {
             out << "port is one byte: 00-FF\n";
             failed_ = true;
@@ -5078,9 +5532,9 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
     }
 
     if (cmd == "FILL") {
-        if (!need(3, "FILL <range> <byte>")) return true;
+        if (!need(3, "FILL <range> <byte> [ROM]")) return true;
         uint32_t lo, hi, v;
-        if (!range(a[1], lo, hi, out) || !addr(a[2], v, out)) return true;
+        if (!range(a[1], lo, hi, out) || !byteVal(a[2], v, out)) return true;
         for (uint32_t A = lo; A <= hi; ++A) {
             if (romOverride) {
                 std::string why;
@@ -5111,9 +5565,16 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 for (size_t k = 1; k < a[i].size(); ++k) pat.push_back((uint8_t)a[i][k]);
             } else {
                 uint32_t v;
-                if (!addr(a[i], v, out)) return true;
+                if (!byteVal(a[i], v, out)) return true;
                 pat.push_back((uint8_t)v);
             }
+        }
+        // An empty pattern matches everywhere -- and one past the range, since the loop
+        // bound below subtracts 1 from its size. `SEARCH 0-FF ""` is a mistake: say so.
+        if (pat.empty()) {
+            out << "SEARCH: the pattern is empty\n";
+            failed_ = true;
+            return true;
         }
         int hits = 0;
         for (uint32_t A = lo; A + pat.size() - 1 <= hi; ++A) {
@@ -5136,21 +5597,25 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
     if (cmd == "COMPARE") {
         if (!need(3, "COMPARE <range> <addr>")) return true;
         uint32_t lo, hi, dst;
-        if (!range(a[1], lo, hi, out) || !addrSym(a[2], dst, out)) return true;
+        if (!range(a[1], lo, hi, out) || !addrSym16(a[2], dst, out)) return true;
+        // DEPOSIT's rule: a block that would run past FFFF is refused, not wrapped to 0000.
+        if (dst + (hi - lo) > 0xFFFF) {
+            out << "the destination runs past FFFF\n";
+            failed_ = true;
+            return true;
+        }
+        // Print the first 32 mismatches, but count them all: the total is the real one.
         int diff = 0;
         for (uint32_t A = lo; A <= hi; ++A) {
             uint8_t x = rd(A), y = rd(dst + (A - lo));
-            if (x != y) {
-                std::snprintf(buf, sizeof buf, "%s %s != %s %s", fmtWord((uint16_t)A).c_str(),
-                              fmtByte(x).c_str(), fmtWord((uint16_t)(dst + (A - lo))).c_str(),
-                              fmtByte(y).c_str());
-                out << buf << "\n";
-                if (++diff > 32) {
-                    out << "... (more)\n";
-                    break;
-                }
-            }
+            if (x == y) continue;
+            if (++diff > 32) continue;
+            std::snprintf(buf, sizeof buf, "%s %s != %s %s", fmtWord((uint16_t)A).c_str(),
+                          fmtByte(x).c_str(), fmtWord((uint16_t)(dst + (A - lo))).c_str(),
+                          fmtByte(y).c_str());
+            out << buf << "\n";
         }
+        if (diff > 32) out << "... (more)\n";
         out << diff << " difference(s)\n";
         return true;
     }
@@ -5158,7 +5623,13 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
     if (cmd == "MOVE") {
         if (!need(3, "MOVE <range> <dest>")) return true;
         uint32_t lo, hi, dst;
-        if (!range(a[1], lo, hi, out) || !addrSym(a[2], dst, out)) return true;
+        if (!range(a[1], lo, hi, out) || !addrSym16(a[2], dst, out)) return true;
+        // DEPOSIT's rule: a block that would run past FFFF is refused, not wrapped to 0000.
+        if (dst + (hi - lo) > 0xFFFF) {
+            out << "the destination runs past FFFF\n";
+            failed_ = true;
+            return true;
+        }
         std::vector<uint8_t> tmp;
         for (uint32_t A = lo; A <= hi; ++A) tmp.push_back(rd(A));
         for (size_t k = 0; k < tmp.size(); ++k) {
@@ -5192,7 +5663,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         bool haveAt = false;
         for (size_t i = 2; i + 1 < a.size(); ++i)
             if (is(a[i], "AT")) {
-                if (!addrSym(a[i + 1], at, out)) return true;
+                if (!addrSym16(a[i + 1], at, out)) return true;
                 haveAt = true;
             }
 
@@ -5257,6 +5728,13 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 failed_ = true;
                 return true;
             }
+            // A flat binary goes byte for byte from AT. If its last byte would land past
+            // FFFF, refuse it: wrapping the rest to 0000 would overwrite low memory.
+            if (!data.empty() && at + (uint64_t)data.size() - 1 > 0xFFFF) {
+                out << a[1] << " runs past FFFF\n";
+                failed_ = true;
+                return true;
+            }
             loadBin(data, at, img);
         }
 
@@ -5295,7 +5773,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             out << buf << "\n";
         }
         if (img.hasStart) {
-            std::snprintf(buf, sizeof buf, "  start address %s (no CPU yet)", fmtWord(img.start).c_str());
+            std::snprintf(buf, sizeof buf, "  start address %s (the PC is not set)", fmtWord(img.start).c_str());
             out << buf << "\n";
         }
         flush(out);
@@ -5303,7 +5781,8 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
     }
 
     if (cmd == "SAVE") {
-        if (!need(3, "SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL]")) return true;
+        if (!need(3, "SAVE <file> <range> [FORMAT=BIN|HEX|OCTAL|PRN|ASM] [ENTRY=<addr>,...] [CPU=8080]"))
+            return true;
         a[1] = unquote(a[1]);
         a[1] = resolveInput(a[1]);  // ...the same rule as LOAD, in reverse
         uint32_t lo, hi;
@@ -5329,7 +5808,10 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // instead of the screen, for reading and marking up when reverse-engineering
         // code (issue #176). It is a listing, not source: it does not re-assemble, and
         // like OCTAL there is no load path back.
-        enum class Fmt { Bin, Hex, Oct, Prn } fmt = Fmt::Bin;
+        //
+        // ASM is source that does re-assemble (issue #1083, DESIGN.md 10.3.3): code is
+        // traced from the ENTRY= addresses, and the rest is DB.
+        enum class Fmt { Bin, Hex, Oct, Prn, Asm } fmt = Fmt::Bin;
         std::string uname = upper(a[1]);
         auto endsWith = [&](std::string ext) {
             return uname.size() > ext.size() && uname.rfind(ext) == uname.size() - ext.size();
@@ -5337,18 +5819,70 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         if (endsWith(".HEX")) fmt = Fmt::Hex;
         else if (endsWith(".OCT")) fmt = Fmt::Oct;
         else if (endsWith(".PRN") || endsWith(".LST")) fmt = Fmt::Prn;
+        else if (endsWith(".ASM")) fmt = Fmt::Asm;
+        std::string asmOnly;  // the first ENTRY= or CPU= word: only ASM has a use for one
+        std::string cpuWant;
+        std::vector<uint16_t> entries;
         for (size_t i = 3; i < a.size(); ++i) {
-            if (upper(a[i]).rfind("FORMAT=", 0) != 0) continue;
-            std::string want = upper(a[i]).substr(7);
+            const std::string word = upper(a[i]);
+            if (word.rfind("ENTRY=", 0) == 0) {
+                if (asmOnly.empty()) asmOnly = "ENTRY=";
+                std::string list = a[i].substr(6);
+                for (size_t from = 0; from <= list.size();) {
+                    size_t comma = std::min(list.find(',', from), list.size());
+                    uint32_t e = 0;
+                    if (comma == from) {
+                        out << "ENTRY= has an address missing. Write the list with no spaces: "
+                               "ENTRY=100,180\n";
+                        failed_ = true;
+                        return true;
+                    }
+                    if (!addrSym16(list.substr(from, comma - from), e, out)) return true;
+                    if (e < lo || e > hi) {
+                        out << "ENTRY " << fmtWord((uint16_t)e) << " is not in "
+                            << fmtWord((uint16_t)lo) << "-" << fmtWord((uint16_t)hi) << ".\n";
+                        failed_ = true;
+                        return true;
+                    }
+                    entries.push_back((uint16_t)e);
+                    from = comma + 1;
+                }
+                continue;
+            }
+            if (word.rfind("CPU=", 0) == 0) {
+                if (asmOnly.empty()) asmOnly = "CPU=";
+                cpuWant = a[i].substr(4);
+                if (cpuWant != "8080") {
+                    out << "CPU=" << cpuWant << "? SAVE writes source for the 8080 only: CPU=8080.\n";
+                    failed_ = true;
+                    return true;
+                }
+                continue;
+            }
+            // An ignored word would write the wrong file and say nothing: `ENTRY 115`
+            // would trace from the wrong place.
+            if (word.rfind("FORMAT=", 0) != 0) {
+                out << "SAVE does not know '" << a[i]
+                    << "'. After the range it takes FORMAT=, ENTRY= and CPU=, with no spaces in them.\n";
+                failed_ = true;
+                return true;
+            }
+            std::string want = word.substr(7);
             if (want == "HEX") fmt = Fmt::Hex;
             else if (want == "BIN") fmt = Fmt::Bin;
             else if (want == "OCTAL" || want == "OCT") fmt = Fmt::Oct;
             else if (want == "PRN" || want == "LST" || want == "LISTING") fmt = Fmt::Prn;
+            else if (want == "ASM") fmt = Fmt::Asm;
             else {
-                out << "FORMAT=" << want << "? It is BIN, HEX, OCTAL or PRN.\n";
+                out << "FORMAT=" << want << "? It is BIN, HEX, OCTAL, PRN or ASM.\n";
                 failed_ = true;
                 return true;
             }
+        }
+        if (!asmOnly.empty() && fmt != Fmt::Asm) {
+            out << asmOnly << " is for source. Use a name that ends in .ASM, or add FORMAT=ASM.\n";
+            failed_ = true;
+            return true;
         }
 
         // PRN needs to decode, so it needs an instruction set -- resolved the same way
@@ -5364,6 +5898,22 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 failed_ = true;
                 return true;
             }
+        }
+
+        // ASM.COM knows the 8080 and nothing else. A Z80 or an 8085 can run 8080 code, so
+        // the operator can say that this is 8080 code; the machine cannot know it.
+        AsmSource source;
+        if (fmt == Fmt::Asm) {
+            const std::string isa = m_.isa();
+            if (cpuWant.empty() && isa != "8080") {
+                out << (isa.empty() ? "no CPU in this machine" : "the CPU in this machine is a " + upper(isa))
+                    << ", and SAVE writes source for the 8080 only.\n"
+                       "If this is 8080 code, add CPU=8080.\n";
+                failed_ = true;
+                return true;
+            }
+            if (entries.empty()) entries.push_back((uint16_t)lo);
+            source = writeAsmSource((uint16_t)lo, img.flat(), entries, m_.syms);
         }
 
         std::ofstream f(a[1], std::ios::binary);
@@ -5414,12 +5964,48 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
                 if (at > 0xFFFF) break;  // ran off the top of memory; do not wrap silently
             }
             fmtName = "listing";
+        } else if (fmt == Fmt::Asm) {
+            f << source.text;
+            fmtName = "asm";
         } else {
             for (auto v : img.flat()) f.put((char)v);
         }
         std::snprintf(buf, sizeof buf, "saved %s-%s to %s (%s)", fmtWord((uint16_t)lo).c_str(),
                       fmtWord((uint16_t)hi).c_str(), a[1].c_str(), fmtName);
         out << buf << "\n";
+        if (fmt != Fmt::Asm) return true;
+
+        // What the trace could not settle. A DB range is a table or an entry address that
+        // nobody gave, and only the operator can tell which, so every one is printed.
+        auto say = [&](const std::string& text) {
+            const char* indent = "  ";
+            for (const auto& l : wrapText(text, 74)) {
+                out << indent << l << "\n";
+                indent = "    ";
+            }
+        };
+        auto list = [&](const std::vector<uint16_t>& at) {
+            std::string s;
+            for (uint16_t v : at) s += " " + fmtWord(v);
+            return s;
+        };
+        std::string code = std::to_string(source.codeBytes) + " of " +
+                           std::to_string(hi - lo + 1) + " bytes are code.";
+        if (!source.data.empty()) code += " DB:";
+        for (const auto& [from, to] : source.data)
+            code += " " + fmtWord(from) + (from == to ? "" : "-" + fmtWord(to));
+        say(code);
+        for (const auto& p : source.pchl)
+            say("PCHL at " + fmtWord(p.addr) + " was not followed." +
+                (p.calls.empty() ? "" : " Called from:" + list(p.calls)));
+        if (!source.hlt.empty()) say("The trace stopped at HLT:" + list(source.hlt));
+        if (!source.undocumented.empty())
+            say("The trace stopped at an undocumented opcode:" + list(source.undocumented));
+        if (!source.unusedNames.empty()) {
+            std::string names = "Names not used, because ASM refuses them or they are in use:";
+            for (const auto& n : source.unusedNames) names += " " + n;
+            say(names);
+        }
         return true;
     }
 
@@ -5469,7 +6055,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             if (a[1].find('-') != std::string::npos || a[1].find('/') != std::string::npos) {
                 if (!range(a[1], lo, hi, out)) return true;
                 haveRange = true;
-            } else if (!addrSym(a[1], lo, out)) {
+            } else if (!addrSym16(a[1], lo, out)) {
                 return true;
             }
         }
@@ -5589,7 +6175,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // and TYPE would silently do nothing (issue #427). Feed the scripted line the guest
         // actually reads, the same one the send/run tools feed, so TYPE reaches it too.
         if (mcpMode_) {
-            if (ScriptedStream* con = mcpScriptedConsole(m_)) {
+            if (ScriptedStream* con = mcpScriptedConsole(m_, consoleHolds_)) {
                 con->feed(keys);
                 return true;
             }
@@ -5612,7 +6198,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         const std::string path = resolveInput(name);  // beside the machine, as LOAD
         if (mcpMode_) {
             // The scripted line has no size limit, so it takes the file whole (see TYPE).
-            ScriptedStream* con = mcpScriptedConsole(m_);
+            ScriptedStream* con = mcpScriptedConsole(m_, consoleHolds_);
             if (!con) {
                 out << "PASTE: no console line under --mcp -- CONNECT a serial unit to the "
                        "console\n";
@@ -5659,16 +6245,64 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // cannot move a halted processor's PC, so it refuses any halt. A bare RUN still
         // waits out an EI/HLT for the interrupt that ends it, and refuses only a halt
         // that nothing can end.
-        if (refuseHalted(cpu, out, /*finalOnly=*/a.size() < 2)) return true;
-
-        if (a.size() >= 2) {
-            uint32_t at;
-            if (!addrSym(a[1], at, out)) return true;
-            if (at > 0xFFFF) {
-                out << "address is 16 bits: 0000-FFFF\n";
+        // RUN [addr] [UNTIL "text"] [TIMEOUT=<s>] (#1041). The words after the address
+        // come in any order; a first word that is one of them means there is no address.
+        RunLimits lim;
+        size_t    words  = 1;  // a[1..words) is the address, if there is one
+        bool      haveAt = false;
+        auto isLimitWord = [&](const std::string& w) {
+            return is(w, "UNTIL") || upper(w).rfind("TIMEOUT=", 0) == 0;
+        };
+        if (a.size() >= 2 && !isLimitWord(a[1])) {
+            haveAt = true;
+            words  = 2;
+        }
+        for (size_t i = words; i < a.size(); ++i) {
+            if (is(a[i], "UNTIL")) {
+                if (i + 1 >= a.size()) {
+                    out << "RUN: UNTIL needs a text, as in RUN UNTIL \"A>\"\n";
+                    failed_ = true;
+                    return true;
+                }
+                const std::string& t = a[++i];
+                lim.untilShown = (!t.empty() && t[0] == '"') ? t.substr(1) : t;
+                lim.until      = decodeTypeEscapes(lim.untilShown);
+                if (lim.until.empty()) {
+                    out << "RUN: the UNTIL text is empty. Give the text the guest prints.\n";
+                    failed_ = true;
+                    return true;
+                }
+            } else if (upper(a[i]).rfind("TIMEOUT=", 0) == 0) {
+                uint32_t secs = 0;
+                if (!count(a[i].substr(8), secs, out)) return true;
+                if (secs == 0) {
+                    out << "RUN: TIMEOUT is in seconds and must be 1 or more.\n";
+                    failed_ = true;
+                    return true;
+                }
+                lim.timeoutSec = secs;
+            } else {
+                out << "RUN: " << a[i] << " is not understood. "
+                    << "RUN [addr] [UNTIL \"text\"] [TIMEOUT=<seconds>]\n";
                 failed_ = true;
                 return true;
             }
+        }
+
+        // UNTIL watches the host console, so a run whose console is somewhere else (a
+        // terminal window, a socket) has nothing for it to watch. Say so before it starts.
+        if (!lim.until.empty() && !mcpMode_ && !lineWiring(m_).anyConsole) {
+            out << "RUN: UNTIL watches the host console, and no unit holds it. "
+                   "CONNECT the console unit to `console` first.\n";
+            failed_ = true;
+            return true;
+        }
+
+        if (refuseHalted(cpu, out, /*finalOnly=*/!haveAt)) return true;
+
+        if (haveAt) {
+            uint32_t at;
+            if (!addrSym16(a[1], at, out)) return true;
             cpu->setPc((uint16_t)at);
         }
 
@@ -5681,12 +6315,15 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             std::snprintf(b, sizeof b, "%04X", (unsigned)cpu->pc());
             out << "PC set to " << b
                 << "; not entering the run loop under MCP -- advance with the run tool.\n";
+            if (!lim.until.empty() || lim.timeoutSec)
+                out << "UNTIL and TIMEOUT do nothing here: the run tool has `until` and "
+                       "`timeout_ms`.\n";
             disasmNext_ = cpu->pc();
             showRegs(out);
             return true;
         }
 
-        runMachine(out);
+        runMachine(out, false, lim);
 
         flush(out);
         disasmNext_ = cpu->pc();
@@ -5806,8 +6443,14 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         } else {
             // A symbol names a memory or PC break target; an I/O break wants a PORT, where a
             // symbol (a memory address) has no meaning -- so that one stays on addr().
-            if (!(io ? addr(a[argi], lo, out) : addrSym(a[argi], lo, out))) return true;
+            if (!(io ? addr(a[argi], lo, out) : addrSym16(a[argi], lo, out))) return true;
             hi = lo;
+        }
+        // A port is one byte. range() already holds an address range to FFFF.
+        if (io && hi > 0xFF) {
+            out << "port is one byte: 00-FF\n";
+            failed_ = true;
+            return true;
         }
 
         // A CONDITION on the breakpoint. Two keywords, and which is legal depends on the
@@ -5929,6 +6572,13 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         for (size_t i = 2; i < a.size(); ++i) {
             if (upper(a[i]).rfind("MASK=", 0) == 0) {
                 std::string list = a[i].substr(5);
+                // A mask that names nothing would be mask 0 -- which means NO mask, every
+                // cycle. Refused rather than read as the opposite of what it says.
+                if (list.find_first_not_of(',') == std::string::npos) {
+                    out << "TRACE: MASK= names nothing -- pick from IN,OUT,IRQ,DMA,CONTENTION\n";
+                    failed_ = true;
+                    return true;
+                }
                 size_t start = 0;
                 while (start <= list.size()) {
                     size_t comma = list.find(',', start);
@@ -6002,6 +6652,11 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         if (a.size() > argi) {
             uint32_t cnt;
             if (!count(a[argi], cnt, out)) return true;
+            if (cnt == 0) {  // 0 asked for nothing, and the reply said the ring was empty
+                out << "HISTORY: the count must be 1 or more\n";
+                failed_ = true;
+                return true;
+            }
             n = cnt;
         }
 
@@ -6038,7 +6693,14 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // RESET CPU is a DEBUGGING CONVENIENCE AND NOT A REAL SIGNAL (DESIGN.md 6).
         // There is no wire on the backplane that resets the processor and nothing
         // else, and saying so is the difference between a tool and a lie.
-        if (a.size() >= 2 && is(a[1], "CPU")) {
+        // A word that is not CPU is refused: `RESET CPUX` used to pulse RESET* to every
+        // board -- the one reset the typist did NOT ask for (issue #998).
+        if (a.size() > 2 || (a.size() == 2 && !is(a[1], "CPU"))) {
+            out << "usage: RESET [CPU]\n";
+            failed_ = true;
+            return true;
+        }
+        if (a.size() == 2) {
             CpuCore* cpu = needCpu(out);
             if (!cpu) return true;
             cpu->reset(Reset::Bus);
@@ -6061,7 +6723,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // Load a BUILT-IN machine by name, replacing whatever is in the backplane -- the
         // runtime twin of naming one on the command line (`altairsim <name>`), and what a
         // DO script opens with so it does not depend on how it was launched. `MACHINE
-        // default` is the 56K CP/M Altair; `MACHINE none` is the empty backplane you build
+        // default` is the 64K CP/M Altair; `MACHINE none` is the empty backplane you build
         // up by hand. It is the command form of a machine file's `base = "<name>"`.
         if (!need(2, "MACHINE <name> | MACHINE none  (SHOW MACHINES lists them)")) return true;
         std::string want = a[1];
@@ -6072,6 +6734,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         if (is(want, "NONE")) {
             if (g_display) g_display->closeAllWindows();
             m_.clear();
+            resetHostSettings();
             m_.power();
             out << "empty backplane -- build it with BOARDS ADD, then POWER.\n";
             return true;
@@ -6093,7 +6756,8 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         // steps (MOUNT/LOAD/RUN) on the lines below it.
         Machine scratch;
         std::string err;
-        if (!loadMachine(*bm, scratch, err)) {
+        std::vector<std::string> notes;
+        if (!loadMachine(*bm, scratch, err, &notes)) {
             out << err << "\n";
             failed_ = true;
             return true;
@@ -6102,6 +6766,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         m_.replaceWith(scratch);
         m_.power();
         out << "machine " << bm->name << ": " << m_.boards().size() << " board(s)\n";
+        for (const std::string& note : notes) out << note << "\n";  // as CONFIG LOAD
         flush(out);
         return true;
     }
@@ -6215,7 +6880,14 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             }
             std::string shown = unquote(a[2]);                    // the name SHOW SYMBOLS prints
             std::string file  = resolveInput(shown);  // ...and where it actually is
-            bool replace = a.size() > 3 && is(a[3], "REPLACE");
+            // REPLACE is the one option; a misspelt one used to merge without a word.
+            if (a.size() > 4 || (a.size() == 4 && !is(a[3], "REPLACE"))) {
+                out << "SYMBOLS LOAD: unexpected '" << a[a.size() == 4 ? 3 : 4]
+                    << "' -- the only option is REPLACE\n";
+                failed_ = true;
+                return true;
+            }
+            bool replace = a.size() == 4;
 
             std::ifstream f(file, std::ios::binary);
             if (!f) {
@@ -6259,6 +6931,12 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             // did parse -- it is not that case.
             if (st.added == 0 && st.redefined == 0)
                 out << "  (found no symbols -- expected a CP/M .SYM or an ASM/M80/MAC .PRN)\n";
+            if (!st.unplaced.empty()) {
+                out << "  (" << st.unplaced.size()
+                    << " label(s) not loaded -- the listing does not show the address:";
+                for (const std::string& name : st.unplaced) out << " " << name;
+                out << ")\n";
+            }
             return true;
         }
 
@@ -6382,7 +7060,7 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
             return true;
         }
         if (cfgSel == "SAVE") {
-            if (!saveToml(cfgFile, m_, err)) {
+            if (!saveToml(cfgFile, m_, err, consoleHolds_)) {
                 out << err << "\n";
                 failed_ = true;
                 return true;
@@ -6395,7 +7073,9 @@ bool Monitor::exec(const std::string& line, std::ostream& out) {
         return true;
     }
 
-    out << "unknown command '" << a[0] << "'. HELP lists them.\n";
+    // Reached only by a table entry with no handler above -- a programming error. The
+    // text is the one the dispatcher gives, so there is one message for one condition.
+    out << upper(a[0]) << ": unknown command. HELP lists them.\n";
     failed_ = true;
     return true;
 }
@@ -6474,8 +7154,7 @@ std::string Monitor::resolveInput(const std::string& p) const {
     // A HUMAN's leading `~` (nothing running but the prompt) is the shell's to expand;
     // a `~` written in a file is left literal, as it always was. Then root against the
     // one base -- the file's directory while a file runs, the machine's directory at the
-    // prompt (inputBase). expandUser is idempotent, so re-running it inside resolveFrom's
-    // own cwd branch (when the base is "") changes nothing.
+    // prompt (inputBase).
     std::string q = (fileDepth_ == 0) ? expandUser(p) : p;
     return resolveFrom(inputBase(), q);
 }
@@ -6618,7 +7297,26 @@ int Monitor::repl(std::istream& in, std::ostream& out, bool interactive) {
             if (fileDepth_ > 0)
                 for (const auto& b : m_.boards()) b->setConfigDir(startupDir_);
         }
-        if (!exec(line, out)) break;
+        if (interactive) {
+            if (!exec(line, out)) break;
+            continue;
+        }
+        // -x AND -s STOP AT THE FIRST COMMAND THAT FAILS (issue #916). Every command after
+        // it would run on a machine that is not the one the caller wrote -- a SET that was
+        // refused leaves the old value in place -- and its output would be wrong without
+        // saying why. A person at the prompt (and DO, and a startup list) sees each result
+        // as it comes, so those go on. failed_ is sticky and may already be set by a startup
+        // entry, so judge THIS line alone, then fold it back in for the exit status.
+        const bool before = failed_;
+        failed_           = false;
+        const bool more   = exec(line, out);
+        const bool bad    = failed_;
+        failed_           = before || bad;
+        if (bad) {
+            out << "Stopped: that command failed. The commands after it did not run.\n";
+            break;
+        }
+        if (!more) break;
     }
     return exitCode();
 }

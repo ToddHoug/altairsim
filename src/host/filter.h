@@ -83,7 +83,7 @@ class FilterStream : public ByteStream {
 public:
     explicit FilterStream(std::unique_ptr<ByteStream> inner) : inner_(std::move(inner)) {}
 
-    ByteStream* inner() { return inner_.get(); }
+    ByteStream* inner() override { return inner_.get(); }
 
     // Run on another filter's transforms instead of this one's own -- the one carve-out to
     // "the Console owns the filter" (see the header): the `--mcp` console binding makes its
@@ -102,14 +102,17 @@ public:
 
     // The chain is transparent about what it wraps: SHOW says `console`, not
     // `filter(console)`. The filter is not a thing the operator plugged in.
-    std::string describe() const override { return inner_->describe(); }
+    std::string doDescribe() const override { return inner_->describe(); }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     bool readable() const override { return inner_->readable(); }
     bool pacedReceive() const override { return inner_->pacedReceive(); }
+    bool realWire() const override { return inner_->realWire(); }
     bool writable() const override { return inner_->writable(); }
+    size_t rxPending() const override { return inner_->rxPending(); }
+    size_t txPending() const override { return inner_->txPending(); }
     void flush() override { inner_->flush(); }
     void pump() override { inner_->pump(); }
 
@@ -124,6 +127,9 @@ public:
 
     // The transform set. Declared once, consumed by everything.
     std::vector<Property> properties();
+
+    // Every transform back to its default. A machine file starts from these.
+    void resetSettings() { own_ = FilterSettings{}; }
 
 private:
     std::unique_ptr<ByteStream> inner_;

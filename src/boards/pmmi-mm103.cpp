@@ -117,7 +117,9 @@ uint8_t PmmiBoard::read(const BusCycle& c) {
     case 3:  return 0xFF;            // IN BA+3 -- strobe: nothing drives the bus, floats
                                      // 0xFF (inferred, reference §5). It would latch the
                                      // staged interrupt mask -- inert without interrupts.
-    default: return uartStatus();    // IN BA+0 -- UART status
+    default:                         // IN BA+0 -- UART status
+        u_.statusRead();
+        return uartStatus();
     }
 }
 
@@ -160,7 +162,7 @@ uint8_t PmmiBoard::uartStatus() const {
     uint8_t s    = 0;
     if (tbmt)               s |= 0x01;  // bit 0 TBMT -- transmit buffer empty
     if (u_.dataAvailable()) s |= 0x02;  // bit 1 DAV  -- received char available
-    if (tbmt)               s |= 0x04;  // bit 2 TEOC -- serializer done (shares tx deadline)
+    if (u_.txEndOfChar(clk)) s |= 0x04;  // bit 2 TEOC -- the serializer is done
     // bits 3-5 RPE/OR/FE: the chip hardwires its error flags false -- there is no line to
     // have noise on (uart1602.h) -- so they read 0 here.
     if (u_.parityError())  s |= 0x08;
@@ -805,11 +807,11 @@ std::vector<Property> PmmiBoard::properties() {
         p.push_back(std::move(x));
     }
     // ---- READ-ONLY STATUS. A property with no setter is a PIN, not a jumper: SHOW
-    // renders it `(read-only)`. This is the whole of `SHOW <id>`'s status view. ----
+    // renders it `(show-only)`. This is the whole of `SHOW <id>`'s status view. ----
     {
         Property x;
         x.name = "frame";
-        x.help = "Live UART frame (read-only), e.g. 8N1. Set by OUT BA+0 bits 2-6";
+        x.help = "Live UART frame (show-only), e.g. 8N1. Set by OUT BA+0 bits 2-6";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr(frameString()); };
         p.push_back(std::move(x));
@@ -817,7 +819,7 @@ std::vector<Property> PmmiBoard::properties() {
     {
         Property x;
         x.name  = "baud";
-        x.help  = "Live line rate (read-only), 250000/(16*N) from the OUT BA+2 divisor";
+        x.help  = "Live line rate (show-only), 250000/(16*N) from the OUT BA+2 divisor";
         x.kind  = Kind::Int;
         x.radix = 10;
         x.unit  = "baud";
@@ -827,7 +829,7 @@ std::vector<Property> PmmiBoard::properties() {
     {
         Property x;
         x.name = "uart";
-        x.help = "Live UART status (read-only). CAPITALS = asserted: TBMT DAV";
+        x.help = "Live UART status (show-only). CAPITALS = asserted: TBMT DAV";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr(uartString()); };
         p.push_back(std::move(x));
@@ -835,7 +837,7 @@ std::vector<Property> PmmiBoard::properties() {
     {
         Property x;
         x.name = "lines";
-        x.help = "Live modem lines (read-only). CAPITALS = asserted: SH RI DTR ST DT RING "
+        x.help = "Live modem lines (show-only). CAPITALS = asserted: SH RI DTR ST DT RING "
                  "CTS AP (DT/RING/CTS/AP from the phone line + handshake state machine)";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr(linesString()); };
@@ -885,11 +887,9 @@ bool PmmiBoard::connect(const std::string& unit, const std::string& ep, std::str
     // resolver opens. The `connect` unit property routes here too, so both the CONNECT
     // command and a declarative connect are covered.
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(ep, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, ep, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;

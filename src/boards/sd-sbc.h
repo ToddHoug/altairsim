@@ -68,6 +68,9 @@ public:
     // takes it too, as the manual says, and two boards on one write is contention.
     bool wantsSnoop() const override { return true; }
     void snoop(const BusCycle& c) override;
+    bool latchesWrite(const BusCycle& c) const override {
+        return c.type == Cycle::MemWrite && promArmed_ && inRamSlot(c.addr);
+    }
 
     // THE KEYBOARD INTERRUPT. /INT is pulled when the CTC has armed channel 1 and the
     // 8251 has a byte waiting -- a level, cleared when the ISR reads the data port. The
@@ -95,11 +98,13 @@ public:
     void deserialize(StateReader& r) override;
 
     uint64_t rxBytes() const override { return u_.rxBytes(); }
+    // The guest found no byte on a status read (Board::emptyPolls, #948).
+    uint64_t emptyPolls() const override { return u_.emptyPolls(); }
     std::vector<std::string> drainLog() override;
 
     std::vector<Property> properties() override;
     std::vector<UnitDef>  units() const override;
-    std::vector<Property> unitProperties(const std::string& unit) override;
+    std::vector<Property> boardUnitProperties(const std::string& unit) override;
     std::vector<MapEntry> ioMap() const override;
     std::vector<MapEntry> memMap() const override;
 

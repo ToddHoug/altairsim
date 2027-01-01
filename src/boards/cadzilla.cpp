@@ -18,17 +18,19 @@ Display* g_display = nullptr;
 constexpr int kWordsPerFetch  = 8;
 constexpr int kPixelsPerFetch = 16;
 
-// THE MONITOR MODES: the three primary VESA resolutions, timings reduced to the board's
-// units -- memory cycles of 16 pixels horizontally, rasters vertically. Where a VESA porch
-// is not a whole number of cycles it is rounded and the line total kept (800x600: 88 px back
-// porch -> 6 cycles = 96, 40 px front porch -> 2 = 32; 1024x768: 136 px sync -> 8 cycles,
-// 24 px front porch -> 2), which is what a timing PROM on the board would do.
+// THE MONITOR MODES: the three resolutions the CADzilla's tables drive, as measured on
+// board B (cadzilla's video-timing test, 2026-11-04). The line totals and the vertical
+// timing are VESA's; the horizontal sync and porches are the board's, in pixels. The
+// picture starts where the measured tables put it -- 1024x768: HSR 5306H, HDR 083EH
+// (9 cycles of 16 px after HSYNC); 800x600: HSR 4107H, HDR 0430H (5 cycles); 640x480,
+// interleaved: HSR 630CH, HDR 034DH (3 cycles of 8 px). 1024x768 runs at 64 MHz, the
+// oscillator the boards carry, not VESA's 65 MHz.
 //
-//                name         w     h   hsw hbp hfp  vsw vbp vfp  pixel clock (60 Hz)
+//                name         w     h  hsw  hbp  hfp  vsw vbp vfp  pixel clock  interleaved
 const CadzillaBoard::Mode kModes[] = {
-    {"640x480",   640,  480,   6,  3,  1,   2, 33, 10, 25175000},
-    {"800x600",   800,  600,   8,  6,  2,   4, 23,  1, 40000000},
-    {"1024x768", 1024,  768,   8, 10,  2,   6, 29,  3, 65000000},
+    {"640x480",   640,  480,  96,  24,  40,   2, 33, 10, 25175000, true},
+    {"800x600",   800,  600, 112,  80,  64,   4, 23,  1, 40000000, false},
+    {"1024x768", 1024,  768,  96, 144,  80,   6, 29,  3, 64000000, false},
 };
 
 } // namespace
@@ -253,15 +255,16 @@ void CadzillaBoard::charWrite(uint16_t addr, uint16_t v) {
 // ---------------------------------------------------------------------------
 // The programmed picture in the monitor's frame.
 //
-// Horizontally the ACRTC counts memory cycles from HSYNC's rising edge: its display starts
-// HDS cycles after it (manual 5.8.3). The monitor's picture starts a fixed number of cycles
-// after the same edge -- the mode's back porch -- so frame x of the ACRTC's memory cycle m
-// is (HDS + m - hbp) cycles' worth of pixels. In interleaved mode a memory cycle is half a
-// display cycle, so every register is in doubled units and a cycle is worth 8 pixels.
+// Horizontally the ACRTC counts memory cycles from HSYNC's rising edge. Its first display
+// fetch is ACM cycles before ~DISP falls at HDS (the silicon, not manual 5.8.3: see
+// Hd63484::firstFetch), and each fetch's 16 pixels leave the shift register a cycle later.
+// The monitor's picture starts at the mode's back porch, in pixels, after the same edge. In
+// interleaved mode a memory cycle is half a display cycle, so every register is in doubled
+// units and a cycle is worth 8 pixels.
 // Vertically: VDS rasters after VSYNC's rising edge against the mode's vertical back porch.
 // ---------------------------------------------------------------------------
 int CadzillaBoard::programmedWidth() const {
-    return acrtc_.hdw() * kPixelsPerFetch / glueAccessMode();
+    return Hd63484::fetches(acrtc_.hdw(), glueAccessMode()) * kPixelsPerFetch;
 }
 int CadzillaBoard::programmedHeight() const {
     const uint16_t dcr = acrtc_.dcr();
@@ -272,7 +275,9 @@ int CadzillaBoard::programmedHeight() const {
 }
 int CadzillaBoard::programmedX() const {
     const int acm = glueAccessMode();
-    return (acrtc_.hds() - currentMode().hbp * acm) * (kPixelsPerFetch / acm);
+    // A fetch's pixels leave the shift register one memory cycle after it.
+    const int ppmc = kPixelsPerFetch / acm;
+    return (Hd63484::firstFetch(acrtc_.hds(), acm) + 1) * ppmc - currentMode().hbp;
 }
 int CadzillaBoard::programmedY() const { return acrtc_.vds() - currentMode().vbp; }
 
@@ -314,6 +319,13 @@ std::string CadzillaBoard::wiring() const {
 // ---------------------------------------------------------------------------
 void CadzillaBoard::pump() {
     if (!g_display) return;
+    // A new start address shows when the ACRTC's next frame begins, and a guest that waits
+    // for nothing makes no bus cycle to tell the chip that it has.
+    if (acrtc_.startWaiting()) {
+        sync();
+        arm();
+        intChanged();
+    }
     // Both consumed every time, so neither chip's flag is lost behind the other's.
     bool a = acrtc_.takeDirty();
     bool d = dac_.takeDirty();
@@ -373,16 +385,16 @@ void CadzillaBoard::paintFrame(int w, int h) {
     const int   acm  = glueAccessMode();          // the board's OWN glue, from MODE AMODE
     const int   ppmc = kPixelsPerFetch / acm;     // pixels one memory cycle is worth
     const int   gai  = acrtc_.gaiWords();         // the ACRTC's own step per display cycle
-    const int   hbp  = m.hbp * acm;               // the porch, in this mode's memory cycles
+    const int   hbp  = m.hbp;                     // where the monitor's picture starts, pixels
     const bool  olen = (modeReg_ & kModeOlen) != 0;
 
-    // One run of display cycles: `cycles` memory cycles starting at frame x `x0`, one fetch
-    // at `addr` (advancing by GAI) on every `acm`-th memory cycle. A fetch reads row
-    // addr >> 3 of all eight banks -- MA2..0 select no bank on a display cycle -- and the
-    // overlay word of the same row.
-    auto run = [&](uint16_t* dst, int x0, int cycles, uint32_t addr) {
-        for (int mc = 0; mc < cycles; mc += acm) {
-            const int      x    = x0 + mc * ppmc;
+    // One run of display fetches: `n` of them, the first one's pixels at frame x `x0` and
+    // each next one 16 pixels on, the address advancing by GAI. A fetch reads row addr >> 3
+    // of all eight banks -- MA2..0 select no bank on a display cycle -- and the overlay
+    // word of the same row.
+    auto run = [&](uint16_t* dst, int x0, int n, uint32_t addr) {
+        for (int f = 0; f < n; ++f) {
+            const int      x    = x0 + f * kPixelsPerFetch;
             const uint32_t row  = addr & ~(uint32_t)(kWordsPerFetch - 1);
             const uint16_t ovl  = olen ? ovl_[(addr >> 3) & kOvlMask] : 0;
             for (int i = 0; i < kWordsPerFetch; ++i) {
@@ -405,10 +417,14 @@ void CadzillaBoard::paintFrame(int w, int h) {
         const int vsync = y + vbp;                // this raster, counted from VSYNC's rise
         uint32_t  addr  = 0;
         const int r     = vsync - acrtc_.vds();   // which background raster, if any
+        // Where the silicon makes the fetches (Hd63484::firstFetch/fetches): one more than
+        // ~DISP covers, the first one before it; each one's pixels a memory cycle later.
         if (acrtc_.backgroundRaster(r, addr))
-            run(dst, (acrtc_.hds() - hbp) * ppmc, acrtc_.hdw(), addr);
+            run(dst, (Hd63484::firstFetch(acrtc_.hds(), acm) + 1) * ppmc - hbp,
+                Hd63484::fetches(acrtc_.hdw(), acm), addr);
         if (acrtc_.windowRaster(vsync, addr))
-            run(dst, (acrtc_.hws() - hbp) * ppmc, acrtc_.hww(), addr);
+            run(dst, (Hd63484::firstFetch(acrtc_.hws(), acm) + 1) * ppmc - hbp,
+                Hd63484::fetches(acrtc_.hww(), acm), addr);
     }
 }
 
@@ -441,8 +457,8 @@ std::vector<Property> CadzillaBoard::properties() {
     {
         Property x;
         x.name    = "mode";
-        x.help    = "The monitor: a fixed-frequency VESA raster the ACRTC's picture is placed in "
-                    "by its HDS/VDS. 640x480, 800x600 or 1024x768 (default)";
+        x.help    = "The monitor: a fixed-frequency raster with the board's own timing, the ACRTC's "
+                    "picture placed in it by its HDS/VDS. 640x480, 800x600 or 1024x768 (default, 64 MHz)";
         x.kind    = Kind::Enum;
         for (int i = 0; i < modeCount(); ++i) x.choices.push_back(mode(i).name);
         x.get     = [this] { return Value::ofStr(currentMode().name); };
@@ -498,7 +514,7 @@ std::vector<Property> CadzillaBoard::properties() {
     {
         Property x;
         x.name = "video";
-        x.help = "LIVE: whether the ACRTC is displaying -- OMR STR and DCR SE1 both set. Read-only";
+        x.help = "LIVE: whether the ACRTC is displaying -- OMR STR and DCR SE1 both set. Show-only";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr(acrtc_.displayOn() ? "on" : "off"); };
         p.push_back(std::move(x));
@@ -507,7 +523,7 @@ std::vector<Property> CadzillaBoard::properties() {
         Property x;
         x.name = "picture";
         x.help = "LIVE: the size in pixels of the picture that the ACRTC is set to show, and the "
-                 "position of its top-left corner in the monitor's frame. Read-only";
+                 "position of its top-left corner in the monitor's frame. Show-only";
         x.kind = Kind::Str;
         x.get  = [this] {
             return Value::ofStr(std::to_string(programmedWidth()) + "x" +
@@ -523,7 +539,7 @@ std::vector<Property> CadzillaBoard::properties() {
         x.help = "LIVE: 'ok' when the ACRTC settings agree with the board's wiring (CCR GBM 8 "
                  "bpp, OMR GAI +8 words, OMR ACM the same as MODE AMODE, no displayed screen "
                  "with MWR CHR set). If not, it names the setting that is wrong, and the "
-                 "picture is scrambled. Read-only";
+                 "picture is scrambled. Show-only";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr(wiring()); };
         p.push_back(std::move(x));
@@ -535,7 +551,7 @@ std::vector<Property> CadzillaBoard::properties() {
         Property x;
         x.name = "hspol";
         x.help = "LIVE: MODE register bit 0, the horizontal sync polarity. The simulator shows "
-                 "the value but does not use it. Read-only";
+                 "the value but does not use it. Show-only";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr((modeReg_ & kModeHspol) ? "negative" : "positive"); };
         p.push_back(std::move(x));
@@ -544,7 +560,7 @@ std::vector<Property> CadzillaBoard::properties() {
         Property x;
         x.name = "vspol";
         x.help = "LIVE: MODE register bit 1, the vertical sync polarity. The simulator shows "
-                 "the value but does not use it. Read-only";
+                 "the value but does not use it. Show-only";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr((modeReg_ & kModeVspol) ? "negative" : "positive"); };
         p.push_back(std::move(x));
@@ -553,7 +569,7 @@ std::vector<Property> CadzillaBoard::properties() {
         Property x;
         x.name = "amode";
         x.help = "LIVE: MODE register bit 2, the access mode of the board's fetch logic: single "
-                 "or interleaved. The ACRTC's OMR ACM bit must agree (see wiring). Read-only";
+                 "or interleaved. The ACRTC's OMR ACM bit must agree (see wiring). Show-only";
         x.kind = Kind::Str;
         x.get  = [this] { return Value::ofStr((modeReg_ & kModeAmode) ? "interleaved" : "single"); };
         p.push_back(std::move(x));
@@ -562,7 +578,7 @@ std::vector<Property> CadzillaBoard::properties() {
         Property x;
         x.name = "olen";
         x.help = "LIVE: MODE register bit 3, overlay display enable. Off, the overlay is not "
-                 "shown; drawing into it still works. Read-only";
+                 "shown; drawing into it still works. Show-only";
         x.kind = Kind::Bool;
         x.get  = [this] { return Value::ofBool((modeReg_ & kModeOlen) != 0); };
         p.push_back(std::move(x));
@@ -572,7 +588,7 @@ std::vector<Property> CadzillaBoard::properties() {
         x.name = "olsel";
         x.help = "LIVE: MODE register bit 4, overlay select. Which half of the overlay memory "
                  "a CHR screen draws into: 0 the half for the lower 1 MB of frame memory, 1 the "
-                 "upper. Read-only";
+                 "upper. Show-only";
         x.kind = Kind::Int;
         x.get  = [this] { return Value::ofInt((modeReg_ & kModeOlsel) ? 1 : 0); };
         p.push_back(std::move(x));
@@ -580,7 +596,7 @@ std::vector<Property> CadzillaBoard::properties() {
     {
         Property x;
         x.name  = "status";
-        x.help  = "LIVE: the ACRTC status register -- CER ARD CED LPD RFF RFR WFR WFE. Read-only";
+        x.help  = "LIVE: the ACRTC status register -- CER ARD CED LPD RFF RFR WFR WFE. Show-only";
         x.kind  = Kind::Int;
         x.radix = 16;
         x.get   = [this] { return Value::ofInt(acrtc_.status()); };
@@ -590,7 +606,7 @@ std::vector<Property> CadzillaBoard::properties() {
         Property x;
         x.name = "irq";
         x.help = "LIVE: whether IRQ* is asserted right now -- an enabled status flag pending "
-                 "AND the interrupt strap not 'none'. Read-only";
+                 "AND the interrupt strap not 'none'. Show-only";
         x.kind = Kind::Bool;
         x.get  = [this] { return Value::ofBool(irq_ != IrqJumper::None && acrtc_.irq()); };
         p.push_back(std::move(x));

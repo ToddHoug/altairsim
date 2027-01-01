@@ -33,10 +33,9 @@
 // ---------------------------------------------------------------------------
 // WHAT IS MODELED, AND WHAT IS TIED OFF:
 //
-//   * Modes 0, 2, 3, 4 have their real OUT behavior; the count read-back is exact for
-//     modes 0/2/4 and approximate for the square-wave mode 3 (a real 8253 decrements
-//     the mode-3 count by two per tick and the read-back is rarely relied on -- OUT is
-//     what feeds interrupts, and OUT is exact).
+//   * Modes 0, 2, 3, 4 have their real OUT behavior and their real count read-back. In
+//     the square-wave mode 3 the count steps by two and reloads N at each half period,
+//     as a real SS-1 reads it back (#908; reference/Intel 8253.md §5).
 //   * Modes 1 and 5 are GATE-TRIGGERED one-shots. The SS-1 pulls every gate high and
 //     ungated (§3.3), so no gate rising edge ever arrives -- a real board would never
 //     trigger them, and here they idle their programmed initial OUT (high). This is the
@@ -77,6 +76,12 @@ public:
     // static from here (mode 0/4 past terminal count; ungated mode 1/5; disarmed). The
     // CARD's nextEdge() folds these in once an OUT feeds an enabled interrupt (Phase 4).
     uint64_t nextEdge(int n, uint64_t now) const;
+
+    // Did counter n's OUT rise (low to high) at an edge after `from` and at or before `to`?
+    // The card samples OUT only when it runs, and a mode 2 low pulse is one tick wide, so
+    // two samples that both read high can hide a rise. An edge-triggered 8259A on OUT must
+    // still see it: the card asks here and latches the edge (compupro-ss1.cpp).
+    bool roseBetween(int n, uint64_t from, uint64_t to) const;
 
     std::string describe(uint64_t now) const;  // "C0 mode2 count=1234 OUT=1; ..."
 

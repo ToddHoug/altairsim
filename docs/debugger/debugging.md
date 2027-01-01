@@ -28,9 +28,20 @@ altairsim> REGS
 C0Z1M0E1I0 A=00 BC=007F DE=CA01 HL=BC0E SP=BC37 IE=1 PC=CA9C  CALL CA78
 ```
 
-Each register has the name that you use with `SET REG`: the pairs `BC`, `DE` and `HL`, the
-stack pointer `SP` and the program counter `PC`. The name that you read is the name that you
-type.
+`SET REG` uses the same names for the registers: `A`, the pairs `BC`, `DE` and `HL`, the stack
+pointer `SP` and the program counter `PC`. You can also set one half of a pair, such as `B` or
+`L`. The flags have longer names, because `C` and `E` are also registers:
+
+| Flag | In the line, 8080 | In the line, Z80 | In `SET REG` and `IF`, 8080 | In `SET REG` and `IF`, Z80 |
+|---|---|---|---|---|
+| Carry | `C` | `C` | `CY` | `CY` |
+| Zero | `Z` | `Z` | `Z` | `Z` |
+| Minus (sign) | `M` | `S` | `S` | `S` |
+| Even parity | `E` | `P` | `P` | `PV` |
+| Interdigit carry (half carry) | `I` | `H` | `AC` | `HF` |
+| Subtract | none | `N` | none | `N` |
+
+If you type a name that the processor does not have, `SET REG` lists all the names that it has.
 
 The line shows the registers of the processor in the machine. A Z80 has more registers than an
 8080, so on a Z80 the line wraps to two lines. The Z80 adds:
@@ -55,7 +66,7 @@ C0Z0S0P0H0N0 A=00 BC=0000 DE=0000 HL=0000 SP=0000 IFF1=0 PC=0000  CALL PE,9A78
 C0Z0S0P0H0N0 A'00 BC'0000 DE'0000 HL'0000 IX=0000 IY=0000 I=00 IM=00 IFF2=0
 ```
 
-The flags are registers, and you can set them:
+`SET REG` sets a register or a flag:
 
 ```
 SET REG A=3F
@@ -115,8 +126,17 @@ about to make the access. That instruction has not run: no port was read, no byt
 and the registers have not changed. This is the same place where an address breakpoint stops.
 For this reason, `RUN` or `STEP` then runs the instruction from its start.
 
-There is one exception. A cycle from a *DMA* board has no instruction to stop before. The
-machine stops at the end of the instruction during which the transfer occurred.
+There are two exceptions:
+
+- **A cycle from a *DMA* board.** It has no instruction to stop before. The machine stops at the
+  end of the instruction during which the transfer occurred.
+- **A cycle breakpoint with a condition.** The machine stops *after* the instruction that made the
+  access. See [Conditions](#conditions-if).
+
+**Breakpoints work only while the machine runs.** A `DEPOSIT`, a `FILL` or an `IN` that you type
+at the prompt does not reach a breakpoint. An address breakpoint is tested after each instruction.
+For this reason, `RUN FF00` does not stop at a breakpoint on `FF00` before the first instruction. It
+stops there the next time that `PC` gets to `FF00`.
 
 **A tape breakpoint watches a device, not the program.** It stops the machine when a cassette
 deck stops the tape by itself at the end of a load. At that time, you usually want to look at
@@ -206,6 +226,23 @@ BREAK MEM W 100 IF B==0      the write to 0100 when B is zero
 BREAK IO R 10 IF C==1        the IN from port 10 when unit 1 is selected
 ```
 
+**With a condition, a cycle breakpoint stops *after* the access.** The instruction is complete, and
+`PC` is on the next one. This is the same write to `2C00` as in the example above. Here, `PC` is on
+the instruction after the `STAX D`, and the byte is in memory:
+
+```
+altairsim> BREAK MEM W 2C00 IF DE==2C00
+breakpoint 1: mem w  2C00 if DE==2C00
+altairsim> RUN FF00
+breakpoint 1 (mem w  2C00 if DE==2C00) -- stopped at FF0A
+5 instructions, 41 T-states.
+C0Z0M0E0I0 A=F3 BC=00EB DE=2C00 HL=FF13 SP=0000 IE=0 PC=FF0A  INX H
+```
+
+To see the instruction that made the access, type `HISTORY 1`. A cycle breakpoint with a condition
+ignores the cycles of a DMA board, because no instruction made them. `BREAK TAPE STOP` does not
+accept a condition.
+
 ### Tests on the byte that an `IN` read: `LOADS`
 
 `IF` on a port read tests the registers *before* the instruction. For this reason, it cannot
@@ -232,7 +269,11 @@ Use `DUMP` to read much memory at one time. `DUMP <addr>` shows memory from the 
 **end of its page**. A `DUMP` with no address continues from there. For this reason, the rows
 always start at a page boundary, and the columns stay in the same place.
 
-`DUMP` only reads memory. It runs no bus cycle, so it changes nothing.
+**`DUMP` runs a real read cycle on the bus for each byte.** It shows the byte that the processor
+would read. A read does not change RAM or ROM. On some boards, a read of an address is a command,
+and `DUMP` gives that command. For example, a read of `0020` switches off the boot PROM of the
+`tarbell` machine, and `DUMP 20/1` also switches it off. `EXAMINE`, `SEARCH`, `COMPARE`, `MOVE` and
+`SAVE` read in the same way. Only `DISASM` looks at memory without a read.
 
 ```
 DUMP 100          0100-01FF: a full page
@@ -265,8 +306,8 @@ counter, as the EXAMINE switch does. For this reason, after the byte, `EXAMINE <
 register line and the instruction at the new `PC`. That instruction is the one that the next
 `STEP` runs.
 
-An `EXAMINE` with no address shows the next byte, without the register line. This
-is EXAMINE NEXT on the front panel.
+An `EXAMINE` with no address adds 1 to the `PC` and shows the byte there, without the register
+line. This is EXAMINE NEXT on the front panel.
 
 `DEPOSIT` is the DEPOSIT and DEPOSIT NEXT switches. The program counter is its address, as on
 the front panel:
@@ -286,6 +327,9 @@ an error, because `100` is too large for a byte.
 
 `EXAMINE` and `DEPOSIT` need a processor, as the switches do. On a machine with no processor,
 use `DUMP` to read memory, and `EDIT`, `FILL` or `LOAD` to write it.
+
+A bus write does not change a ROM. To change one, add `ROM` to the end of the command: `DEPOSIT FF00
+55 ROM`. This is the same as a PROM programmer. `EDIT`, `FILL`, `MOVE` and `LOAD` also accept `ROM`.
 
 ```
 EXAMINE 2C00          one byte in hex, ASCII and bits, then the register line
@@ -369,13 +413,18 @@ EDIT 100          0100 C3 IN 10        assembles DB 10, goes to 0102
 
 `DISASM` **peeks**. It reads memory without a bus cycle. This is important. A `read()` on a
 serial board *removes* a byte from its receiver. If the disassembler took the guest's input
-while you looked at memory, you could not trust the debugger. The commands that only *look* at
-memory do not change it.
+while you looked at memory, you could not trust the debugger. `DUMP` is different, because it runs
+a real read cycle.
+
+Some boards have addresses where a read is a command. `DISASM` shows `FF` for these addresses, and
+does not give the command.
 
 ```
-DISASM FF00       sixteen instructions
-DISASM            continue from the last one
-DISASM 0-2F       the range 0000 to 002F
+DISASM FF00          sixteen instructions
+DISASM FF00 40       forty instructions (a count, so it is decimal)
+DISASM               continue from the last one
+DISASM 0-2F          the range 0000 to 002F
+DISASM FF00 CPU=z80  decode as Z80 (also for a machine with no processor)
 ```
 
 This example is the reset entry of ALTMON at `F800`, the first code that the ROM runs:
@@ -448,12 +497,101 @@ altairsim> DISASM 100-10A            (the same bytes, on an 8080 machine)
 010A  05        DCR B
 ```
 
+## Getting source from memory: `SAVE` with an `.ASM` name
+
+`SAVE` writes 8080 source when the name of the file ends in `.ASM`. Digital Research `ASM`
+assembles this source to the same bytes that are in memory. `DISASM` and a `.PRN` file
+decode every byte as an instruction, and `ASM` cannot assemble them.
+
+`SAVE` finds the code itself. It starts at the first address of the range and follows each jump
+and call. It writes the bytes that it reaches as instructions, and all other bytes as `DB`. This
+example is ALTMON again:
+
+```
+altairsim> SAVE altmon.asm F800-FBFF
+saved F800-FBFF to altmon.asm (asm)
+  57 of 1024 bytes are code. DB: F81B-FB45 FB56-FBA4 FBB3-FBFF
+  PCHL at FBB2 was not followed. Called from: F80F
+  The trace stopped at an undocumented opcode: F81B
+```
+
+The report shows where `SAVE` stopped, and why. A `PCHL` jumps to the address in `HL`, and `SAVE`
+does not know that address. The routine that ends at `FBB2` prints the text that is after the
+`CALL`, and then jumps to the first byte after the text. The `CALL` is at `F80F`. The sign-on text
+is at `F812` to `F81E`, so the next code is at `F81F`.
+
+**Give the new address in `ENTRY=`, and save again.** `ENTRY=` is a list of addresses or symbols
+with commas and no spaces. The list replaces the first address of the range, so include that
+address too:
+
+```
+altairsim> SAVE altmon.asm F800-FBFF ENTRY=F800,F81F
+saved F800-FBFF to altmon.asm (asm)
+  115 of 1024 bytes are code. DB: F81B-F81E F844-FB45 FB56-FB62 FB6D-FBA4
+    FBB3-FBBB FBC7-FBFF
+  PCHL at F843 was not followed.
+  PCHL at FBB2 was not followed. Called from: F80F
+  The trace stopped at an undocumented opcode: F81B
+```
+
+`SAVE` now reaches the command loop. The `PCHL` at `F843` jumps to an address from the table of
+commands, which is at `F844`:
+
+```
+altairsim> DUMP F844-F869
+F840              76 F8 CF F9  F1 F8 8F F9 FB F9 6A F8      v.........j.
+F850  76 FA 5C FA 6A F8 69 F9  76 FA 84 F9 B6 F9 3F FA  v.\.j.i.v.....?.
+F860  32 F9 80 F8 00 FC EF F9  99 F8                    2.........      
+```
+
+Each pair of bytes is an address, with the low byte first. The third address is `F8F1`, the `D`
+command of ALTMON:
+
+```
+altairsim> SAVE altmon.asm F800-FBFF ENTRY=F800,F81F,F8F1
+saved F800-FBFF to altmon.asm (asm)
+  333 of 1024 bytes are code. DB: F81B-F81E F844-F8F0 F932-FB1C FB6D-FB78
+    FBF5-FBFF
+  PCHL at F843 was not followed. Called from: F8F8 FB1D FB2F FBC7 FBCD
+  PCHL at FBB2 was not followed. Called from: F80F F8F1
+  The trace stopped at an undocumented opcode: F81B
+```
+
+Add the other addresses in the table in the same way. The bytes in the file are correct after
+each `SAVE`. A new entry only changes which of them are instructions.
+
+Look for these things in the source:
+
+- **Text after a `CALL` is written as instructions.** `SAVE` continues at the byte after a `CALL`.
+  In ALTMON, the first bytes of the sign-on text become `DCR C` and `LDAX B`. The bytes are
+  correct, but the instructions have no meaning.
+- **An `LXI` operand is always a number.** The operand can be an address or a count, and memory
+  does not show which. Before you change the `ORG`, look at each `LXI`.
+- **A label that `SAVE` makes is `L` and the address**, such as `LFBA5`. If you load symbols first,
+  `SAVE` uses their names.
+
+**The source is for the 8080 only.** `SAVE` refuses to write it on a machine with another
+processor. If the program is 8080 code, add `CPU=8080`.
+
+### Keeping your names
+
+`SAVE` writes a new file each time. To keep the names that you give to the labels, load them as
+symbols before the next `SAVE`:
+
+1. Change the labels in `altmon.asm`. For example, change each `LFBA5` to `DSPMSG`.
+2. Assemble the file with `ASM`. `ASM` writes a `.PRN` file.
+3. Type `SYMBOLS LOAD altmon.prn`.
+4. Type the `SAVE` command again, with the new addresses in `ENTRY=`.
+
+The new source has your names. It does not have your comments, so add the comments after the last
+`SAVE`.
+
 ## Symbols: `SYMBOLS`, `SHOW SYMBOLS`
 
 The commands above use hex addresses. If you load the symbols from an assembler, you can use
 names. For example, type `BREAK START` and not `BREAK 0100`, or `DUMP MSG/20`, or `EXAMINE
-BDOS`. You can type a symbol in each place where you can type an address, and in a `BREAK …
-IF` condition.
+BDOS`. You can type a symbol in each place where you can type a memory address, and in a `BREAK …
+IF` condition. A port must be a number.
 
 ```
 SYMBOLS LOAD prog.SYM              a symbol table
@@ -467,9 +605,10 @@ SYMBOLS CLEAR                      remove all symbols
 ```
 
 This is the same disassembly as before, with `ALTMON.PRN` loaded. The range starts at a symbol,
-and the listing shows names where it can. `DISASM` is the only command that shows symbols in
-its *output*. `DUMP` still shows hex and ASCII, because a block of data does not show which
-bytes are addresses.
+and the listing shows names where it can. Each line that ends with an instruction also shows names.
+These are the lines from `REGS`, `STEP`, `NEXT`, `HISTORY` and `EXAMINE`, and the line that a stop
+prints. `DUMP` still shows hex and ASCII, because a block of data does not show which bytes are
+addresses.
 
 ```
 altairsim> SYMBOLS LOAD ALTMON.PRN
@@ -509,7 +648,7 @@ Only a 16-bit operand shows as an address. A byte value stays a number. `MVI A,0
 become a symbol, even if an `EQU` has the value three, because a two-digit value is a count and
 not an address.
 
-> **Try it.** `examples/debugger/` is a 46-byte program for these rules. It has a `.PRN` for
+> **Try it.** `examples/debugger/` is a 54-byte program for these rules. It has a `.PRN` for
 > `SYMBOLS LOAD`, a `.HEX` for `LOAD`, and a `README`. The `README` starts with a `DISASM` that
 > shows symbols. Next, it steps through the program, stops at a label, and runs the program until
 > it prints. You can see each rule above in the example, including the `EQU` operand and the
@@ -517,23 +656,39 @@ not an address.
 
 ### The two types of symbol file
 
-A **`.SYM`** file is a list of names and values. Two toolchains write one:
+A **`.SYM`** file is a list of names and values. These programs write one:
 
 - The Digital Research `MAC` and `RMAC` assemblers write all the symbols, for `SID`.
+- The Digital Research **LINK** linker writes one with no switches. `LINK PROG` writes `PROG.COM` and
+  `PROG.SYM`. The `.SYM` has only the `PUBLIC` names.
 - The Microsoft **L80** linker writes one with the correct switches. `L80`'s `/M` shows a
   *map* on the console, but `filename/N/Y/E` writes a real **`filename.SYM`**. An `L80` `.SYM`
   has **only the global names** (the `PUBLIC` names). The local labels and `EQU`s of a module
   are not in it. For those, use the assembler's listing.
 
 A **`.PRN`** or **`.LST`** file is the listing from an assembler: CP/M `ASM`, Microsoft `M80`,
-or `MAC`. A listing gives more than a `.SYM` file, because it marks each `EQU`. For this reason,
-the debugger can tell a constant from a program label. Only program labels show as label
+or `MAC`. `SYMBOLS LOAD` finds the layout of each assembler itself. A listing gives more than a
+`.SYM` file, because it shows each `EQU` and `SET`. For this reason, the debugger can tell a constant from a program label. Only program labels show as label
 lines, so `0005` does not show as `BDOS:`.
 
+**`ASM` and `MAC` print no address for a label that is alone on its line.** `SYMBOLS LOAD` gets the
+address from the next lines of the listing. It does not load a label in a block that a false `IF`
+skips. In some places the listing does not show the address, for example after a long `DB` and before
+an `ORG`. `SYMBOLS LOAD` prints the names of these labels and does not load them. To load such a
+label, put `DS 0` after it on the same line, and assemble the program again.
+
 **The addresses must be absolute.** A relocatable `M80` listing marks its addresses, and
-`SYMBOLS LOAD` refuses it and names the line. Link the program and load the `.SYM`, or assemble
-it to an absolute origin. The linker writes a `.SYM` after it links, so the addresses in a
-`.SYM` are always absolute.
+`SYMBOLS LOAD` refuses a listing that gives a name to such an address and names the line. Link the program and load the `.SYM`, or assemble
+it to an absolute origin. A `.SYM` does not mark its addresses, so `SYMBOLS LOAD` does not check
+them. The addresses in a `.SYM` from `MAC`, `LINK` or `L80` are absolute.
+
+**For a relocatable program from `RMAC`, load the `.SYM` that the linker writes.** `RMAC` writes its
+listing and its `.SYM` before the link. The addresses in these two files are not the addresses of the
+program in memory. The two files do not mark them, so `SYMBOLS LOAD` accepts both files, and the
+symbols get the wrong addresses.
+
+`LINK` gives its `.SYM` the same name as the `.SYM` from `RMAC`. If the link fails, the file from
+`RMAC` can stay on the disk. Correct the error and link again before you load the `.SYM`.
 
 ### Symbols belong to you, not to the machine
 
@@ -543,9 +698,9 @@ removes the breakpoints.
 
 When you load a second file, `SYMBOLS LOAD` **merges** the two. If a name is in both files, the
 newer value is used, and the command tells you how many names changed. `SYMBOLS LOAD <file>
-REPLACE` removes the old symbols first. A machine file can load a symbol file in its `startup`.
-`CONFIG SAVE` saves the file name back to the machine file, not the symbols. It does the same
-for a built-in ROM.
+REPLACE` removes the old symbols first. A file that is refused changes nothing, with `REPLACE` or
+without it. A machine file can load a symbol file in its `startup`. `CONFIG SAVE` saves the file
+name back to the machine file, not the symbols. It does the same for a built-in ROM.
 
 **A name is used before a hex number.** If a symbol looks like a number, such as `FACE` or
 `BEEF`, the monitor uses the symbol. To type the number, write `0FACE` or `$FACE`. The same
@@ -553,15 +708,18 @@ zero tells the register `A` from the number `0A`.
 
 ## Searching, filling, moving: `SEARCH`, `FILL`, `MOVE`, `COMPARE`
 
-These commands operate on blocks of memory. `COMPARE` can use a file as its second operand. Use
-it to compare the data that the machine loaded with the data that you wanted to load.
+These commands operate on blocks of memory. `COMPARE` compares a range with the same number of
+bytes at a second address. To check a load against a file, `LOAD` the file at a free address
+first, then `COMPARE` the two ranges.
 
 ```
 SEARCH 0-FFFF C3 00 2C      find these bytes
 SEARCH 0-FFFF "BDOS"        ...or this string
 FILL 100-1FF 00
 MOVE 100-1FF 2000
-COMPARE 100-1FF 2000        ...or compare with a file
+COMPARE 100-1FF 2000        compare with the copy at 2000
+LOAD good.bin AT 8000       put a known-good file at a free address...
+COMPARE 100-1FF 8000        ...and compare with it
 ```
 
 ## Running real bus cycles by hand: `IN`, `OUT`
@@ -601,14 +759,15 @@ port 20 OUT: nobody (an OUT here goes nowhere)
 ```
 
 `WHO` also shows contention and `PHANTOM*`. Use it to find two boards that decode the same
-address, or a board that disables another board. On the default machine, the DBL boot ROM is
-part of `mem0` at `FF00`. It asserts `PHANTOM*` to disable the RAM below it. For this reason, a
-read at `FF00` comes from the ROM, and no board takes a write. `WHO` shows both:
+address, or a board that disables another board. On the default machine, the DBL boot ROM is at
+`FF00` on its own board, `prom0`. The RAM board, `mem0`, also decodes `FF00`. `prom0` asserts
+`PHANTOM*`, and `mem0` obeys `PHANTOM*` for reads only. For this reason, a read at `FF00` comes
+from the ROM, and a write goes into the RAM. `WHO` shows both:
 
 ```
 altairsim> WHO FF00
-FF00 read  mem0   [PHANTOM* asserted]
-FF00 write nobody -- floats to FF (a write here is simply gone)  [PHANTOM* asserted]
+FF00 read  prom0   [PHANTOM* asserted]
+FF00 write mem0   [PHANTOM* asserted]
 ```
 
 `WHO <addr>` asks about a memory address. `WHO IO <port>` asks about a port.
@@ -628,7 +787,7 @@ does not choose one of the two boards for you.
 
 `SHOW BUS` with no view prints three sections: `MEMORY`, `I/O` and `INTERRUPTS`. The
 `INTERRUPTS` section is the short form of `SHOW BUS IRQ`. Run it first on a machine that you
-built:
+built. This is the `basic4k` machine:
 
 ```
 altairsim> SHOW BUS
@@ -655,7 +814,7 @@ SHOW BUS              memory, ports and interrupts, all at one time
 SHOW BUS MAP          which board decodes each memory address, and which addresses float
 SHOW BUS IO           which board decodes each port
 SHOW BUS IRQ          the eight interrupt lines: which board is set to each, and which assert
-SHOW BUS CONTENTION   the addresses that two boards answer
+SHOW BUS CONTENTION   the addresses and ports that two boards answer
 ```
 
 `SHOW BUS MAP` lists only the memory that answers now. A boot PROM that the guest has switched
@@ -679,6 +838,17 @@ and flags as they were, and the instruction that was next. `HISTORY` decodes eac
 from the bytes that *ran* at that address. For this reason, it shows code that changed itself
 correctly.
 
+These are the last four instructions before the breakpoint at `2C00` in the first example above. The
+boot PROM ends its copy loop and jumps to the copy:
+
+```
+altairsim> HISTORY 4
+C0Z0M0E0I1 A=C9 BC=0001 DE=2CEA HL=FFFE SP=0000 IE=0 PC=FF0B  INX D
+C0Z0M0E0I1 A=C9 BC=0001 DE=2CEB HL=FFFE SP=0000 IE=0 PC=FF0C  DCR C
+C0Z1M0E1I1 A=C9 BC=0000 DE=2CEB HL=FFFE SP=0000 IE=0 PC=FF0D  JNZ FF08
+C0Z1M0E1I1 A=C9 BC=0000 DE=2CEB HL=FFFE SP=0000 IE=0 PC=FF10  JMP 2C00
+```
+
 The **bus history** records the bus cycles, for when the instruction history is not enough.
 `HISTORY BUS` shows it. It has no registers and no mnemonics. It has the columns `T-STATE`,
 `TYPE`, `ADDR` and `DATA`, and then **the board that drove the cycle and the board that
@@ -694,6 +864,19 @@ For example, a guest that reads a port that no board decodes shows `cpu -> --`. 
 controller that fills a frame buffer shows `dazzler -> mem0`. `HISTORY CPU` is the same as
 `HISTORY`.
 
+These are the last bus cycles before the same breakpoint. `MR` is a memory read and `MW` is a memory
+write. `IN` and `OUT` are port cycles, and `INTA` is an interrupt acknowledge:
+
+```
+altairsim> HISTORY BUS 3
+   T-STATE  TYPE ADDR DATA   DROVE    -> ANSWERED
+      9192  MR   FF10 = C3   cpu      -> prom0
+      9192  MR   FF11 = 00   cpu      -> prom0
+      9192  MR   FF12 = 2C   cpu      -> prom0
+```
+
+Each history holds the last 8192 entries. A new entry replaces the oldest one.
+
 ```
 HISTORY               the last 16 instructions
 HISTORY 100           the last hundred (a count, so decimal)
@@ -701,7 +884,8 @@ HISTORY BUS           the last 16 bus cycles
 HISTORY BUS 100       the last hundred cycles
 ```
 
-**`TRACE` records each cycle when it occurs**, on the console or in a file. `TRACE` does not
+**`TRACE` records each cycle when it occurs**, on the console or in a file. Its lines have the same
+columns as `HISTORY BUS`. `TRACE ON <file>` replaces a file that has the same name. `TRACE` does not
 watch the processor. It watches the same cycles that each board sees, as a cycle breakpoint
 does. For this reason, it works in the same way on each processor.
 
@@ -747,7 +931,8 @@ the subroutine.
 
 A tracepoint can also be a cycle breakpoint, as `IF` can. The cycle that starts the trace is
 the *first line* of the trace, not the line before it. For this reason, the trace shows why it
-started.
+started. If the cycle breakpoint has an `IF` or a `LOADS`, the trace starts at the instruction after
+that cycle.
 
 ```
 altairsim> BREAK MEM W 2000 TRACE ON    start the trace at the cycle that writes 2000
@@ -796,8 +981,8 @@ debug  (runtime diagnostics -- the sink and flags do not survive CONFIG SAVE)
   CHANNEL  FLAGS  (an enabled flag is UPPER-CASE)
   -------  --------------------------------------
   socket   connect
-  6850     serial
-  dsk0     SECTOR seek
+  6850     serial reset
+  dsk0     SECTOR seek fault
 
   SET <channel> DEBUG=<flag>[,<flag>]  enables;  NODEBUG=<flag> disables;
   DEBUG=all / DEBUG=none turn every flag on / off.
@@ -833,6 +1018,28 @@ operates the board:
 At the monitor prompt, the machine is stopped and no instruction operates the board. The
 address column then shows `----`.
 
+The `fault` flag of a disk controller reports each bad sector that you made with `FAULT`. Use `FAULT`
+to test how a guest handles a disk error. The *User Manual* describes it in the **Disks** chapter.
+
+The `reset` flag of the `6850` channel finds a program that uses a 6850 before the program
+resets it. A real 6850 does nothing after power-on until the program writes a master reset
+(`03`) to its control port. The flag reports the first status read, data read, control write
+and data write of each chip before the master reset. The line names the chip and the port:
+
+```
+altairsim> SET 6850 DEBUG=reset
+6850: debug=reset
+altairsim> IN 10
+----  6850: a port 10: status read before a master reset (held since power-on)
+port 10 -> 00
+altairsim> OUT 11 41
+----  6850: a port 11: data write 41 before a master reset (held since power-on)
+port 11 <- 41
+```
+
+A master reset is the correct first write, so the flag does not report it. After the master
+reset, the chip makes no more reports.
+
 **All the diagnostic channels send their reports to one place.** Set it with `SET CONSOLE
 DEBUG=`:
 
@@ -858,14 +1065,20 @@ while you debug does not turn the reports on for each run after it.
 ## A copy of the session: `SET CONSOLE log`
 
 `TRACE` records the bus, and a diagnostic channel records what a board does. `SET CONSOLE log`
-records the *console*: all that you saw. It writes the guest's output and the keys that you
-typed to a host file, when they occur. You can read the session again later, or give it to a
-person who was not there.
+records the *guest's side of the console*. It writes each character that the guest prints to a host
+file, when it occurs. You can read the session again later, or give it to a person who was not
+there.
+
+A key that you type is in the log only if it is echoed. Most guests print each key that they
+read. The log does not have the monitor's lines: your commands, their replies and the stop reports.
 
 ```
 SET CONSOLE log=session.txt     start to copy the session to a file
 SET CONSOLE log=off             stop (an empty path does the same)
 ```
+
+A relative path starts from the folder of the machine file, as for `SAVE` and `TRACE ON`. The reply
+gives the path that altairsim uses. In a script, the path starts from the folder of the script.
 
 `log` adds to the end of the file. If you set `log` to the same file two times in a session,
 the second copy goes after the first, and the first stays. The log is a diagnostic tool, like
@@ -959,9 +1172,11 @@ the text. After twenty steps, the first two characters of the banner are on the 
 ## Saving the state: `SNAPSHOT`, `RESTORE`
 
 `SNAPSHOT` writes all the state of the machine to a file. This includes the processor, the
-clock, and the registers, RAM and latches of each board. `RESTORE` reads the file back into a
-machine that has the same boards. Use them to save the machine at one moment and go back to
-that moment later.
+clock, and the registers, RAM and latches of each board. `RESTORE` reads the file back into the
+machine. Use them to save the machine at one moment and go back to that moment later.
+
+**A snapshot does not hold the contents of a disk image.** If the guest writes to a disk after the
+`SNAPSHOT`, `RESTORE` does not change the disk back. To keep the disk, copy its image file also.
 
 To save the state, change memory, and get the state back:
 
@@ -980,11 +1195,24 @@ altairsim> DUMP 100-103                 the old bytes are back
 0100  DE AD BE EF                                       ....
 ```
 
-A snapshot holds the *state* of the machine, not its *configuration*. The file does not hold the
-boards. `RESTORE` loads the state into the machine that you have now. If the file does not match
-the machine (the same boards, ids and order), `RESTORE` refuses it and does not change the
-machine. Make the machine first, with the machine file or with `CONFIG LOAD`. After that, restore
-the snapshot into it.
+A snapshot holds the *state* of the machine, not its *configuration*. `RESTORE` does not add or
+remove a board. Make the machine first, with the machine file or with `CONFIG LOAD`. After that,
+restore the snapshot into it.
+
+`RESTORE` matches each board in the file to a board in the machine by its id and its type. The order
+of the boards does not matter. It restores each match, and names each board that it cannot restore.
+A board in the machine that it cannot restore starts as at power-on. This is a snapshot of the
+`altmon` machine, restored into the default machine:
+
+```
+altairsim> RESTORE altmon.snap
+RESTORE: board 'hb0' (hostbridge) is not in the snapshot
+RESTORE: board 'prom0' (memory) is not in the snapshot
+restored from altmon.snap (2 not restored; each starts as at power-on)
+```
+
+`RESTORE` refuses a file that is corrupt, a file from a newer version of `altairsim`, and a file that
+has no board in common with the machine. When it refuses a file, the machine does not change.
 
 ## Using an AI assistant: the MCP server
 
@@ -1102,3 +1330,21 @@ it is the reason that the interrupt vector on an Altair with no vector board is 
 
 When a read gives an `FF` that you did not expect, use `WHO`. It tells you if a board answered
 with that byte, or if no board answered and the bus floated.
+
+**To find each port that a guest uses and no board decodes, type `SET BUS UNCLAIMED=`.** `WARN`
+prints the port and the address of the instruction, and the machine continues. `HALT` also stops the
+machine after the instruction. In this example, the guest reads port `20`:
+
+```
+altairsim> SET BUS UNCLAIMED=HALT
+bus: unclaimed=HALT
+altairsim> DEPOSIT 100 DB 20 76
+altairsim> RUN 100
+stopped: IN from port 0x20, which no board decodes -- see the warning below. RUN resumes.
+1 instructions, 10 T-states.
+warning: IN 20 -> FF at PC=0100: no board decodes port 0x20. it floated to 0xFF.
+C0Z0M0E0I0 A=FF BC=0000 DE=0000 HL=0000 SP=0000 IE=0 PC=0102  HLT
+```
+
+The setting watches ports only, not memory. It reports each port one time in each run. The default is
+`SILENT`. The **Troubleshooting** chapter of the *User Manual* has an example with a guest that hangs.

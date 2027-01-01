@@ -53,11 +53,13 @@ public:
               bool telnet = false);
 
     // ---- ByteStream ----
-    std::string describe() const override;
+    std::string doDescribe() const override;
     size_t      read(uint8_t* buf, size_t n) override;   // 0 while RINGING (not answered)
-    size_t      write(const uint8_t* buf, size_t n) override;  // dropped unless off-hook & up
+    size_t      doWrite(const uint8_t* buf, size_t n) override;  // dropped unless off-hook & up
     bool        readable() const override;               // false until answered
     bool        writable() const override;               // send-buffer backpressure = CTS
+    size_t      rxPending() const override { return rx_.size(); }
+    size_t      txPending() const override { return tx_.size(); }
     void        flush() override;
     void        pump() override;                          // accept / poll / drain: the host turn
     LineStatus  status() const override;                  // carrier = answered && established
@@ -94,9 +96,9 @@ private:
 
     // TELNET MODE. When telnet_ is set, a live call's bytes run through this codec:
     // inbound is decoded into rx_ (IAC stripped, CR LF folded), outbound is encoded
-    // into tx_ (0xFF doubled), and answer()/a completed dial reset it into the server
-    // or client role and queue the option offers. Off -> the line is a raw pipe and
-    // rx_/tx_ carry bytes verbatim, exactly as before.
+    // into tx_ (0xFF doubled, NUL after a bare CR), and answer()/a completed dial reset
+    // it into the server or client role and queue the option offers. Off -> the line is
+    // a raw pipe and rx_/tx_ carry bytes verbatim, exactly as before.
     bool        telnet_ = false;
     TelnetCodec codec_;
 

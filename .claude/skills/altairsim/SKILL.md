@@ -53,6 +53,8 @@ run {input: "ASM FOO\r", until: "A>", timeout_ms: 120000}
 - **Control bytes are JSON escapes:** `\u0003` for ^C, `\u001a` for ^Z, `\u001b` for ESC.
   `\x03` is not JSON — it reaches the guest as the three characters `x03`, which is why a
   control byte can seem to vanish while printable text gets through.
+- **A high byte is `\u0080`–`\u00ff`:** each character up to `\u00ff` is ONE byte (`\u00f0`
+  is F0, not UTF-8 C3 B0); a character above `\u00ff` is refused.
 - **If your client sends the text as written** — a `\r` arrives as the two characters `\`
   and `r` — type with `monitor {command: 'TYPE "DIR\r"'}` and then a bare `run`. `TYPE`
   decodes `\r`, `\"`, `\^C` (Ctrl-C; `\^Z`, `\^[` for ESC) and `\xHH` itself.
@@ -61,16 +63,35 @@ run {input: "ASM FOO\r", until: "A>", timeout_ms: 120000}
 the CPU. `monitor {command}` runs any one monitor command (`MOUNT`, `SET`, `DISASM`, `IN`,
 `OUT`, `CONNECT`, …) and returns its text — the escape hatch for anything without a tool.
 
+**Before you copy or read a disk image on the host, send one more `run {}`** and wait for
+`stopped: "idle"`. A `run` that stops on `until: "A>"` stops before the BIOS writes its track
+buffer, so the `.dsk` file can miss the last changes.
+
+**A relative path in a tool or in a `monitor` command starts from the folder of the machine
+file.** The host bridge folder is different. It is the folder that the server was started in,
+unless `hostdir` is set.
+
 **When the guest must keep running between calls** — a server on the guest, two machines that
 talk to each other, a person taking over through `--mirror` — use `start {from?, input?}`. It
 returns at once and the guest runs until `stop {}`, a HLT or a breakpoint. Every other tool
 still works meanwhile; `recv` collects the output, `status` says `running` or why it stopped.
-`run` and `step` are refused until you `stop`.
+`run`, `step` and `start` are refused until you `stop`.
+
+**When a host program talks to the guest on a `socket:PORT` unit**, read "A host program on
+a serial socket" in `references/driving-with-ai.md`. The rules:
+
+- Connect the host program before `start`. With no caller, the line discards what the guest sends.
+- The host write ends before the guest reads the bytes. Wait for a PC breakpoint, not a sleep.
+- Put the breakpoint after the routine prints, not on its first instruction.
+- Poll `status` until `stop_reason` is `breakpoint`. `start {}` continues from there.
+- To see the bytes the guest has not read, poll `monitor {command: "SHOW sio0:b"}` (the unit
+  you connected). `rx waiting` is 0 when the guest has read them all. It works while the guest runs.
 
 **For a person who wants to watch**, start the server with `--log FILE`: it writes what the
 guest prints to `FILE` as plain text. It is an ordinary file — they can `cat` it, open it, or
 follow it live, for example with `tail -f FILE` (PowerShell: `Get-Content -Wait FILE`). It is
-watch-only; `--mirror` is for a person who must type.
+watch-only; `--mirror` is for a person who must type. In a session that runs already, use
+`monitor {command: "SET CONSOLE log=FILE"}`.
 
 **For a person who wants to type**, start the server with `--mirror`. Three sinks:
 

@@ -2,7 +2,7 @@
 
 **Status:** built (`disk1`). The board boots CompuPro CP/M 2.2N from an 8″ disk through routine
 4 of `builtin:DISK1`, a dump of a factory EPROM. `tests/test_disk1.cpp` tests the board, and
-`acceptance-disk1` boots the tracked disk through the `disk1` machine. The serial line on port 3
+`acceptance-disk1` boots the tracked disk through the test machine `tests/media/compupro/disk1.toml`. The serial line on port 3
 is built and tested with a guest program in the unit test. No period program that uses the line
 has run on it (see *Limitations*).
 
@@ -33,7 +33,7 @@ The console is usually on a separate board, an Interfacer or a System Support 1.
 | A factory Disk 1 EPROM, `CompuPro_Disk1_80_86.BIN` | `roms/DISK1/README.md` | `builtin:DISK1`. |
 | CompuPro *CP/M 2.2 Technical Manual* (1983 and 1984) | `reference/CompuPro CPM-22 Technical Manual.md` | The floppy formats, the system-disk layout and the CompuPro port map. |
 | NEC µPD765A data sheet (1982) | `reference/NEC uPD765A FDC.md` | The chip. |
-| `COMPUPRO.LIB`, `ACTIVE.LIB` (CP/M 2.2N, 1983) | not tracked | The console ports of the `disk1` machine. |
+| `COMPUPRO.LIB`, `ACTIVE.LIB` (CP/M 2.2N, 1983) | not tracked | The console ports of the Disk 1 machine file in the *User Manual*. |
 
 `docs/sources.md` has the provenance of each one.
 
@@ -116,7 +116,7 @@ loaded system picks its console from it. CP/M 2.2N, as on the tracked disk, does
 
 | Routine | C | Console of CP/M 2.2N |
 |---|---|---|
-| 4 | 0 | Interfacer at `00`/`01` (the `disk1` machine's console) |
+| 4 | 0 | Interfacer at `00`/`01` (the console of the Disk 1 machine file) |
 | 5 | 1 | An Interfacer at `10`/`11`. The machine has none, so nothing prints |
 | 6 | 2 | System Support 1 serial channel. Connect `ss1:serial` to see it |
 | 7 | 3 | Interfacer 3 or 4 at `10`. The machine has none, so nothing prints |
@@ -151,6 +151,27 @@ for the processor clock: 600 at 2 MHz, 1200 at 4 MHz and 2400 at 6 MHz.
 | Port 0 OUT is not decoded | A Disk 1A program that writes the Drive Select Register sees no change |
 | Status bits 0–6 read 0 | A Disk 1A program that waits for READY in bit 0 runs here and fails on the real board |
 
+## Bad sectors: `FAULT` and the `faults` key
+
+A drive can have bad sectors on its disk, to test the retry code of a guest (#966). The faults
+are an overlay in the drive (`DiskImageDrive`, `src/host/diskfaults.h`), and the image does not
+change. Give them with `FAULT <id>:driveN`, with the `disk_fault_*` MCP tools, or with the
+`faults` key of a `[[board.drive]]` table. The *User Manual* gives the syntax, in "Simulate a
+bad sector" in the Disks chapter.
+
+The µPD765 reports each fault with the status that it gives for a damaged disk:
+
+| Kind | What the guest reads |
+|---|---|
+| `data` | ST0 AT, ST1 DE, ST2 DD. The data still transfers. |
+| `id` | ST0 AT, ST1 DE |
+| `missing` | ST0 AT, ST1 ND |
+| `write` | ST0 AT and EC. The drive writes nothing. |
+
+`SET <id> DEBUG=fault` writes a line each time that a fault occurs. The `fault` flag is off
+until you turn it on. `CONFIG SAVE` writes the `faults` key, and a snapshot keeps the faults
+with their counts.
+
 ## Limitations and deliberate departures
 
 - **The serial line is held at SPACING while CP/M 2.2N runs.** The 2.2N BIOS writes `80h` to
@@ -168,8 +189,10 @@ for the processor clock: 600 at 2 MHz, 1200 at 4 MHz and 2400 at 6 MHz.
 - **No wait states and no DMA priority** (switches S1-1 and S1-5 to S1-8). The machine has one
   bus master and no slow memory.
 - **A16–A23.** The counter counts all 24 bits, but this is a 64 K bus (DESIGN.md §4.0).
-- **No M-Drive/H.** The CP/M 2.2N BIOS looks for an M-Drive/H RAM disk, finds 0 boards, and
-  continues. The cold-boot program `MFORM` prints `DRIVE SPECIFIED IS NOT A MEMORY DRIVE`.
+- **No M-Drive/H in `disk1.toml`.** The CP/M 2.2N BIOS looks for an M-Drive/H RAM disk,
+  finds 0 boards, and continues. The cold-boot program `MFORM` prints
+  `DRIVE SPECIFIED IS NOT A MEMORY DRIVE`. The `mdriveh` board is the RAM disk
+  (`compupro-mdriveh.md`), and `tests/media/compupro/cpm22n-mdrive.toml` adds it.
 
 ## Verification
 

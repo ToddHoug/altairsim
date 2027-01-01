@@ -87,14 +87,16 @@ public:
     // drainLog() because this object is being destroyed, so it goes to stderr.
     ~PrinterStream() override;
 
-    std::string describe() const override { return spec_; }
+    std::string doDescribe() const override { return spec_; }
 
     // A quiet line, forever: nothing reads back off a printout.
     size_t read(uint8_t*, size_t) override { return 0; }
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     bool readable() const override { return false; }
     bool writable() const override { return true; }
+    // The job not yet spooled: those bytes have not left altairsim.
+    size_t txPending() const override { return buf_.size(); }
 
     // NOT the job boundary -- the C700 calls it every slice. See the header note.
     void flush() override {}

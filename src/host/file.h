@@ -57,13 +57,15 @@ public:
                std::fstream output, uint64_t nsPerByte = 0,
                std::function<uint64_t()> hostNs = {});
 
-    std::string describe() const override { return spec_; }
+    std::string doDescribe() const override { return spec_; }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     bool readable() const override;
     bool writable() const override { return true; }  // a punch, or a dropped write
+    // The unread rest of the reader's input. A punch writes straight through: no tx queue.
+    size_t rxPending() const override { return hasIn_ && pos_ < in_.size() ? in_.size() - pos_ : 0; }
     bool pacesItself() const override { return nsPerByte_ != 0; }
 
     void flush() override {

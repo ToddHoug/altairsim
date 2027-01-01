@@ -1,8 +1,10 @@
 #include "boards/dualide.h"
 
+#include "boards/floppy-drive.h"
 #include "core/bus.h"
 #include "core/statefile.h"
 #include "core/value.h"
+#include "host/cardimg.h"
 
 #include <cstdio>
 #include <cstring>
@@ -274,16 +276,6 @@ std::vector<MapEntry> DualIdeBoard::ioMap() const {
 // ---------------------------------------------------------------------------
 // Units, MOUNT, UNMOUNT, and the [[board.drive]] sub-unit table (the two CF sockets).
 // ---------------------------------------------------------------------------
-static int dualideDriveIndex(const std::string& unit, int count) {
-    if (unit.rfind("drive", 0) != 0) return -1;
-    const std::string n = unit.substr(5);
-    if (n.empty()) return -1;
-    for (char ch : n)
-        if (ch < '0' || ch > '9') return -1;
-    int i = std::stoi(n);
-    return (i >= 0 && i < count) ? i : -1;
-}
-
 std::vector<UnitDef> DualIdeBoard::units() const {
     std::vector<UnitDef> u;
     for (int i = 0; i < kDrives; ++i) {
@@ -302,7 +294,7 @@ std::vector<UnitDef> DualIdeBoard::units() const {
 }
 
 bool DualIdeBoard::mount(const std::string& unit, const std::string& path, bool ro, std::string& err) {
-    int i = dualideDriveIndex(unit, kDrives);
+    int i = driveUnitIndex(unit, kDrives);
     if (i < 0) {
         err = "no unit `" + unit + "` on " + id + " (it has drive0.." +
               std::to_string(kDrives - 1) + ")";
@@ -313,6 +305,8 @@ bool DualIdeBoard::mount(const std::string& unit, const std::string& path, bool 
     // geometry probe. A CardImage card owns its own geometry; any MediaFile works the same way.
     auto media = openMedia(resolvePath(path), ro, err);
     if (!media) { err += pathNote(path); return false; }
+    // An image can be shorter than its card, so the length of the file is not the card's size.
+    if (!requireCardGeometry(*media, path, err)) { err += pathNote(path); return false; }
 
     if (media->readOnlyForced()) {
         char m[192];
@@ -328,7 +322,7 @@ bool DualIdeBoard::mount(const std::string& unit, const std::string& path, bool 
 }
 
 bool DualIdeBoard::unmount(const std::string& unit, std::string& err) {
-    int i = dualideDriveIndex(unit, kDrives);
+    int i = driveUnitIndex(unit, kDrives);
     if (i < 0) { err = "no unit `" + unit + "` on " + id; return false; }
 
     Drive& d = drive_[(size_t)i];

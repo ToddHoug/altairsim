@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(altairsim VERSION 1.3.5 LANGUAGES CXX)
+project(altairsim VERSION 1.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -107,8 +107,14 @@ endif()
 # CONFIGURE_DEPENDS: re-glob on every BUILD, not just on configure. Without it,
 # dropping a new ROM into roms/ does nothing until someone remembers to re-run
 # cmake -- and DELETING one breaks the build outright, with an error naming a
-# file you just deliberately removed. Both are ten confusing minutes, and both
-# are avoidable for one word.
+# file you just deliberately removed.
+#
+# CONFIGURE_DEPENDS ALONE DOES NOT RE-RUN THE EMBED ON A DELETE (issue #950). The
+# custom command runs only when a DEPENDS file is newer than its output, and after
+# a delete nothing left is newer -- the deleted ROM stays in the binary. So each
+# embed also depends on an input-list file (cmake/input_list.cmake) that configure
+# rewrites whenever the list of names changes. The machine embed below does the same.
+include("${CMAKE_SOURCE_DIR}/cmake/input_list.cmake")
 set(ROMS_GENERATED "${CMAKE_BINARY_DIR}/generated/roms_generated.cpp")
 file(GLOB ROM_DIRS RELATIVE "${CMAKE_SOURCE_DIR}/roms"
      CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/roms/*")
@@ -128,6 +134,8 @@ foreach(d ${ROM_DIRS})
     list(APPEND ROM_IMAGE_FILES ${descsrc})
   endif()
 endforeach()
+set(ROMS_INPUTS "${CMAKE_BINARY_DIR}/generated/roms_inputs.txt")
+write_input_list("${ROMS_INPUTS}" ${ROM_IMAGE_FILES})
 
 add_custom_command(
   OUTPUT "${ROMS_GENERATED}"
@@ -135,7 +143,7 @@ add_custom_command(
           -DROMS_DIR=${CMAKE_SOURCE_DIR}/roms
           -DOUT=${ROMS_GENERATED}
           -P ${CMAKE_SOURCE_DIR}/cmake/embed_roms.cmake
-  DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed_roms.cmake ${ROM_IMAGE_FILES}
+  DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed_roms.cmake ${ROMS_INPUTS} ${ROM_IMAGE_FILES}
   COMMENT "Embedding ROMs from roms/"
   VERBATIM)
 
@@ -157,6 +165,8 @@ add_custom_command(
 # ---------------------------------------------------------------------------
 set(MACHINES_GENERATED "${CMAKE_BINARY_DIR}/generated/machines_generated.cpp")
 file(GLOB MACHINE_FILES CONFIGURE_DEPENDS "${CMAKE_SOURCE_DIR}/machines/*.toml")
+set(MACHINES_INPUTS "${CMAKE_BINARY_DIR}/generated/machines_inputs.txt")
+write_input_list("${MACHINES_INPUTS}" ${MACHINE_FILES})
 
 add_custom_command(
   OUTPUT "${MACHINES_GENERATED}"
@@ -164,7 +174,7 @@ add_custom_command(
           -DMACHINES_DIR=${CMAKE_SOURCE_DIR}/machines
           -DOUT=${MACHINES_GENERATED}
           -P ${CMAKE_SOURCE_DIR}/cmake/embed_machines.cmake
-  DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed_machines.cmake ${MACHINE_FILES}
+  DEPENDS ${CMAKE_SOURCE_DIR}/cmake/embed_machines.cmake ${MACHINES_INPUTS} ${MACHINE_FILES}
   COMMENT "Embedding machines from machines/"
   VERBATIM)
 
@@ -316,6 +326,7 @@ add_library(altair_core STATIC
   src/core/statefile.cpp
   src/core/hex.cpp
   src/core/symbols.cpp
+  src/core/asmsource.cpp
   src/core/paths.cpp
   src/core/bus.cpp
   src/core/busclock.cpp
@@ -401,6 +412,8 @@ add_library(altair_core STATIC
   # HostFile). openHostMedia() is the resolver both mains install (src/host/cardimg.h).
   src/host/cardimg.cpp
   src/host/disk.cpp
+  # The bad sectors of a mounted diskette, an overlay that never touches the image (#966).
+  src/host/diskfaults.cpp
   # A video board's frame, OUT of the seam: resolved through its palette to a PPM image
   # and to a one-character-per-pixel text grid, so a test can diff a whole picture and a
   # person can open what the board drew (src/host/framedump.h). Pure functions over a
@@ -423,6 +436,12 @@ add_library(altair_core STATIC
   # One voice: a LevelPcm and the rules for when a slice of emulated time becomes sound.
   # Every board with a D/A-driven speaker holds one (the D+7A, the Newtech Model 6).
   src/host/speaker.cpp
+  # The last step of every voice before the Audio service: the user's `volume` and a soft
+  # limiter, so a peak past full scale is rounded off and not clipped.
+  src/host/volume.cpp
+  # The property that names a joystick's source ('none', 'auto', 'keyboard' or an index), and
+  # the stick behind it. Every board with a joystick connector uses it. No SDL in it.
+  src/host/joystick_strap.cpp
   # ...and the seam that joins them to a mount. A decorator over MediaFile, so a WAV
   # decodes ONCE at MOUNT and everything above it -- TapeImage, TapeStream, the UART --
   # sees the bytes a .TAP would have given it (host/tapecodec.h).
@@ -445,6 +464,11 @@ add_library(altair_core STATIC
   # The Intel 8251 USART -- the console chip of the SD Systems SBC-100/200, and the
   # next 8251 card to turn up gets it for free (src/chips/intel8251.h).
   src/chips/intel8251.cpp
+  # The Intel 8255A PPI, modes 0 and 1. The Vector Graphic ZCB carries one (src/chips/intel8255.h).
+  src/chips/intel8255.cpp
+  # The Motorola MC6852 synchronous serial adapter, the data path of the PolyMorphic
+  # single-density disk controller (src/chips/mc6852.h).
+  src/chips/mc6852.cpp
   src/chips/wd17xx.cpp
   # The NEC uPD765A (Intel 8272) -- the CompuPro Disk 1A's FDC (src/chips/upd765.h).
   src/chips/upd765.cpp
@@ -455,6 +479,8 @@ add_library(altair_core STATIC
   # The OKI MSM5832 -- a BCD real-time clock/calendar reading the host's wall clock.
   # The CompuPro System Support 1 carries one (src/chips/msm5832.h).
   src/chips/msm5832.cpp
+  # The Votrax SC-01-A speech chip. The PAiA SS-100 carries one (src/chips/votrax-sc01.h).
+  src/chips/votrax-sc01.cpp
   src/chips/sig2651.cpp
   # The Intel 8253 -- a three-channel programmable interval timer, counts computed from
   # the clock rather than stepped. The CompuPro System Support 1 carries one.
@@ -477,6 +503,12 @@ add_library(altair_core STATIC
   # frame memory: the register file, the FIFOs, a command subset and the scan-out. The
   # CADzilla video board carries one (src/chips/hd63484.h).
   src/chips/hd63484.cpp
+  # The TI TMS9918/9918A Video Display Processor -- 16 KB of its own RAM, four picture modes,
+  # 32 sprites and the frame interrupt (src/chips/tms9918.h).
+  src/chips/tms9918.cpp
+  # The GI AY-3-8910 Programmable Sound Generator -- three tones, noise, an envelope and two
+  # I/O ports (src/chips/ay38910.h).
+  src/chips/ay38910.cpp
   src/boards/s100-memory.cpp
   src/boards/bankmem.cpp
   src/boards/mits-88cpu.cpp
@@ -498,12 +530,26 @@ add_library(altair_core STATIC
   # has no ports at all. It is a 1 K block of MEMORY, and a memory read is the command.
   # See src/boards/northstar-mds.h.
   src/boards/northstar-mds.cpp
+  # The North Star FPB-A floating point board: a 16-byte memory block that takes its
+  # operands from the data reads it sees (northstar-fpb.h), and the digit-serial BCD
+  # arithmetic, with no bus in it (northstar-fpb-math.h).
+  src/boards/northstar-fpb.cpp
+  src/boards/northstar-fpb-math.cpp
   # The FarmTek FDC+ serial drive (drive types 6 and 7). NOT a HardSectorFdc: no medium turns,
   # a PIC's firmware drives the registers, and a drive server on a serial line fills one track
   # buffer. See src/boards/farmtek-fdcplus.h.
   src/boards/farmtek-fdcplus.cpp
   # ...and drive type 5, the 1.5 MB floppy: a whole track per read, one byte every 16 us.
   src/boards/farmtek-fdcplus-hdf.cpp
+  # The FujiNet S-100 board's link to FujiNet: FujiBus packets in SLIP frames, one request at a
+  # time. It has no bus and no socket in it. See src/boards/fujinet-link.h.
+  src/boards/fujinet-link.cpp
+  # ...its disk controller: the 88-DCDD's registers over 24 tracks in memory, no bus either.
+  src/boards/fujinet-disk.cpp
+  # ...its 2SIO: two serial channels, packed for the modem and the printer.
+  src/boards/fujinet-serial.cpp
+  # ...and the board itself: the pipe ports, their queues and the endpoint.
+  src/boards/fujinet.cpp
   # The 88-HDSK Datakeeper hard disk -- a "controller does the work" card (Board
   # directly, not HardSectorFdc): it decodes A0h-A7h and serves 256-byte sectors from
   # a linear .DSK through a command/handshake protocol. See src/boards/mits-88hdsk.h.
@@ -525,6 +571,8 @@ add_library(altair_core STATIC
   src/boards/compupro-disk.cpp
   src/boards/compupro-disk1.cpp
   src/boards/compupro-disk1a.cpp
+  src/boards/compupro-mdriveh.cpp
+  src/boards/compupro-interfacer1.cpp
   # The iCOM FD3712/FD3812 8" floppy -- like the 88-HDSK, a "controller does the work" card
   # (Board directly): two programmed-I/O ports (C0/C1) shift whole sectors, and a boot PROM
   # plus 6810 scratch RAM live in high memory. One superset engine serves both densities.
@@ -548,6 +596,7 @@ add_library(altair_core STATIC
   # Tarbell #1011 (SD) / #2022 (DD) -- one card carrying a WD FD177x floppy controller
   # AND a 32-byte boot PROM that shadows low RAM over PHANTOM*. See src/boards/tarbell.h.
   src/boards/tarbell.cpp
+  src/boards/jade-dd.cpp
   # Cromemco 4FDC/16FDC/64FDC family -- one card carrying a WD FD177x floppy controller, a
   # TMS 5501 console UART, and an RDOS boot PROM at C000. A base (CromemcoFdcBoard) plus the
   # 16FDC/64FDC leaves (header-only); boots CDOS. See src/boards/cromemco-fdc.h.
@@ -594,6 +643,33 @@ add_library(altair_core STATIC
   # host Display seam as the VDM-1 and takes its keyboard from a ByteStream like the
   # Sol. See sd-vdb8024.h.
   src/boards/sd-vdb8024.cpp
+  # The Vector Graphic Flashwriter II: 80x24 memory-mapped video and the keyboard port on
+  # one board. See vector-fwii.h.
+  src/boards/vector-fwii.cpp
+  # The PolyMorphic Video Terminal Interface: 64x16 characters or 128x48 blocks in 1K of
+  # memory, and the keyboard port on one board. See polymorphic-vti.h.
+  src/boards/polymorphic-vti.cpp
+  # The PolyMorphic processor board: an 8080 with its ROM, RAM, 8251, interrupt encoder, line
+  # clock and single step on one board. See polymorphic-cpu.h.
+  src/boards/polymorphic-cpu.cpp
+  # PolyMorphic single-density disk controller: a 6852, an 8255 and three 5.25" drives at
+  # ports 20-2F. See polymorphic-sd.h.
+  src/boards/polymorphic-sd.cpp
+  # PolyMorphic 5.25" double density controller: shared memory at 1C00-1EFF and a model of its
+  # Z80 program. See polymorphic-dd.h.
+  src/boards/polymorphic-dd.cpp
+  # The Vector Graphic Dual-Mode Disk Controller, floppy half: a 512-byte buffer RAM behind
+  # four ports, and 275-byte hard-sector slots. See vector-dualmode.h.
+  src/boards/vector-dualmode.cpp
+  # Vector Graphic Micropolis controller: a 1K memory-mapped block. See vector-micropolis.h.
+  src/boards/vector-micropolis.cpp
+  # The Vector Graphic Bitstreamer II: three 8251s, the parallel latches, and the 55 Hz clock
+  # that OASIS runs on. See vector-bitstreamer2.h.
+  src/boards/vector-bitstreamer2.cpp
+  # The Vector Graphic ZCB: a Z-80 with its PROM, RAM, 8251 and 8255 on one board. See
+  # vector-zcb.h.
+  src/boards/vector-zcb.cpp
+  src/boards/vector-bitstreamer.cpp
   # CADzilla: an HD63484 ACRTC + Bt453 RAMDAC graphics board with its own frame memory;
   # six I/O ports, no memory decoded. Renders the same host Display seam. See cadzilla.h.
   src/boards/cadzilla.cpp
@@ -605,6 +681,12 @@ add_library(altair_core STATIC
   # The Newtech Model 6 Music Board: one write-only port into a 6-bit D/A, an amplifier
   # and a speaker. Plays through the same Speaker as the D+7A. See newtech-music.h.
   src/boards/newtech-music.cpp
+  # The PAiA SS-100: two write-only ports around a Votrax SC-01-A (src/chips/votrax-sc01.h),
+  # an interrupt on A/R, and its sound through the shared voice rules. See paia-ss100.h.
+  src/boards/paia-ss100.cpp
+  # The EDA Color Video & Sound Generator: a TMS9918A and an AY-3-8910 behind four ports, with
+  # the frame interrupt on a VI line. Renders the same Display and Audio seams. See eda-cvs.h.
+  src/boards/eda-cvs.cpp
   # The Processor Technology Sol-PC's integrated I/O as one composite card (serial,
   # keyboard, parallel, CUTS tape) -- reuses the vdm1 card for video. See proctech-sol.h.
   src/boards/pmmi-mm103.cpp
@@ -799,6 +881,7 @@ add_executable(altair_tests
   tests/test_bus.cpp
   tests/test_clock.cpp
   tests/test_busclock.cpp
+  tests/test_hostticker.cpp
   tests/test_statefile.cpp
   tests/test_snapshot.cpp
   tests/test_memory.cpp
@@ -807,6 +890,7 @@ add_executable(altair_tests
   tests/test_hex.cpp
   tests/test_srec.cpp
   tests/test_symbols.cpp
+  tests/test_asmsource.cpp
   tests/test_media.cpp
   tests/test_tnfs.cpp
   tests/test_cardimg.cpp
@@ -833,6 +917,7 @@ add_executable(altair_tests
   tests/test_debug.cpp
   tests/test_ddt.cpp
   tests/test_dma.cpp
+  tests/test_fastpath.cpp
   tests/test_sio2.cpp
   tests/test_tms5501.cpp
   tests/test_88sio.cpp
@@ -846,6 +931,8 @@ add_executable(altair_tests
   tests/test_pmmi.cpp
   tests/test_gsio.cpp
   tests/test_io4.cpp
+  tests/test_interfacer1.cpp
+  tests/test_boardlog.cpp
   tests/test_lpc.cpp
   tests/test_printer.cpp
   tests/test_tee.cpp
@@ -853,6 +940,18 @@ add_executable(altair_tests
   tests/test_ptystream.cpp
   tests/test_pio.cpp
   tests/test_vdb8024.cpp
+  tests/test_fwii.cpp
+  tests/test_vti.cpp
+  tests/test_polycpu.cpp
+  tests/test_polysd.cpp
+  tests/test_polydd.cpp
+  tests/test_exec_hostbridge.cpp
+  tests/test_dualmode.cpp
+  tests/test_micropolis.cpp
+  tests/test_bitstreamer2.cpp
+  tests/test_zcb.cpp
+  tests/test_mc6852.cpp
+  tests/test_bitstreamer.cpp
   tests/test_terminal.cpp
   tests/test_4pio.cpp
   tests/test_vdm1.cpp
@@ -864,6 +963,9 @@ add_executable(altair_tests
   tests/test_d7a.cpp
   tests/test_music6.cpp
   tests/test_level_pcm.cpp
+  tests/test_volume.cpp
+  tests/test_votrax_sc01.cpp
+  tests/test_paia_ss100.cpp
   tests/test_sol.cpp
   tests/test_tapemount.cpp
   tests/test_lines.cpp
@@ -871,23 +973,35 @@ add_executable(altair_tests
   tests/test_telnet.cpp
   tests/test_wd17xx.cpp
   tests/test_upd765.cpp
+  tests/test_floppy_drive.cpp
+  tests/test_diskfaults.cpp
   tests/test_bitserial.cpp
   tests/test_i8257.cpp
   tests/test_bt453.cpp
   tests/test_am9511a.cpp
   tests/test_am9512.cpp
   tests/test_hd63484.cpp
+  tests/test_tms9918.cpp
+  tests/test_ay38910.cpp
+  tests/test_eda_cvs.cpp
   tests/test_cadzilla.cpp
   tests/test_versafloppy.cpp
   tests/test_tarbell.cpp
+  tests/test_jadedd.cpp
   tests/test_disk1.cpp
   tests/test_disk1a.cpp
+  tests/test_mdriveh.cpp
   tests/test_cromemco-fdc.cpp
   tests/test_spindle.cpp
   tests/test_dcdd.cpp
   tests/test_mds.cpp
   tests/test_northstar.cpp
+  tests/test_fpb.cpp
   tests/test_fdcplus.cpp
+  tests/test_fujinet_link.cpp
+  tests/test_fujinet_disk.cpp
+  tests/test_fujinet_serial.cpp
+  tests/test_fujinet.cpp
   tests/test_hdsk.cpp
   tests/test_icom.cpp
   tests/test_dualsd.cpp
@@ -907,7 +1021,15 @@ target_link_libraries(altair_tests PRIVATE altair_core)
 # test_vdb8024.cpp); `ctest` runs `unit` from the build tree, so give it the source root
 # to resolve those paths -- the same trick as altair_cputest's ALTAIR_CPU_TEST_DIR.
 target_compile_definitions(altair_tests PRIVATE ALTAIR_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
-add_test(NAME unit COMMAND altair_tests)
+
+# THE SLOWEST SUITES ARE TESTS OF THEIR OWN, so `ctest -j` runs them beside the rest. As one test,
+# `unit` was the whole length of a parallel run on macOS and Windows. `unit` takes every suite that
+# is not in this list, so a new suite runs with no edit here and none can be left out.
+set(ALTAIR_UNIT_ALONE mcp telnet sol)
+add_test(NAME unit COMMAND altair_tests --except ${ALTAIR_UNIT_ALONE})
+foreach(suite IN LISTS ALTAIR_UNIT_ALONE)
+  add_test(NAME unit-${suite} COMMAND altair_tests ${suite})
+endforeach()
 
 # ---------------------------------------------------------------------------
 # The serial-line hardware gate. TWO REAL PORTS, A NULL MODEM BETWEEN THEM.
@@ -1013,7 +1135,7 @@ target_compile_definitions(altair_cputest
 
 # Each suite is its own test, so a failure names the suite. `ctest` runs ALL of
 # them, 8080EXM included -- it is the gate, and a gate you have to remember to
-# run is not a gate. It costs ~10 minutes (2.9 billion instructions).
+# run is not a gate. It costs about a minute (2.9 billion instructions).
 #
 # While iterating, skip it with `ctest -LE slow`. Run it alone with `ctest -L slow`.
 # The images are shared with the 8085 gate below, so each suite is qualified by
@@ -1125,6 +1247,47 @@ add_test(NAME acceptance-disk1a
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/disk1a.cmake)
 set_tests_properties(acceptance-disk1a PROPERTIES LABELS acceptance TIMEOUT 200)
 
+# The Vector 3 machines, each with its Monitor on the Flashwriter II: the banner reaches the screen, `run`
+# stops as idle at the prompt, and keys typed at the board run the Monitor's R and D commands.
+add_test(NAME acceptance-vg3
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/vg3.cmake)
+set_tests_properties(acceptance-vg3 PROPERTIES LABELS acceptance TIMEOUT 120)
+
+# Bad sectors on the Vector Graphic Dual-Mode board (#971): a count=2 bad read on track 0 that
+# the Monitor's boot reads past, then a hard data, id and missing fault on the directory -- Bad
+# Sector on the screen each time, after the BIOS's 72 reads.
+add_test(NAME acceptance-vgdmdc-fault
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/vgdmdc-fault.cmake)
+set_tests_properties(acceptance-vgdmdc-fault PROPERTIES LABELS acceptance TIMEOUT 180)
+
+# Bad sectors on the 88-HDSK (#972): HDBL past a count=2 fault, a hard data, id or missing fault on
+# the CP/M directory, and write faults that lose SAVE's directory writes without an error.
+add_test(NAME acceptance-hdsk-fault
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/hdsk-fault.cmake)
+set_tests_properties(acceptance-hdsk-fault PROPERTIES LABELS acceptance TIMEOUT 180)
+
+# The Jade Double D: Jade's own FORMAT.COM makes double-density, single-density and 3740 disks,
+# reformats a disk to a smaller layout and two tracks of another, and the new disk boots.
+add_test(NAME acceptance-jadedd-format
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/jadedd-format.cmake)
+set_tests_properties(acceptance-jadedd-format PROPERTIES LABELS acceptance TIMEOUT 150)
+
 # The CompuPro Disk 1: boot CompuPro CP/M 2.2N off a real 8" disk through builtin:DISK1
 # (the factory EPROM, routine 4), then read and write files on it.
 add_test(NAME acceptance-disk1
@@ -1144,6 +1307,16 @@ add_test(NAME acceptance-ss1-math
                  -DBIN=${CMAKE_CURRENT_BINARY_DIR}
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/ss1-math.cmake)
 set_tests_properties(acceptance-ss1-math PROPERTIES LABELS acceptance TIMEOUT 180)
+
+# SAVE FORMAT=ASM: the source it writes, assembled by the CP/M disk's own ASM, is the same
+# program again (issue #1083).
+add_test(NAME acceptance-save-asm
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/save-asm.cmake)
+set_tests_properties(acceptance-save-asm PROPERTIES LABELS acceptance TIMEOUT 150)
 
 # ---------------------------------------------------------------------------
 # THE SSM IO-4: the shipped example machine boots the SSM 8080 monitor on a real IO-4
@@ -1168,7 +1341,7 @@ set_tests_properties(acceptance-io4 PROPERTIES LABELS acceptance TIMEOUT 120)
 #                           is the only place the answer actually is. About 1.5 seconds, on
 #                           a fresh clone and in CI, with nothing to download.
 #
-#   MODE=build              THE SOURCES. Assembles R/W/HDIR.ASM from scratch inside the
+#   MODE=build              THE SOURCES. Assembles R/W/HDIR/SIMCLK.ASM from scratch inside the
 #                           machine (PIP through the console, ASM, LOAD) and proves the
 #                           result is bit-for-bit the .COM/.HEX/.PRN committed beside them.
 #                           NOT A REGISTERED TEST -- see below.
@@ -1179,9 +1352,10 @@ set_tests_properties(acceptance-io4 PROPERTIES LABELS acceptance TIMEOUT 120)
 # handed, a stale .ASM breaks the next person to edit them -- but it is a gap, not a
 # coincidence. Edit a .ASM and the check is YOURS to run.
 #
-# WHY IT CANNOT SIMPLY MOVE TO THE TRACKED DISK: PIPing three .ASM into the guest needs
-# 78 KB of free disk and the floppy arrives with 18K. Nothing about that is fixable by
-# choosing a different fixture, which is why the mode still wants the 8 MB image.
+# WHY IT CANNOT SIMPLY MOVE TO THE TRACKED DISK: PIPing four .ASM into the guest needs
+# 64 KB of free disk before ASM writes a byte, and the floppy arrives with 18K. Nothing about
+# that is fixable by choosing a different fixture, which is why the mode still wants the 8 MB
+# image.
 # ---------------------------------------------------------------------------
 add_test(NAME acceptance-hostbridge
          COMMAND ${CMAKE_COMMAND}
@@ -1244,6 +1418,15 @@ add_test(NAME acceptance-userinit
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/userinit.cmake)
 set_tests_properties(acceptance-userinit PROPERTIES LABELS acceptance TIMEOUT 60)
 
+# A `~` is the home folder in a typed path and an ordinary character in a file, from
+# whatever folder the program starts in (issue #1101).
+add_test(NAME acceptance-tilde
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/tilde.cmake)
+set_tests_properties(acceptance-tilde PROPERTIES LABELS acceptance TIMEOUT 60)
+
 # A file name with a space, run unquoted, is two arguments: the error says names, not
 # machines, states the rule and says how to start from a built-in (issue #712).
 add_test(NAME acceptance-cli-args
@@ -1252,6 +1435,17 @@ add_test(NAME acceptance-cli-args
                  -DBIN=${CMAKE_CURRENT_BINARY_DIR}
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/cli-args.cmake)
 set_tests_properties(acceptance-cli-args PROPERTIES LABELS acceptance TIMEOUT 60)
+
+# A file deleted from roms/ or machines/ leaves the embedded table (issue #950). A small project
+# with the same wiring as the embeds, built with this build's generator: delete, add, no change.
+add_test(NAME acceptance-embed-input-list
+         COMMAND ${CMAKE_COMMAND}
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DWORK=${CMAKE_CURRENT_BINARY_DIR}/embed-input-list
+                 -DGEN=${CMAKE_GENERATOR}
+                 -DPLATFORM=${CMAKE_GENERATOR_PLATFORM}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/embed-input-list.cmake)
+set_tests_properties(acceptance-embed-input-list PROPERTIES LABELS acceptance TIMEOUT 120)
 
 # The per-directory command-history file is written only for a human at a terminal; a
 # script (-x/-s), a pipe, or --mcp must leave the directory untouched. This proves that
@@ -1371,6 +1565,16 @@ add_test(NAME acceptance-examples
                  -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/examples.cmake)
 set_tests_properties(acceptance-examples PROPERTIES LABELS acceptance TIMEOUT 120)
 
+# RUN ... UNTIL and TIMEOUT from a machine file: a CP/M SUBMIT job with stdin at its end
+# (#1041). The disk is the tracked tests/media/cpm floppy, copied to the build dir.
+add_test(NAME acceptance-run-until
+         COMMAND ${CMAKE_COMMAND}
+                 -DSIM=$<TARGET_FILE:altairsim>
+                 -DSRC=${CMAKE_CURRENT_SOURCE_DIR}
+                 -DBIN=${CMAKE_CURRENT_BINARY_DIR}
+                 -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/run-until.cmake)
+set_tests_properties(acceptance-run-until PROPERTIES LABELS acceptance TIMEOUT 120)
+
 # ...and the rule that makes that true: no test script, fixture or test source may name
 # examples/ in a line of code (comments may). Text only, so it runs on every leg.
 add_test(NAME examples-isolation
@@ -1384,7 +1588,7 @@ set_tests_properties(examples-isolation PROPERTIES LABELS acceptance TIMEOUT 60)
 #
 # test_machines.cpp proves every built-in loads; that cannot tell you the ROM is at the
 # address its firmware expects, or that the console is on the port it talks to. This
-# switches `amon`, `acuter` and `cdbl` on and reads the terminal. It needs no fetched
+# switches `amon`, `acuter` and the test machine `cdbl.toml` on and reads the terminal. It needs no fetched
 # media -- the one disk it uses is tracked.
 # ---------------------------------------------------------------------------
 add_test(NAME acceptance-eberhard-roms
@@ -1579,9 +1783,9 @@ if(EXPECT_EXECUTABLE)
                    $<TARGET_FILE:altairsim>)
   set_tests_properties(acceptance-cli PROPERTIES LABELS acceptance TIMEOUT 60)
 
-  # A guest at a prompt keeps its crystal's time (#606). It is an EXPECT test because the idle
-  # nap and the throttle are both gated on a real terminal; a piped run does neither. The
-  # bound has one side -- the guest gains no more than 1.1 times the wall time -- so a loaded
+  # A guest at a prompt keeps its crystal's time (#606). It is an EXPECT test because the fault
+  # was in the idle nap, and a run with its console on a pipe never naps. The bound
+  # has one side -- the guest gains no more than 1.1 times the wall time -- so a loaded
   # runner, which only makes a paced guest slower, cannot fail it.
   add_test(NAME acceptance-clock-idle-pace
            COMMAND ${EXPECT_EXECUTABLE}
@@ -1876,6 +2080,15 @@ if(EXPECT_EXECUTABLE)
                        LABELS acceptance TIMEOUT 90
                        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
+  # Bad sectors (#966): a count fault that the CP/M BIOS retries past, then a hard one.
+  add_test(NAME acceptance-tarbell-fault
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/tarbell-fault.exp
+                   $<TARGET_FILE:altairsim>)
+  set_tests_properties(acceptance-tarbell-fault PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
   add_test(NAME acceptance-tarbelldd
            COMMAND ${EXPECT_EXECUTABLE}
                    -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/tarbelldd.exp
@@ -1969,6 +2182,34 @@ if(EXPECT_EXECUTABLE)
                        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
   # ---------------------------------------------------------------------------
+  # THE JADE DOUBLE D boots Jade CP/M 2.2 Release 2 through the DDBOOT host PROM at F000,
+  # which starts the board's own Z80 to read the system. Once with Jade's 20K master (SD
+  # data tracks), once with a 56K double-density disk. Both are mounted WRITE-PROTECTED and
+  # shasummed.
+  # ---------------------------------------------------------------------------
+  add_test(NAME acceptance-jadedd
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/jadedd.exp
+                   $<TARGET_FILE:altairsim>
+                   ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/jadedd.toml
+                   ${CMAKE_CURRENT_SOURCE_DIR}/tests/media/jade/JADEDD-CPM22-MASTER-SSSD.DSK
+                   "20K CP/M" STAT)
+  set_tests_properties(acceptance-jadedd PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+  add_test(NAME acceptance-jadedd-dd
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/jadedd.exp
+                   $<TARGET_FILE:altairsim>
+                   ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/jadedd-dd.toml
+                   ${CMAKE_CURRENT_SOURCE_DIR}/tests/media/jade/jadedd-dd-sysgen-56k.dsk
+                   "56K CP/M" DDBIOS56)
+  set_tests_properties(acceptance-jadedd-dd PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+
+  # ---------------------------------------------------------------------------
   # THE S100Computers DUAL SD BOARD boots CP/M 3 -- the whole modern stack in one machine:
   # the `v2z80rom` paged-EEPROM MASTER monitor, the `dualsd` 80H/81H command engine, and the
   # directory-card medium (a truncated `.img` + `.geo` sidecar). The monitor's `I` command
@@ -2025,6 +2266,43 @@ if(EXPECT_EXECUTABLE)
                    -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/dcdd-readonly.exp
                    $<TARGET_FILE:altairsim>)
   set_tests_properties(acceptance-dcdd-readonly PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # BAD SECTORS ON THE 88-DCDD (#968): a count=2 fault the BIOS retries past, then a hard one
+  # that gives Bdos Err On A: Bad Sector after the BIOS's 12 tries. Same protected disk.
+  add_test(NAME acceptance-dcdd-fault
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/dcdd-fault.exp
+                   $<TARGET_FILE:altairsim>)
+  set_tests_properties(acceptance-dcdd-fault PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # BAD SPOTS ON THE FDC+ 1.5 MB FLOPPY (#969): a count=2 fault on track 0 that HDFBL retries
+  # past, then a hard one on the directory track: Bdos Err On A: Bad Sector after 12 tries.
+  add_test(NAME acceptance-fdcplus-fault
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/fdcplus-fault.exp
+                   $<TARGET_FILE:altairsim>)
+  set_tests_properties(acceptance-fdcplus-fault PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The same on the North Star MDS-A-D (#970): a count=2 bad check character on track 0 that
+  # the BIOS retries past, then a hard missing sector on the directory -- Bad Sector, 10 hits.
+  add_test(NAME acceptance-northstar-fault
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/northstar-fault.exp
+                   $<TARGET_FILE:altairsim>)
+  set_tests_properties(acceptance-northstar-fault PROPERTIES
+                       LABELS acceptance TIMEOUT 90
+                       WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # The same on the Vector Graphic Micropolis board (#971): a count=2 bad checksum on track 0
+  # that the disk's loader reads past, then a hard data, id and missing fault on the directory --
+  # Bad Sector each time, after the BIOS's 100 tries.
+  add_test(NAME acceptance-vgmdc-fault
+           COMMAND ${EXPECT_EXECUTABLE}
+                   -f ${CMAKE_CURRENT_SOURCE_DIR}/tests/acceptance/vgmdc-fault.exp
+                   $<TARGET_FILE:altairsim>)
+  set_tests_properties(acceptance-vgmdc-fault PROPERTIES
                        LABELS acceptance TIMEOUT 90
                        WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   # ---------------------------------------------------------------------------
@@ -2120,8 +2398,17 @@ endif()
 # test makes and print `ini>` lines into what the test reads. Point HOME at a folder with
 # no such file, for every acceptance test, so a developer's machine and CI agree. (Set last,
 # so it covers every test added above.)
+#
+# NOT acceptance-embed-input-list: it launches no altairsim, so no ini file can reach it, and
+# it runs a nested build. Under the Visual Studio generator that build is MSBuild, and MSBuild
+# 18 crashes when USERPROFILE is not the user's real profile (MSB4018, IndexOutOfRangeException
+# in FileTracker.FileIsUnderNormalizedPath, from ZERO_CHECK). CI's Windows leg uses Ninja and
+# never saw it; the Windows release box uses the VS generator and failed the 1.3.7 build.
 get_property(_all_tests DIRECTORY PROPERTY TESTS)
 foreach(_t IN LISTS _all_tests)
+  if(_t STREQUAL "acceptance-embed-input-list")
+    continue()
+  endif()
   # tnfs-hw launches the binary interactively too, but is not named acceptance-*.
   if(_t MATCHES "^acceptance-" OR _t STREQUAL "tnfs-hw")
     set_property(TEST ${_t} APPEND PROPERTY ENVIRONMENT

@@ -1,0 +1,57 @@
+# A PolyMorphic Systems POLY 88: 8080 with monitor 4.0, 56K of RAM, and the video board.
+#
+#     altairsim poly88
+#
+# The monitor clears the screen and waits for one key. No prompt is printed, only the cursor.
+#
+#     B or P       <- loads a tape, in the byte standard or the Polyphase standard
+#     Ctrl-Z       <- the front panel: the registers, and the memory at the pointer
+#
+# 56K OF RAM AND NO DISK. The POLY 88 was supplied with only the 512 bytes of RAM at 0C00 that
+# are on the processor board, and its owner added memory boards. This machine has one, so that a
+# program such as PolyMorphic's BASIC, at 2000, can load. The machine poly8813 has disks.
+#
+# See reference/PolyMorphic Systems POLY 88.md, docs/boards/polymorphic-cpu.md and
+# docs/boards/polymorphic-vti.md.
+
+[machine]
+name    = "poly88"
+startup = ["RUN"]          # from the reset at 0000, which is the monitor ROM
+
+# The machine is run from its video window, so a window that can take the keyboard takes it.
+[display]
+focus    = true
+keyboard = "console"
+
+# THE PROCESSOR BOARD. Its crystal is 16.5888 MHz, divided by 9. The line clock is on VI1 and
+# the 8251 on VI3, as monitor 4.0 needs. The other two ROM sockets are empty and read FF.
+[[board]]
+type     = "polycpu"
+id       = "cpu0"
+clock_hz = 1843200
+
+  [[board.socket]]
+  at    = 0000
+  mount = "builtin:polymon40"
+
+# 56K OF RAM, 0000-DFFF. The processor board answers each read at 0000-0FFF, so a program gets the
+# RAM at 1000-DFFF. A write at 0000-0FFF goes to this board too, as on the real bus.
+[[board]]
+type = "memory"
+id   = "mem0"
+
+  [[board.region]]
+  type = "ram"
+  at   = 0000
+  size = "56K"
+
+# THE VIDEO TERMINAL INTERFACE, set as the POLY 88 was supplied: 1K of screen RAM at F800, so
+# the keyboard is at F8 and its status at F9, and JMP2 on VI2.
+[[board]]
+type      = "polyvti"
+id        = "vti0"
+base      = F800
+interrupt = "vi2"
+
+  [board.unit.keyboard]
+  connect = "console"

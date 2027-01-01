@@ -39,15 +39,17 @@ public:
     PtyStream(std::unique_ptr<platform::Pty> pty, std::string spec)
         : pty_(std::move(pty)), spec_(std::move(spec)) {}
 
-    std::string describe() const override { return spec_; }
+    std::string doDescribe() const override { return spec_; }
 
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     bool readable() const override { return !rx_.empty(); }
 
     // A program that is there and slow makes the guest wait. Nobody there never does.
     bool writable() const override { return !pty_->attached() || tx_.size() < kTxCap; }
+    size_t rxPending() const override { return rx_.size(); }
+    size_t txPending() const override { return tx_.size(); }
 
     void flush() override;
     void pump() override;

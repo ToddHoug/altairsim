@@ -145,14 +145,14 @@ public:
                  std::unique_ptr<MirrorSink> sink, bool readOnly);
 
     // The mirror is `inner|socket:PORT[?ro]`, so SHOW / CONFIG SAVE round-trip it.
-    std::string describe() const override { return inner_->describe() + "|" + sinkSpec_; }
+    std::string doDescribe() const override { return inner_->describe() + "|" + sinkSpec_; }
 
     // The data path:
     //   read  -> INJECTED client bytes first (a human taking over), else inner_.read().
     //            Nothing is echoed to the client here; the guest echoes what it reads.
     //   write -> forward to inner_, then COPY the accepted bytes to the client's queue.
     size_t read(uint8_t* buf, size_t n) override;
-    size_t write(const uint8_t* buf, size_t n) override;
+    size_t doWrite(const uint8_t* buf, size_t n) override;
 
     // readable() is true when the guest has input from EITHER source. The inject buffer
     // is checked first so a human mid-take-over does not spin the inner's empty-poll
@@ -165,6 +165,11 @@ public:
     bool writable() const override { return inner_->writable(); }
     bool pacesItself() const override { return inner_->pacesItself(); }
     bool pacedReceive() const override { return inner_->pacedReceive(); }
+    bool realWire() const override { return inner_->realWire(); }
+    // The watcher's typing waits in injectBuf_ like the line's own bytes. txQueue_ is NOT
+    // counted: it is the watcher's copy of the guest's output, not the line's.
+    size_t rxPending() const override { return injectBuf_.size() + inner_->rxPending(); }
+    size_t txPending() const override { return inner_->txPending(); }
 
     // flush() pushes the inner's buffer AND drains the client queue, so a watcher sees
     // guest output as promptly as the guest emits it.
@@ -199,6 +204,7 @@ public:
         return sink_->note();
     }
     void greet(const std::string& owner) override { inner_->greet(owner); }
+    void setTitle(const std::string& t) override { inner_->setTitle(t); }
 
     // Is a watcher on the line -- accepted by pump() and through its handshake? The one
     // thing about the rider the mirror will say, since status() is deliberately the
@@ -211,7 +217,7 @@ public:
 
     // For the --mcp attachment (Phase 2): reach the wrapped line so the MCP server can
     // feed()/out() an inner ScriptedStream directly while the guest talks to the mirror.
-    ByteStream* inner() { return inner_.get(); }
+    ByteStream* inner() override { return inner_.get(); }
 
 private:
     // Queue guest output for the watcher, bounded and drop-oldest: a slow watcher loses

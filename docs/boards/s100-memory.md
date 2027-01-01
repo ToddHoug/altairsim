@@ -121,7 +121,7 @@ Built-ins are a **convenience, never a lock-in**: a path always overrides, so an
 
 ```
 altairsim> MOUNT mem0:rom0 newdbl.hex
-mem0:2 — rom, FF00-FFFF (256 bytes, 1 page), from newdbl.hex
+mem0:rom0: mounted newdbl.hex
 ```
 
 ### An empty socket is still a socket
@@ -155,6 +155,8 @@ void    MemoryBoard::write(const BusCycle& c) { store_[plane(c.addr)] = c.data; 
 
 That is the whole board. Note what `write()` does **not** contain: any check at all. **A write that reaches the board is stored, unconditionally** — because a real static RAM chip that is selected with `WE` asserted *stores the byte*; it has no opinion. And a write can only reach the board if `decodes()` let it, which a ROM region never does.
 
+**During a run, the bus usually does these two lines itself.** `flatStore()` gives the bus the store, and the bus then moves the byte without a call to the board (`DESIGN.md` §4.7). `decodes()` still says which pages the board answers, so a ROM region still does not take a write. The store must therefore stay at the same address: a RESTORE copies the bytes into it.
+
 ### Writes to ROM — the board does not decode them
 
 **A `rom` region does not "reject" a write, or "ignore" it, or log it. It never answers the cycle.** This is the single most important line in this document, because everything else falls out of it and nothing needs a special case.
@@ -166,16 +168,17 @@ What happens *next* is emergent, decided by what else is in the machine — **th
 | Nothing | any | **Nothing latches it. The byte is gone.** The write half of the floating bus. |
 | Another card's RAM | `read` | **Lands in that RAM.** Reads still come back from ROM — shadow-RAM. This is how the **Tarbell** boot PROM loads a sector into the RAM it is sitting on top of. |
 | Another card's RAM | `all` *(default)* | That card honors PHANTOM\* and switches itself off for writes too. **The write vanishes.** |
+| Another card's RAM, strapped `honors_phantom = "read"` | `all` *(default)* | That card switches off for reads only. **The write lands in that RAM**, as in the `read` row. The `default` machine's `mem0` and `prom0` work this way. |
 
 The `read` row is a genuine footgun and it is *supposed* to be: write `42` to a shadowed address, read it back, and you get the ROM byte. That is correct hardware and it will still confuse you at 1am, so `DUMP` annotates bytes that came from a phantom overlay (§10.2).
 
 ### Getting bytes *into* a ROM region
 
-The guest cannot write ROM. **The operator can**, and the mechanism already exists — `RAW <id>` (`DESIGN.md` §10.2) reaches behind the bus, straight into the board's store:
+The guest cannot write ROM. **The operator can**. `LOAD … ROM` (`DESIGN.md` §10.2) goes behind the bus, into the store of the board that answers reads at that address:
 
 ```
-altairsim> LOAD dbl.hex RAW mem0        ; the PROM burner. Not a bus cycle.
-mem0: loaded 256 bytes from dbl.hex (FF00-FFFF, region 2)
+altairsim> LOAD dbl.hex ROM             ; the PROM burner. Not a bus cycle.
+loaded 256 bytes (1 page) from dbl.hex (FF00-FFFF) (ROM override)
 
 altairsim> DEPOSIT FF00 41              ; a bus cycle. mem0 doesn't decode it.
 FF00: no board decodes writes here (mem0 answers reads -- it is ROM). byte discarded.
@@ -241,40 +244,58 @@ There are **no board-specific commands**, and the monitor learns nothing about m
 card decodes is decided by the regions you declare, in the machine file — there is no runtime
 verb that punches a hole in a populated card.
 
-`SHOW mem0` prints the regions, the sockets, and the properties:
+`SHOW` prints the regions, the sockets, and the properties. On the `default` machine, the DBL
+boot PROM is on its own board, `prom0`:
+
+```
+altairsim> SHOW prom0
+prom0  (memory)
+  regions:
+    0  rom  FF00-FFFF  builtin:dbl
+
+  unit    kind    holds
+  ------- ------- ------------------------
+  rom0    rom     builtin:dbl  (read-only)
+
+  property         value            legal
+  ---------------- ---------------- -------------
+  honors_phantom   all              none|read|all
+  phantom          all              none|read|all
+  fill             random           zero|random
+  seed             1                
+  pages            FF00-FFFF        (show-only)
+
+  [[board.region]] keys: SHOW BOARD memory UNITS
+```
+
+The last line names the command that lists the keys of a region. `SHOW BOARD memory UNITS`
+prints each key with its help. `HELP REGION` lists the same keys, because `REGION ADD` takes
+them too.
+
+**`pages` is every address the card answers for, as a range list.** An address that no card
+answers for is a hole, and a read there floats to `FF`. `SHOW BUS MAP` lists the holes of the
+whole machine on its `unmapped:` line. A hole in memory is invisible otherwise. A `rom` region
+does not decode writes at all. The write does not fail. It never happened.
+
+The RAM board under the PROM, `mem0`, is strapped `honors_phantom = "read"`. It switches off for reads only.
+A read at `FF00` gets DBL, and a write there goes into the RAM:
 
 ```
 altairsim> SHOW mem0
 mem0  (memory)
   regions:
-    0  ram  0000-DFFF  56K
-    1  rom  FF00-FFFF  builtin:dbl
-
-  unit     kind    holds
-    rom0    rom     builtin:dbl  (read-only)
+    0  ram  0000-FFFF  64K
 
   property         value            legal
-  honors_phantom   all              none|read|all
+  ---------------- ---------------- -------------
+  honors_phantom   read             none|read|all
   phantom          all              none|read|all
   fill             random           zero|random
   seed             1                
-  pages            0000-DFFF,FF00-FFFF (read-only)
+  pages            0000-FFFF        (show-only)
 
-  [[board.region]]  (in a machine file)
-
-  key              type             legal
-  type             enum             ram|rom
-  at               int              0000..FFFF
-  size             int              1..65536
-  mount            string
-  relocate         bool             true|false
+  [[board.region]] keys: SHOW BOARD memory UNITS
 ```
-
-**`pages` is the hole, stated as a range list.** This card answers for `0000-DFFF` and
-`FF00-FFFF` and nothing else, so `E000-FEFF` is unpopulated and reads there float to `FF`. That
-is the difference between a user understanding their machine and filing a bug — a hole in memory
-is invisible otherwise. And a `rom` region does not decode writes at all, which is the single
-most confusing thing this board can do to you: the write does not fail, it simply never happened.
 
 ## Multiple cards
 

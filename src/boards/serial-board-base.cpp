@@ -180,7 +180,9 @@ uint8_t SerialBoardBase::read(const BusCycle& c) {
 
     // The DATA channel is where the read strobe is wired to the chip's /RDAR pin, so
     // reading it clears Data Available. The other one is /SWE -- the status word.
-    uint8_t v = ((c.port() - base_) & 1) ? u_.readData() : statusByte();
+    const bool isData = ((c.port() - base_) & 1) != 0;
+    if (!isData) u_.statusRead();
+    uint8_t v = isData ? u_.readData() : statusByte();
 
     refresh();  // reading the data channel cleared DAV -- and with it, the interrupt
     return v;
@@ -549,11 +551,9 @@ bool SerialBoardBase::connect(const std::string& unit, const std::string& ep, st
     // resolver opens. The `connect` unit property routes here too, so both the CONNECT
     // command and a declarative connect are covered.
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(ep, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, ep, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;

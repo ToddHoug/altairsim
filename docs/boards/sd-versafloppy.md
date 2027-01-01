@@ -130,16 +130,41 @@ with 8″ drives at 360 RPM (6 rev/s) and 5.25″ minis at 300 RPM (5 rev/s) —
 | **DD-256 uses double-density 256-byte sectors** | The DDBIOS format probe reads the ID field's length code (`IDSV+3`); a wrong sector size fails detection and the boot falls through to the monitor. |
 | **FD1771 vs FD1791 differ** (step rates, side byte, record-type bits) | Wrong step-rate table seeks at the wrong speed; wrong record-type width misreports deleted sectors. Split into `Wd1771`/`Wd1791` parts, not a flag. |
 
+## Bad sectors: `FAULT` and the `faults` key
+
+A drive can have bad sectors on its disk, to test the retry code of a guest (#966). The faults
+are an overlay in the drive (`DiskImageDrive`, `src/host/diskfaults.h`), and the image does not
+change. Give them with `FAULT <id>:driveN`, with the `disk_fault_*` MCP tools, or with the
+`faults` key of a `[[board.drive]]` table. The *User Manual* gives the syntax, in "Simulate a
+bad sector" in the Disks chapter.
+
+The WD17xx reports each fault with the status that it gives for a damaged disk:
+
+| Kind | What the guest reads |
+|---|---|
+| `data` | S3 CRC Error. The data still transfers. |
+| `id` | S4 Record Not Found and S3 CRC Error |
+| `missing` | S4 Record Not Found |
+| `write` | S5 Write Fault. The drive writes nothing. |
+
+`SET <id> DEBUG=fault` writes a line each time that a fault occurs. The `fault` flag is off
+until you turn it on. `CONFIG SAVE` writes the `faults` key, and a snapshot keeps the faults
+with their counts. Read Track ignores the faults and returns the track as it is on the disk.
+
 ## Limitations and deliberate departures
 
 - **Write Track parses the streamed track, it does not model a bit-level image.** The controller
   reconstructs each track's geometry from the address marks and length code the guest streams
-  (density from the chip's data rate), then stores sector payloads in the raw `.DSK` — the gaps,
+  (density from the chip's DDEN pin), then stores sector payloads in the raw `.DSK` — the gaps,
   sync fields, and CRCs are consumed and discarded, exactly as they never appear in the image on
   read. This is enough to format every SD Systems geometry and read it back; it is not a
-  flux-level model, and `Read Track` returns nothing.
-- **`Read Address`/`Read Track` are not the format path.** Formatting is `Write Track`;
-  `Read Track` has no bit image to return.
+  flux-level model.
+- **`Read Track` builds the track with standard gaps.** It returns one revolution. The
+  revolution holds the ID fields and data marks of the last format in this session, the sector
+  data, good CRCs and the IBM standard gaps. A guest that formatted with other gap lengths gets
+  the standard lengths back. After a remount, and on a track not formatted in this session, the
+  IDs come from the disk's geometry. The sectors are in order from 1, and C is the physical
+  track number.
 - **Under the default `timing = full`, the stall takes no emulated time** — a seek does not spend
   its 20 ms/track, and a sector moves as fast as the CPU can run `INIR`. Set `timing = real` for
   the real time.

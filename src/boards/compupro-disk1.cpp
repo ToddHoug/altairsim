@@ -99,7 +99,7 @@ std::vector<UnitDef> CompuProDisk1Board::units() const {
     return u;
 }
 
-std::vector<Property> CompuProDisk1Board::unitProperties(const std::string& unit) {
+std::vector<Property> CompuProDisk1Board::boardUnitProperties(const std::string& unit) {
     if (unit != "serial") return {};
     return line_.properties(
         rebasingResolver(g_resolver, [this](const std::string& p) { return resolvePath(p); }));
@@ -116,11 +116,9 @@ bool CompuProDisk1Board::connect(const std::string& unit, const std::string& ep,
         return false;
     }
     std::vector<std::string> paths;
-    std::string              spec = rebaseEndpointPaths(ep, [&](const std::string& p) {
-        paths.push_back(p);
-        return resolvePath(p);
-    });
-    auto s = g_resolver(spec, err);
+    auto s = openEndpoint(
+        g_resolver, ep, [this](const std::string& p) { return resolvePath(p); }, err,
+        &paths);
     if (!s) {
         for (const std::string& p : paths) err += pathNote(p);
         return false;

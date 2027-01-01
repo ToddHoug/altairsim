@@ -31,10 +31,10 @@ a real machine — it is the one the monitor drove before the 8080 existed), and
 thing that drives cycles onto the backplane.
 
 **The payoff is DMA, and it is free.** S-100 has `pHOLD`/`pHLDA` precisely because a backplane
-can have more than one master. A DMA board — a disk controller stealing cycles, a Dazzler — is
-a `Board` that *becomes* a `BusMaster` when it is granted the bus, and it drives the very same
-cycles through the very same interface the CPU uses. **DMA is never a special path bolted onto
-the bus.** If you find yourself writing one, the model has already gone wrong.
+can have more than one master. A DMA board, such as the Tarbell double-density controller or the
+CompuPro Disk 1, *has* a `BusMaster`. When the board is granted the bus, that `BusMaster` drives
+the very same cycles through the very same interface the CPU uses. **DMA is never a special path
+bolted onto the bus.** If you find yourself writing one, the model has already gone wrong.
 
 It is also why `BREAK MEM W 0100` catches a DMA write. A cycle is a cycle; nothing on the
 backplane records who originated it. There is deliberately **no `origin` field** on `BusCycle`,
@@ -73,6 +73,7 @@ struct BusCycle {
     uint16_t addr = 0;   // memory address; for I/O the port is addr & 0xFF
     uint8_t data = 0;
     bool phantom = false;
+    uint8_t status = 0;  // the 8080 status word: M1, STACK, MEMR ... (Status8080)
 
     uint8_t port() const { return (uint8_t)(addr & 0xFF); }
     bool isWrite() const { return type == Cycle::MemWrite || type == Cycle::IoWrite; }
@@ -86,13 +87,25 @@ driven the bus yet when `decodes()` and `read()` are asked, so there is nothing 
 there — and it is **back-filled** with the byte that came back (a board's, or the floating bus's
 `0xFF`) before `snoop()` and the observers see it. `Bus::settle()`.
 
+`status` is the 8080 status word, the eight status lines of the S-100 bus. The `Status8080` enum in
+`src/core/bus.h` names the bits. Two of them tell you something that `type` does not:
+
+| Bit | The cycle is | Note |
+|---|---|---|
+| `StM1` | an opcode fetch | Clear on a read of an instruction's operand bytes |
+| `StStack` | a stack read or write | A Z80 has no STACK output, so a Z80 never sets it |
+
+Only the processor knows these two, so the processor sets them. `settle()` adds the bits that
+follow from the cycle type, such as `StMemR`. In `read()` and `write()`, `status` holds only what
+the bus master set. In `snoop()`, the word is complete.
+
 The bus runs each cycle in three passes:
 
 | Pass | What it does |
 |---|---|
 | 1 | Ask every board whether it pulls `PHANTOM*` → set `BusCycle::phantom` |
 | 2 | Ask who `decodes()` this cycle. Exactly one should answer. Nobody → `0xFF`. |
-| 3 | `settle()`: show the completed cycle to every board that asked to see it. |
+| 3 | `settle()`: show the completed cycle to every board that asked to see it, and record it for `HISTORY` during a run. |
 
 Carrying a signal, running a decode, and letting the cards watch. **No decisions.**
 
@@ -111,6 +124,8 @@ struct Slot {
     Board* who = nullptr;   // the single board that drives. null: nobody -> floats 0xFF
     bool phantom = false;   // PHANTOM* as resolved for this page and this cycle class
     bool slow = false;      // more than one driver. Contention: take the exact path.
+    int16_t handle = -1;    // the board's number, for the HISTORY record
+    uint8_t* mem = nullptr; // the board's flatStore(), if it has one
 };
 
 Slot memRead_[256], memWrite_[256];
@@ -200,16 +215,61 @@ Memory decode is cached one entry per 256-byte page, and that is a **contract on
 Nearly every card can keep it: S-100 memory decoding comes off the *high* address lines, and a
 card selected at 1K or 4K granularity answers a whole page or none of it.
 
-A card that decodes a low address line says `false`. The Tarbell is the real one — its PROM and
-its `PHANTOM*` are gated by **A5**, so it decodes `0000-001F` and *not* `0020-003F`: two
-different answers inside page 0. Say `false` and the bus probes every address of every page you
+A card that decodes a low address line says `false`. The Tarbell is one: its PROM and its
+`PHANTOM*` are gated by **A5**, so it decodes `0000-001F` and *not* `0020-003F`. Those are two
+different answers inside page 0. The Turnkey Module and the North Star FPB-A, which decodes 16 bytes
+of a page, also say `false`. Say `false` and the bus probes every address of every page you
 might be in, and any page whose answer is not uniform is served by the exact, uncached two-pass
 path. **You lose nothing but the cache, and only on the pages you actually touch.**
+
+### `readsOnBoard()` — a CPU board that reads its own chip
+
+```cpp
+virtual bool readsOnBoard(const BusCycle&) const { return false; }
+```
+
+A CPU board with memory or ports on it can answer its own processor's read without the bus. The
+board shuts off its data-in buffers, and the processor takes the byte from the chip on the board.
+Another board can drive the data-in lines in the same cycle, and nothing reads them. That is one
+driver, not contention.
+
+Say `true` for a read that the board takes this way. The bus then counts this board as the only
+answer, whatever the slot order, and reports no contention. WHO, `peek()` and the verifier see the
+same single answer. The bus asks only for a `MemRead` or `IoRead` that the board decodes. A write
+is unchanged: it goes out to every board that decodes it. The Vector Graphic ZCB returns
+`decodes(c)`, because its U3 shuts off the buffers for every on-board chip.
+
+### `flatStore()` — a board whose memory is only bytes
+
+```cpp
+virtual uint8_t* flatStore() { return nullptr; }
+```
+
+A board that returns its 64K store here lets the bus move the byte itself. During a run, the bus
+calls neither `read()` nor `write()` for a page that this board answers alone. This is most of the
+speed of the simulator.
+
+A store is a promise about **every** memory cycle that the board decodes:
+
+- A read gives `store[addr]`, and a write puts the byte in `store[addr]`.
+- Neither one has another effect: no latch, no wait state, no message.
+- The store stays at the same address for the life of the board, also at POWER and at RESTORE.
+
+`decodes()` still says which pages the board answers. The `memory` board returns its store.
+`bankmem` returns null, because its address selects a different byte in each bank.
+
+Some conditions turn the fast path off for the whole machine: a `BREAK MEM` or a `BREAK IO`, a
+`TRACE`, or a board that watches every cycle. The bus then calls `read()` and `write()` as usual, so
+write both functions. `DESIGN.md` §4.7 has the full list.
+
+**To check the promise, call `bus.setVerify(true)` in the test of the board.** The bus then compares
+the store with the board on each cycle, and stops the program if they are different.
 
 ### `snoop()` — the clocked half, and the only place you may latch
 
 ```cpp
 virtual bool wantsSnoop() const { return false; }
+virtual bool snoopsLastCycleOnly() const { return false; }
 virtual void snoop(const BusCycle&) {}
 ```
 
@@ -220,14 +280,52 @@ virtual void snoop(const BusCycle&) {}
 is the **only** place a board may latch what it saw. It is opt-in via `wantsSnoop()`, because
 calling a do-nothing virtual on every board on every cycle was pure ceremony.
 
+**A board that watches every cycle turns off the fast path for the whole machine.** If your
+`snoop()` only overwrites a latch, and nothing reads the latch before the run slice ends, return
+true from `snoopsLastCycleOnly()`. During a run, you then get one call for each slice, with the last
+cycle of the slice. Return false if a cycle in the middle can change what the board does, or if the
+guest can read the latch. The comment in `src/core/board.h` has all the conditions.
+
 The front panel says yes, and it is the clearest example of why the hook exists: **its lamps are
-wired to the backplane.** Not a metaphor — an LED on a bus line sees exactly the cycles
-`snoop()` hands you, and `FrontPanelBoard::snoop()` is the only place `addrLeds_`, `dataLeds_`
-and `status_` are written. The lamps show whatever went by, and at 2 MHz that is a blur. It was
-a blur in 1975; the MITS manual says so.
+wired to the backplane.** `FrontPanelBoard::snoop()` is the only place `addrLeds_`, `dataLeds_`
+and `status_` are written. The lamps show the last cycle that went by, and nobody can read them in
+the middle of a slice. The front panel therefore returns true from `snoopsLastCycleOnly()`.
 
 The bus is not *notifying* anyone here. The cycle was on the backplane the whole time and they
 could all see it. This is only where we let them latch it.
+
+#### Which cycle is this?
+
+A board that watches the bus must pick the cycles that it wants. The North Star FPB-A is the
+example. It takes its operands from the memory reads of the processor, but not from opcode fetches
+and not from DMA cycles. This is the test in `src/boards/northstar-fpb.cpp`, without the part for
+the board's own addresses:
+
+```cpp
+void NorthStarFpb::snoop(const BusCycle& c) {
+    if (c.type != Cycle::MemRead) return;
+    // ...
+    if (c.status & StM1) return;         // an opcode fetch
+    if (bus_ && bus_->hlda()) return;    // a DMA cycle
+    take(c.data);                        // the byte that some other board drove
+}
+```
+
+- **`c.type`** gives the kind of cycle: memory or I/O, read or write, or `IntAck`.
+- **`c.status & StM1`** is an opcode fetch. The operand bytes of an instruction are plain reads. The
+  immediate byte of `MVI` and the two address bytes of `LDA` are examples.
+- **`bus_->hlda()`** is pHLDA, pin 26. It is high while a DMA board has the bus. It is a wire that
+  every board can read, so `BusCycle` still has no `origin` field. Read it in `snoop()`, while the
+  cycle is on the bus.
+
+**A board also sees its own cycles.** The bus calls `read()` or `write()` first, and then `snoop()`
+for the same cycle. The FPB-A uses this order. One read can be both DATAIN and RESTART: `read()`
+gives the response, and then `snoop()` starts the board again. If your own cycles do not count, test
+the address and return.
+
+**If the answer of `wantsSnoop()` changes, call `decodeChanged()`.** The bus keeps a list of the
+boards that watch, and makes it again with the decode tables. The FujiNet board is the example. It
+watches only until its power-on jump is complete, and then the fast path is available again.
 
 ### `peek()` — look without touching
 
@@ -282,10 +380,12 @@ Two wires' worth of interface, and the same rules apply to both.
 ```cpp
 virtual bool    assertsInt() const { return false; }   // pINT, S-100 pin 73
 virtual uint8_t assertsVi()  const { return 0; }       // VI0-VI7, pins 4-11, as a BITMASK
-virtual bool    watchesVi()  const { return false; }   // an 88-VI says yes; nothing else does
-virtual int     intWinner()  const { return -1; }      // ...and only it has an opinion
+virtual bool    watchesVi()  const { return false; }   // an interrupt controller says yes
+virtual int     intWinner()  const { return -1; }      // ...and it names the line that wins
 void            intChanged();                          // "my pin may have moved"
 ```
+
+NMI* has its own pair, `assertsNmi()` and `nmiChanged()`, with the same rules.
 
 ### An interrupt is a LEVEL, not an event
 
@@ -363,8 +463,8 @@ today, and a card that had to announce each wire separately would eventually for
 Nowhere in the bus. **The vector comes from whoever claims the `IntAck` cycle — like any other
 cycle.**
 
-That is the whole design. `watchesVi()` and `intWinner()` are the 88-VI's, and nothing else's:
-it watches the eight lines, applies its own priority and its own mask, drives pin 73 itself, and
+That is the whole design. `watchesVi()` and `intWinner()` belong to an interrupt controller, such as
+the 88-VI: it watches the eight lines, applies its own priority and its own mask, drives pin 73 itself, and
 then claims `IntAck` and jams an `RST n` onto the data bus. It is an **ordinary board**. It has
 no special privileges, and neither will any new interrupt controller you invent — which is the
 point of the project.
@@ -376,6 +476,37 @@ bus calls `intChanged()` on each watcher when a VI line actually moves. `intWinn
 alternative was a `dynamic_cast` in the monitor, and **the monitor does not get to know about
 cards.**
 
+One processor board has the encoder on it. The PolyMorphic `polycpu` watches the VI lines and drives
+the INT pin of its own 8080 through `Cpu8080::setIntPin()`. Pin 73 does not reach that processor. It
+claims `IntAck` like any other board. `viRst()` gives the vector of each line, which is reversed on
+this board.
+
+## DMA — a board that asks for the bus
+
+```cpp
+virtual bool       requestsBus() const { return false; }   // pulling pHOLD, pin 74?
+virtual BusMaster* busMaster()         { return nullptr; } // who drives after the grant
+void               holdChanged();                          // "my pHOLD pin may have moved"
+```
+
+`requestsBus()` is a level, pure and combinational, like `assertsInt()`. The bus caches it, so
+**call `holdChanged()` after anything that could change it.** Without the call, the transfer never
+runs, and there is no message.
+
+The run loop looks at pHOLD between two instructions. It sets pHLDA high and calls `step()` on the
+board's `BusMaster` until `requestsBus()` is false. It adds the time of each step to the clock, so
+the processor loses that time.
+
+- **The board decides the size of the transfer.** Keep `requestsBus()` true for the whole block, and
+  the block goes in one grant. Make it false after one byte, and set a `Clock` deadline to ask
+  again. The processor then runs between the bytes.
+- **Slot order is the priority** when two boards ask at the same time.
+- **The board *has* a `BusMaster`. It does not inherit one.** A board that inherits `BusMaster` is a
+  processor board to `Machine::masters()`.
+
+The Tarbell double-density controller (`src/boards/tarbell.cpp`) and the CompuPro Disk 1
+(`src/boards/compupro-disk.cpp`) are the examples. `DESIGN.md` §4.5 has the reasons.
+
 ## Memory, ROM, and `PHANTOM*`
 
 A memory card is **a list of regions**, not an address range: RAM here, a ROM socket there, an
@@ -383,7 +514,8 @@ empty socket between them. One card can occupy two separate ranges, because a re
 `SHOW BUS MAP` is per-*range*, not per-board, for that reason. It is also the bus as it is
 *now*: the monitor takes each range from the board's `memMap()` and asks `Bus::respondersTo()`
 which of its addresses the board answers, for a read or for a write. A PROM that the guest has
-switched out has no row. `memMap()` itself is a fixed description of the board, and
+switched out has no row. A range with `whole` set prints in one row if the board answers at any
+address in it. `memMap()` itself is a fixed description of the board, and
 `SHOW MACHINE` prints it unchanged.
 
 **An empty socket decodes nothing.** It does not read as zero — it floats to `FF`, like anything
@@ -421,27 +553,19 @@ Two things fall out of it that you must not re-derive by hand:
 distinction lives on the *honouring* board** — which is why the memory card's jumper is
 `honors_phantom = none | read | all` and not a `bool`. `read` means *stop answering reads, keep
 answering writes*, so the byte lands in the RAM under the shadow. That is what lets a Tarbell
-bootstrap write the sector it is loading into the very RAM its own PROM is covering. (This
-paragraph used to say the exact opposite, in bold, and it was wrong — reasoned instead of
-sourced. Patrick read the schematic.)
+bootstrap write the sector it is loading into the very RAM its own PROM is covering.
 
-### `rawRead`/`rawWrite`/`rawSize` — the PROM burner
+### The PROM burner
 
-```cpp
-virtual size_t  rawSize() const { return 0; }
-virtual uint8_t rawRead(size_t) const { return 0xFF; }
-virtual bool    rawWrite(size_t, uint8_t) { return false; }
-```
+A bus write cannot program a PROM. On real hardware, you take the chip out and put it in a
+programmer, and that is not a bus operation. `Machine::burn(addr, v, why)` is that programmer. The
+monitor calls it when the operator writes to ROM.
 
-Straight into the card's backing store, **bypassing decode entirely**. Offsets are board-local,
-and the store may be far larger than 64K — a banked card's bank 3 simply *is* offset `0x30000`.
+`burn()` reaches the chip through `MemoryBoard::poke()`, which takes a **bus address**, `0000` to
+`FFFF`. There are no board-local offsets. To write in another bank, select the bank first, as the
+guest does.
 
-**This is the PROM burner, and that is not a metaphor.** It is how the operator writes a ROM the
-guest cannot, because **burning a PROM is not a bus operation on real hardware either. You pull
-the chip.**
-
-Model it as a bus write instead and the bus would have to know *who originated a cycle* — which
-a real backplane cannot know, and which no board should ever have to ask.
+`poke()` is on the memory board and not on `Board`. Your board needs nothing for the burner.
 
 ## Reflection is the keystone
 
@@ -489,11 +613,15 @@ no moment at which a `SET` races a running CPU. And on real hardware the gate wo
 anyway: a card being worked on sits on an **extender**, out where you can reach it, and its
 jumpers get moved with the power on.
 
-**`unitProperties()` is for a real sub-thing with its own settings.**
+**`boardUnitProperties()` is for a real sub-thing with its own settings.**
 
 ```cpp
-virtual std::vector<Property> unitProperties(const std::string& unit) { return {}; }
+virtual std::vector<Property> boardUnitProperties(const std::string& unit) { return {}; }
 ```
+
+A board overrides `boardUnitProperties()`. Every caller reads the non-virtual
+`unitProperties()`, which is the board's list plus the keys that every unit of a kind shares and
+that the base adds. Today that is one key: `title` on a `UnitKind::Serial` unit (issue #940).
 
 The two halves of a 2SIO are **two independent 6850s** with their own crystals' worth of
 jumpers — independent baud rates, independent transforms — so they are units, and `SET sio0:a
@@ -570,10 +698,11 @@ retires an instruction, by exactly the count the CPU reported** (`StepResult::tS
 `Machine::clock` is the one clock; a board is handed it by `attachClock()` when it goes into the
 backplane.
 
-Nothing else in the simulator may call `std::chrono::now()`. That is what makes the guest's sense
-of time and a card's sense of time *the same sense of time* — a UART's idea of when a character
-has finished going out is derived from the very instruction stream the guest is timing it against,
-so the two cannot drift.
+A board never reads the host's time for something that the guest can time, except through the two
+classes in [Real time](#real-time-hostticker-and-busclock), below. That is what makes the guest's
+sense of time and a card's sense of time *the same sense of time* — a UART's idea of when a
+character has finished going out is derived from the very instruction stream the guest is timing it
+against, so the two cannot drift.
 
 A card with nothing time-dependent on it never looks at the clock, and most don't. A UART
 absolutely does: **TDRE is a deadline, not a flag.** Two facilities, and they answer different
@@ -587,19 +716,63 @@ questions:
 The 6850 needs both, in the same function: `pump()` takes the byte off the line, and if the line
 has not yet had time to deliver it, sets a deadline for when it will.
 
+**To convert a real time or a rate to T-states, use the clock's rate.** `hz()` is the rate of the
+processor's crystal. `tStatesPer(9600)` is the number of T-states in 1/9600 of a second.
+
+**`hz()` is never 0.** With `clock_hz = 0` the machine runs flat out, and `hz()` is 2 MHz. The
+T-states are the same as on a 2 MHz machine, and the host runs through them as fast as it can. A
+board therefore needs no special case for `clock_hz = 0`. `free()` tells you that the machine runs
+flat out, but few boards need to know.
+
+**`now()` moves at the end of an instruction, not inside it.** Two bus cycles of one instruction see
+the same `now()`. A time that you measure between two cycles can be wrong by one instruction.
+
+If only the guest can see that a board is ready, by reading a status port, the board needs no
+event. Store the T-state at which the board is ready, and compare it in `read()`:
+
+```cpp
+// The work takes `us` microseconds.
+readyAt_ = clock_->now() + us * (uint64_t)clock_->hz() / 1000000;
+
+// In read():
+const bool ready = clock_->now() >= readyAt_;
+```
+
+`readyAt_` is one integer, so `serialize()` writes it as it is. Use `at()` or `after()` only when
+something must happen with no bus cycle, such as an interrupt.
+
 **The crystal is on the CPU card**, so `clock_hz` is that board's property. There is no machine
 clock and there must never be one again — a machine-level copy would be a second place to say one
 thing, and the day the two disagreed the machine would run at whichever was written last.
 
+### Real time: `HostTicker` and `BusClock`
+
+Flat out, T-states go by much faster than real time. A clock/calendar that counted them would run
+fast. Choose the source of time by what the guest uses it for:
+
+| The timing is | Use | Example |
+|---|---|---|
+| a clock/calendar, or a tick from a source that is not the processor's crystal | `HostTicker` (`src/core/hostticker.h`) | the RTC-100's seconds |
+| a count of the bus CLOCK, pin 49, always 2 MHz | `bus_->busClock()` (`src/core/busclock.h`) | the CompuPro SS-1's 8253 |
+| a delay that the guest measures against its own work or its own disk | T-states, as above | a disk, a UART |
+
+A tick can be in the last row too. The PolyMorphic `polycpu` has a 60 Hz line clock, and its disk ROM
+uses the tick to time the motor. It calls `HostTicker::followEmulatedWhenFree(true)`, so that the
+tick and the disk use the same time. `DESIGN.md` §7.5 has the rules.
+
 ### `drainLog()` — what the card wants said out loud
 
 ```cpp
-virtual std::vector<std::string> drainLog() { return {}; }
+virtual std::vector<std::string> drainLog();   // the default says nothing
 ```
 
 A bank select it could not decode. A ROM that failed to load. A sector whose checksum did not
 match. Drained by the monitor after every command and after every run, and cleared by the
 draining; MCP returns the same strings as structured data.
+
+Return the messages of the board and of its chips. **Do not drain the board's lines.**
+`Machine::drainBoardLog()` does that for every unit that has a stream, and puts `id:unit:` before
+each message.
 
 It is on `Board`, and it is virtual, because it used to be a `dynamic_cast<MemoryBoard*>` in
 `Machine::drainBoardLog()` — which meant a disk controller with something to say about a bad
